@@ -40,6 +40,8 @@ Use a simple sheet name directly before `!`. Put a name containing spaces or pun
 
 If a referenced sheet does not exist, the formula returns a reference error. Cross-sheet circular references are rejected. A formula can expand at most 100,000 references, so very large ranges return a budget error instead of consuming unbounded memory.
 
+When a range used by an aggregate contains an error, the aggregate shows that error. For example, `SUM(A1:A2)` shows `#DIV/0!` if A2 divides by zero. Use `IFERROR` when the workbook should supply a deliberate fallback.
+
 Percentage is a postfix operator: `=10%` is `0.1` and `=200*10%` is `20`. Use `MOD(number, divisor)` for a remainder. Formulas are also bounded by input size, tokens, expression depth and calculation work; see [Compatibility](COMPATIBILITY.md) for the exact limits.
 
 ## Start from a template
@@ -67,13 +69,15 @@ The editor covers rows 1 through 1,000,000 and columns A through XFD. It renders
 
 Use the address field or press Ctrl+G, Command+G, or F5. Enter one cell, such as `B25000`, or one range, such as `A1:F20`, and press Enter. Addresses outside `A1:XFD1000000` are rejected. Arrow keys, Home, Page Up, and Page Down continue from the selected location. Tab and Shift+Tab leave the grid so keyboard users can reach the surrounding controls. Frozen panes are limited to the first 20 rows and first 20 columns.
 
-Operations that must visit every coordinate, such as formatting, copy, cut, paste, charts, pivots, filters, duplicate removal, validation, conditional formatting, and range locking, accept at most 200,000 selected cells. Sparse deletion accepts at most 200,000 populated cells. Break larger work into smaller ranges.
+Operations that must visit every coordinate, such as formatting, copy, cut, paste, sort, charts, pivots, filters, duplicate removal, validation, conditional formatting, and range locking, accept at most 200,000 selected cells. Sparse deletion accepts at most 200,000 populated cells. Break larger work into smaller ranges.
 
 ## Save, open, import, and export
 
 ### Save Workbook
 
 Choose **File > Save Workbook** for an editable `.900sheets` file. It stores cells, formulas, formats, active sheet, sheet identities, and supported feature metadata. Use this format for continued editing.
+
+Native Save and Open share a 100 MiB file limit. If a Save would exceed the limit, the app leaves the existing file intact and keeps the workbook open with unsaved edits.
 
 ### Open Workbook
 
@@ -130,8 +134,8 @@ Recovery follows dirty session state. Rotating backups are attempted after succe
 
 ## Data tools and advanced features
 
-- Sort moves values and formats inside the selected range.
-- Find and Replace searches the active sheet; replacement is undoable.
+- Sort moves values and formats inside the selected range. Empty cells count toward the 200,000-cell limit.
+- Find and Replace searches the active sheet and supports Unicode text in case-insensitive mode. Replacement is undoable.
 - Filters hide nonmatching rows and are stored in native metadata.
 - Remove Duplicates operates on the selected range.
 - Named ranges are saved bookmarks. Formula name evaluation is not implemented.

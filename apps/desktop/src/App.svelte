@@ -1398,8 +1398,9 @@
   }
 
   async function handleSort(ascending: boolean) {
-    if (!commitActiveDrafts()) return
     const r = normalizeRange(currentRange)
+    if (!allowDenseRange(r, 'Sort')) return
+    if (!commitActiveDrafts()) return
     const sheetId = activeSheetId
     const stableId = activeSheetStableId
     const generation = sessionGeneration

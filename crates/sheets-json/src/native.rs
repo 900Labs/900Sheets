@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sheets_core::cell::CellValue;
 use sheets_core::format::CellFormat;
 use sheets_core::workbook::Workbook;
+use std::io::{self, Write};
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_NATIVE_SIZE: usize = 100 * 1024 * 1024;
@@ -41,6 +42,37 @@ struct NativeFormat {
     format: CellFormat,
 }
 
+#[derive(Serialize)]
+struct ExportWorkbook<'a> {
+    format: &'static str,
+    version: u32,
+    active_sheet: usize,
+    sheets: Vec<ExportSheet<'a>>,
+    metadata: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct ExportSheet<'a> {
+    stable_id: u64,
+    name: &'a str,
+    cells: Vec<ExportCell<'a>>,
+    formats: Vec<ExportFormat<'a>>,
+}
+
+#[derive(Serialize)]
+struct ExportCell<'a> {
+    row: u32,
+    col: u32,
+    value: &'a CellValue,
+}
+
+#[derive(Serialize)]
+struct ExportFormat<'a> {
+    row: u32,
+    col: u32,
+    format: &'a CellFormat,
+}
+
 pub fn export_native_workbook(workbook: &Workbook) -> Result<String, JsonError> {
     export_native_workbook_with_metadata(workbook, serde_json::Value::Null)
 }
@@ -49,37 +81,72 @@ pub fn export_native_workbook_with_metadata(
     workbook: &Workbook,
     metadata: serde_json::Value,
 ) -> Result<String, JsonError> {
+    export_native_workbook_with_limit(workbook, metadata, MAX_NATIVE_SIZE)
+}
+
+fn export_native_workbook_with_limit(
+    workbook: &Workbook,
+    metadata: serde_json::Value,
+    limit: usize,
+) -> Result<String, JsonError> {
     let sheets = workbook
         .sheets()
         .iter()
-        .map(|sheet| NativeSheet {
+        .map(|sheet| ExportSheet {
             stable_id: sheet.stable_id(),
-            name: sheet.name().to_string(),
+            name: sheet.name(),
             cells: sheet
                 .iter_cells()
-                .map(|((row, col), value)| NativeCell {
-                    row,
-                    col,
-                    value: value.clone(),
-                })
+                .map(|((row, col), value)| ExportCell { row, col, value })
                 .collect(),
             formats: sheet
                 .iter_formats()
-                .map(|((row, col), format)| NativeFormat {
-                    row,
-                    col,
-                    format: format.clone(),
-                })
+                .map(|((row, col), format)| ExportFormat { row, col, format })
                 .collect(),
         })
         .collect();
-    Ok(serde_json::to_string_pretty(&NativeWorkbook {
-        format: "900Sheets".to_string(),
-        version: FORMAT_VERSION,
-        active_sheet: workbook.active_sheet(),
-        sheets,
-        metadata,
-    })?)
+    let mut output = LimitedWriter {
+        bytes: Vec::new(),
+        limit,
+        exceeded: false,
+    };
+    let result = serde_json::to_writer_pretty(
+        &mut output,
+        &ExportWorkbook {
+            format: "900Sheets",
+            version: FORMAT_VERSION,
+            active_sheet: workbook.active_sheet(),
+            sheets,
+            metadata,
+        },
+    );
+    if output.exceeded {
+        return Err(JsonError::NativeWorkbookTooLarge(limit));
+    }
+    result?;
+    // serde_json always emits valid UTF-8.
+    Ok(String::from_utf8(output.bytes).expect("JSON serializer emits UTF-8"))
+}
+
+struct LimitedWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for LimitedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.limit.saturating_sub(self.bytes.len()) {
+            self.exceeded = true;
+            return Err(io::Error::other("native workbook exceeds size limit"));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub fn import_native_workbook(data: &str) -> Result<Workbook, JsonError> {
@@ -189,6 +256,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_export_limit_is_inclusive_and_counts_utf8_bytes() {
+        let workbook = Workbook::new();
+        let metadata = serde_json::json!({"note": "é"});
+        let data = export_native_workbook_with_metadata(&workbook, metadata.clone()).unwrap();
+        assert!(data.len() > data.chars().count());
+        let exact =
+            export_native_workbook_with_limit(&workbook, metadata.clone(), data.len()).unwrap();
+        assert_eq!(exact, data);
+        assert!(import_native_workbook_with_metadata(&exact).is_ok());
+        assert!(matches!(
+            export_native_workbook_with_limit(&workbook, metadata, data.len() - 1),
+            Err(JsonError::NativeWorkbookTooLarge(limit)) if limit == data.len() - 1
+        ));
+    }
+
+    #[test]
     fn native_roundtrip_preserves_sparse_cells_formulas_formats_and_active_sheet() {
         let mut workbook = Workbook::new();
         workbook.rename_sheet(0, "Data").unwrap();
@@ -209,6 +292,8 @@ mod tests {
         );
 
         let data = export_native_workbook(&workbook).unwrap();
+        let legacy: NativeWorkbook = serde_json::from_str(&data).unwrap();
+        assert_eq!(data, serde_json::to_string_pretty(&legacy).unwrap());
         assert!(data.len() < 2_000);
         let imported = import_native_workbook(&data).unwrap();
 

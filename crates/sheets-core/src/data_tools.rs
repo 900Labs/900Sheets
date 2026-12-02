@@ -283,20 +283,20 @@ pub struct SearchResult {
 
 pub fn find_in_sheet(sheet: &Sheet, query: &str, match_case: bool) -> Vec<SearchResult> {
     let mut results = Vec::new();
-    let query_lower = if !match_case {
-        query.to_lowercase()
-    } else {
-        query.to_string()
-    };
+    let query_lower = (!match_case).then(|| query.to_lowercase());
 
     for ((row, col), cell) in sheet.iter_cells() {
-        let text = if match_case {
-            cell.raw.clone()
-        } else {
-            cell.raw.to_lowercase()
+        let matches = match &query_lower {
+            Some(lower) => {
+                lower.is_empty()
+                    || case_insensitive_match_ranges(&cell.raw, lower)
+                        .next()
+                        .is_some()
+            }
+            None => cell.raw.contains(query),
         };
 
-        if text.contains(&query_lower) {
+        if matches {
             results.push(SearchResult {
                 row,
                 col,
@@ -393,22 +393,71 @@ fn case_insensitive_replace(text: &str, find: &str, replace: &str) -> String {
 }
 
 fn case_insensitive_replace_n(text: &str, find: &str, replace: &str, max: usize) -> String {
-    let text_lower = text.to_lowercase();
+    if find.is_empty() {
+        return text.replacen(find, replace, max);
+    }
+
     let find_lower = find.to_lowercase();
-    let mut result = String::new();
+    let mut result = String::with_capacity(text.len());
     let mut last_end = 0;
 
-    for (count, (idx, _)) in text_lower.match_indices(&find_lower).enumerate() {
-        if count >= max {
-            break;
-        }
-        result.push_str(&text[last_end..idx]);
+    for (start, end) in case_insensitive_match_ranges(text, &find_lower).take(max) {
+        result.push_str(&text[last_end..start]);
         result.push_str(replace);
-        last_end = idx + find.len();
+        last_end = end;
     }
 
     result.push_str(&text[last_end..]);
     result
+}
+
+fn case_insensitive_match_ranges<'a>(
+    text: &'a str,
+    query_lower: &'a str,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    debug_assert!(!query_lower.is_empty());
+    // Lowercase the whole string to retain contextual mappings such as Greek final sigma.
+    let text_lower = text.to_lowercase();
+    let is_ascii = text.is_ascii();
+    // Candidate starts and ends each increase monotonically, even when candidates overlap.
+    let mut original_start = original_offset_cursor(text);
+    let mut original_end = original_offset_cursor(text);
+
+    let mut search_from = 0;
+    std::iter::from_fn(move || {
+        while let Some(offset) = text_lower[search_from..].find(query_lower) {
+            let start = search_from + offset;
+            let end = start + query_lower.len();
+            if is_ascii {
+                search_from = end;
+                return Some((start, end));
+            }
+            // Both endpoints must align to original characters. A fragment of
+            // an expansion, such as "i" within "İ" lowered to "i\u{307}", is not a match.
+            if let (Some(start), Some(end_offset)) = (original_start(start), original_end(end)) {
+                search_from = end;
+                return Some((start, end_offset));
+            }
+            // A rejected candidate can overlap a valid match, so retry one character later.
+            search_from = start + text_lower[start..].chars().next()?.len_utf8();
+        }
+        None
+    })
+}
+
+fn original_offset_cursor(text: &str) -> impl FnMut(usize) -> Option<usize> + '_ {
+    let mut characters = text.chars();
+    let mut original_offset = 0;
+    let mut lower_offset = 0;
+    move |target| {
+        while lower_offset < target {
+            let character = characters.next()?;
+            original_offset += character.len_utf8();
+            // Contextual sigma changes the character but preserves its UTF-8 length.
+            lower_offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+        }
+        (lower_offset == target).then_some(original_offset)
+    }
 }
 
 #[cfg(test)]
@@ -634,6 +683,77 @@ mod tests {
             "Hello Universe"
         );
         assert_eq!(case_insensitive_replace("ABC abc AbC", "abc", "X"), "X X X");
+    }
+
+    #[test]
+    fn test_case_insensitive_replace_after_lowercase_expansion() {
+        assert_eq!(case_insensitive_replace("İstanbul", "s", "X"), "İXtanbul");
+        assert_eq!(case_insensitive_replace("İå", "å", "X"), "İX");
+    }
+
+    #[test]
+    fn test_case_insensitive_replace_different_byte_lengths() {
+        assert_eq!(case_insensitive_replace("KKk", "k", "X"), "XXX");
+        assert_eq!(case_insensitive_replace("kKK", "K", "X"), "XXX");
+        assert_eq!(
+            case_insensitive_replace("İ i\u{307}", "i\u{307}", "X"),
+            "X X"
+        );
+        assert_eq!(case_insensitive_replace("İ i\u{307}", "İ", "X"), "X X");
+    }
+
+    #[test]
+    fn test_case_insensitive_find_and_replace_require_whole_characters() {
+        let mut sheet = Sheet::new("Test");
+        sheet.set_cell_value(0, 0, "İ".into());
+        sheet.set_cell_value(1, 0, "İiI".into());
+        assert_eq!(find_in_sheet(&sheet, "i", false).len(), 1);
+        assert_eq!(find_first_in_sheet(&sheet, "i", false).unwrap().row, 1);
+        assert_eq!(find_in_sheet(&sheet, "\u{307}", false).len(), 0);
+        assert_eq!(replace_in_sheet(&mut sheet, "i", "X", false), 1);
+        assert_eq!(sheet.cell_value(1, 0), Some("İXI".into()));
+        assert_eq!(replace_all_in_sheet(&mut sheet, "i", "Y", false), 1);
+        assert_eq!(sheet.cell_value(0, 0), Some("İ".into()));
+        assert_eq!(sheet.cell_value(1, 0), Some("İXY".into()));
+
+        assert_eq!(
+            case_insensitive_replace("İ\u{307}\u{307}", "\u{307}\u{307}", "X"),
+            "İX"
+        );
+    }
+
+    #[test]
+    fn test_case_insensitive_replace_preserves_contextual_sigma() {
+        let mut sheet = Sheet::new("Test");
+        sheet.set_cell_value(0, 0, "ΟΣ ΟΣΑ".into());
+        assert_eq!(find_in_sheet(&sheet, "ος", false).len(), 1);
+        assert_eq!(replace_all_in_sheet(&mut sheet, "ος", "X", false), 1);
+        assert_eq!(sheet.cell_value(0, 0), Some("X ΟΣΑ".into()));
+    }
+
+    #[test]
+    fn test_replace_empty_query_uses_original_character_boundaries() {
+        for match_case in [false, true] {
+            let mut sheet = Sheet::new("Test");
+            sheet.set_cell_value(0, 0, "İå".into());
+            assert_eq!(find_in_sheet(&sheet, "", match_case).len(), 1);
+            assert_eq!(replace_in_sheet(&mut sheet, "", "X", match_case), 1);
+            assert_eq!(sheet.cell_value(0, 0), Some("Xİå".into()));
+            assert_eq!(replace_all_in_sheet(&mut sheet, "", "Y", match_case), 1);
+            assert_eq!(sheet.cell_value(0, 0), Some("YXYİYåY".into()));
+        }
+    }
+
+    #[test]
+    fn test_case_sensitive_replace_counts_matching_cells() {
+        let mut sheet = Sheet::new("Test");
+        sheet.set_cell_value(0, 0, "ABC abc abc abc".into());
+        sheet.set_cell_value(1, 0, "ABC".into());
+        assert_eq!(replace_in_sheet(&mut sheet, "abc", "X", true), 1);
+        assert_eq!(sheet.cell_value(0, 0), Some("ABC X abc abc".into()));
+        assert_eq!(replace_all_in_sheet(&mut sheet, "abc", "Y", true), 1);
+        assert_eq!(sheet.cell_value(0, 0), Some("ABC X Y Y".into()));
+        assert_eq!(sheet.cell_value(1, 0), Some("ABC".into()));
     }
 
     #[test]

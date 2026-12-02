@@ -3274,8 +3274,34 @@ fn sort_data(
     ascending: bool,
     state: State<AppState>,
 ) -> Result<(), String> {
-    ensure_can_perform_protected_action(state.inner(), sheet_id, ProtectionAction::Sort)?;
-    with_pending_mutation(state.inner(), |pending| {
+    sort_data_inner(sheet_id, range, ascending, state.inner())
+}
+
+fn sort_data_inner(
+    sheet_id: u32,
+    range: SortRange,
+    ascending: bool,
+    state: &AppState,
+) -> Result<(), String> {
+    ensure_can_perform_protected_action(state, sheet_id, ProtectionAction::Sort)?;
+    with_pending_mutation(state, |pending| {
+        let sheet = pending
+            .workbook
+            .sheet(sheet_id as usize)
+            .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
+        bounded_range_cells(
+            sheet,
+            (
+                range.start_row,
+                range.start_col,
+                range.end_row,
+                range.end_col,
+            ),
+            "Sort",
+        )?;
+        if range.sort_col < range.start_col || range.sort_col > range.end_col {
+            return Err("Sort column is outside the selected range".to_string());
+        }
         let mut candidate = pending.workbook.clone();
         let sheet = candidate
             .sheet_mut(sheet_id as usize)
@@ -3461,8 +3487,8 @@ fn bounded_range_cells(
     if end_row >= sheet.max_rows() || end_col >= sheet.max_cols() {
         return Err(format!("{operation} range is outside the workbook grid"));
     }
-    let rows = u64::from(end_row - start_row + 1);
-    let columns = u64::from(end_col - start_col + 1);
+    let rows = u64::from(end_row) - u64::from(start_row) + 1;
+    let columns = u64::from(end_col) - u64::from(start_col) + 1;
     let cells = rows.saturating_mul(columns);
     if cells > MAX_TRANSACTION_CELLS as u64 {
         return Err(format!(
@@ -4236,6 +4262,88 @@ mod tests {
     }
 
     #[test]
+    fn sort_rejects_oversized_sparse_and_invalid_ranges_without_editing() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        state
+            .workbook
+            .lock()
+            .unwrap()
+            .sheet_mut(0)
+            .unwrap()
+            .set_cell_value(0, 0, "kept".into());
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        for (start_row, end_row, start_col, end_col, sort_col) in [
+            (0, 400, 0, 499, 0), // 200,500 selected coordinates, mostly empty
+            (1, 0, 0, 0, 0),
+            (0, u32::MAX, 0, 0, 0),
+            (0, 1, 0, 1, 2),
+        ] {
+            assert!(sort_data_inner(
+                0,
+                SortRange {
+                    start_row,
+                    end_row,
+                    start_col,
+                    end_col,
+                    sort_col
+                },
+                true,
+                &state
+            )
+            .is_err());
+        }
+        with_pending_mutation(&state, |pending| {
+            assert_eq!(
+                pending.workbook.sheet(0).unwrap().cell_value(0, 0),
+                Some("kept".into())
+            );
+            Ok(())
+        })
+        .unwrap();
+        let sheet = state.workbook.lock().unwrap();
+        assert_eq!(
+            bounded_range_cells(sheet.sheet(0).unwrap(), (0, 0, 399, 499), "Sort").unwrap(),
+            MAX_TRANSACTION_CELLS
+        );
+    }
+
+    #[test]
+    fn sort_valid_range_still_sorts_selected_cells() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            let sheet = workbook.sheet_mut(0).unwrap();
+            sheet.set_cell_value(0, 0, "B".into());
+            sheet.set_cell_value(1, 0, "A".into());
+            sheet.set_cell_value(0, 2, "outside".into());
+        }
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        sort_data_inner(
+            0,
+            SortRange {
+                sort_col: 0,
+                start_row: 0,
+                end_row: 1,
+                start_col: 0,
+                end_col: 1,
+            },
+            true,
+            &state,
+        )
+        .unwrap();
+        with_pending_mutation(&state, |pending| {
+            let sheet = pending.workbook.sheet(0).unwrap();
+            assert_eq!(sheet.cell_value(0, 0), Some("A".into()));
+            assert_eq!(sheet.cell_value(1, 0), Some("B".into()));
+            assert_eq!(sheet.cell_value(0, 2), Some("outside".into()));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn interactive_validation_and_conditional_ranges_are_bounded() {
         let sheet = Sheet::new("Bounds");
         assert_eq!(
@@ -4628,6 +4736,30 @@ mod tests {
             .unwrap()
             .set_cell_value(0, 0, "=1+1".into());
         assert!(has_workbook_formulas(&workbook));
+    }
+
+    #[test]
+    fn snapshot_displays_the_error_from_an_aggregate_range() {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "10".into());
+        sheet.set_cell_value(1, 0, "=1/0".into());
+        sheet.set_cell_value(0, 1, "=SUM(A1:A2)".into());
+        sheet.set_cell_value(1, 1, "=IFERROR(SUM(A1:A2),25)".into());
+
+        let snapshot = sheet_data(&workbook, 0).unwrap();
+        let aggregate = snapshot
+            .iter()
+            .find(|cell| (cell.row, cell.col) == (0, 1))
+            .unwrap();
+        assert_eq!(aggregate.display, "#DIV/0!");
+        assert_eq!(aggregate.numeric_value, None);
+
+        let fallback = snapshot
+            .iter()
+            .find(|cell| (cell.row, cell.col) == (1, 1))
+            .unwrap();
+        assert_eq!(fallback.numeric_value, Some(25.0));
     }
 
     #[test]

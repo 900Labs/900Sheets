@@ -10,6 +10,10 @@
 
 ### Fixed
 
+- Native Save and crash recovery enforce the same 100 MiB limit as native Open before writing a file.
+- Aggregate formulas and other operations surface the first underlying error from a referenced range.
+- Case-insensitive Find and Replace uses the original UTF-8 character boundaries when case conversion changes a character's byte length.
+- Sort rejects selections above 200,000 cells before allocating space or changing the workbook.
 - Startup recovery cancellation retains snapshots for later inspection and restore.
 - Successful workbook replacement clears stale Undo/Redo availability in the editor.
 - Cut retains source values until a successful atomic paste; copied formulas rebase supported relative/absolute references. Unsupported move dependencies and structural metadata changes are rejected before losing work.

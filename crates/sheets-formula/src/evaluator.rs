@@ -96,10 +96,14 @@ impl Value {
     }
 
     pub fn is_error(&self) -> bool {
+        self.first_error().is_some()
+    }
+
+    fn first_error(&self) -> Option<&FormulaError> {
         match self {
-            Value::Error(_) => true,
-            Value::Array(arr) => arr.iter().any(|v| v.is_error()),
-            _ => false,
+            Value::Error(error) => Some(error),
+            Value::Array(arr) => arr.iter().find_map(Value::first_error),
+            _ => None,
         }
     }
 
@@ -343,8 +347,8 @@ impl Evaluator {
             }
             Expr::UnaryOp { op, operand } => {
                 let val = self.eval_expr(operand, provider, visited);
-                if val.is_error() {
-                    return val;
+                if let Some(error) = val.first_error() {
+                    return Value::Error(error.clone());
                 }
                 match op {
                     UnaryOp::Neg => match val.as_number() {
@@ -360,11 +364,8 @@ impl Evaluator {
             Expr::BinOp { op, left, right } => {
                 let lv = self.eval_expr(left, provider, visited);
                 let rv = self.eval_expr(right, provider, visited);
-                if lv.is_error() {
-                    return lv;
-                }
-                if rv.is_error() {
-                    return rv;
+                if let Some(error) = lv.first_error().or_else(|| rv.first_error()) {
+                    return Value::Error(error.clone());
                 }
                 self.eval_binop(*op, lv, rv)
             }
@@ -379,8 +380,8 @@ impl Evaluator {
                         ));
                     }
                     let cond = self.eval_expr(&args[0], provider, visited);
-                    if cond.is_error() {
-                        return cond;
+                    if let Some(error) = cond.first_error() {
+                        return Value::Error(error.clone());
                     }
                     return match cond.as_boolean() {
                         Ok(true) => {
@@ -424,10 +425,12 @@ impl Evaluator {
                         ));
                     }
                     let val = self.eval_expr(&args[0], provider, visited);
-                    if let Value::Error(FormulaError::NotAvailable(_)) = &val {
-                        self.eval_expr(&args[1], provider, visited)
-                    } else {
-                        val
+                    match val.first_error() {
+                        Some(FormulaError::NotAvailable(_)) => {
+                            self.eval_expr(&args[1], provider, visited)
+                        }
+                        Some(error) => Value::Error(error.clone()),
+                        None => val,
                     }
                 } else {
                     // Eager evaluation for all other functions
@@ -435,10 +438,8 @@ impl Evaluator {
                         .iter()
                         .map(|a| self.eval_expr(a, provider, visited))
                         .collect();
-                    for v in &arg_values {
-                        if v.is_error() {
-                            return v.clone();
-                        }
+                    if let Some(error) = arg_values.iter().find_map(Value::first_error) {
+                        return Value::Error(error.clone());
                     }
                     self.registry.call(
                         name,
@@ -724,6 +725,78 @@ mod tests {
         let expr = Parser::parse_formula("SUM(A1:C1)").unwrap();
         let result = evaluator.evaluate(&expr, &provider);
         assert_eq!(result, Value::Number(6.0));
+    }
+
+    #[test]
+    fn error_propagation_projects_first_range_error() {
+        let evaluator = Evaluator::new();
+        let mut provider = SimpleProvider::new();
+        provider.set_number(0, 0, 10.0);
+        provider.set(1, 0, Value::Error(FormulaError::DivisionByZero));
+        provider.set(
+            2,
+            0,
+            Value::Error(FormulaError::NotAvailable("later".into())),
+        );
+
+        for formula in [
+            "SUM(A1:A2)",
+            "SUM(A1:A3,A3)",
+            "-A1:A2",
+            "A1:A2%",
+            "A1:A2+A3",
+            "1+A1:A2",
+            "IF(A1:A2,1,2)",
+            "IFNA(A1:A3,99)",
+            "IFNA(SUM(A1:A2),99)",
+        ] {
+            let expr = Parser::parse_formula(formula).unwrap();
+            let result = evaluator.evaluate(&expr, &provider);
+            assert_eq!(
+                result,
+                Value::Error(FormulaError::DivisionByZero),
+                "{formula}"
+            );
+            assert_eq!(result.to_display(), "#DIV/0!", "{formula}");
+        }
+    }
+
+    #[test]
+    fn error_propagation_supports_lazy_fallbacks_and_range_results() {
+        let evaluator = Evaluator::new();
+        let mut provider = SimpleProvider::new();
+        provider.set_number(0, 0, 10.0);
+        let na = Value::Error(FormulaError::NotAvailable("missing row".into()));
+        provider.set(1, 0, Value::Array(vec![Value::Number(11.0), na.clone()]));
+        provider.set_number(0, 1, 20.0);
+        provider.set_number(1, 1, 30.0);
+
+        for (formula, expected) in [
+            ("SUM(A1:A2)", na.clone()),
+            ("IFNA(A1:A2,99)", Value::Number(99.0)),
+            ("IFNA(SUM(A1:A2),99)+1", Value::Number(100.0)),
+            ("IFERROR(SUM(A1:A2),SUM(B1:B2))", Value::Number(50.0)),
+            ("IF(TRUE,7,SUM(A1:A2))", Value::Number(7.0)),
+            ("SUM(IF(TRUE,B1:B2,A1:A2))", Value::Number(50.0)),
+            (
+                "IFERROR(B1:B2,SUM(A1:A2))",
+                Value::Array(vec![Value::Number(20.0), Value::Number(30.0)]),
+            ),
+            (
+                "IFNA(B1:B2,SUM(A1:A2))",
+                Value::Array(vec![Value::Number(20.0), Value::Number(30.0)]),
+            ),
+            (
+                "IF(TRUE,A1:A2,0)",
+                Value::Array(vec![
+                    Value::Number(10.0),
+                    Value::Array(vec![Value::Number(11.0), na]),
+                ]),
+            ),
+        ] {
+            let expr = Parser::parse_formula(formula).unwrap();
+            assert_eq!(evaluator.evaluate(&expr, &provider), expected, "{formula}");
+        }
     }
 
     #[test]
