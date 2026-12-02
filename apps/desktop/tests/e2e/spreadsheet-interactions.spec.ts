@@ -742,6 +742,11 @@ test('dense operations fail quickly for selections above the shared safety budge
   await expect(page.locator('.toolbar-status')).toContainText('Format selection unavailable')
 
   await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+  await page.getByRole('button', { name: 'Sort Ascending', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Sort unavailable')
+  await expect(page.locator('.toolbar-status')).toContainText('200,000 cells')
+
+  await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
   await page.getByRole('button', { name: 'Data Validation...' }).click()
   await page.getByRole('button', { name: /^Validate A1:XFD1000000$/ }).click()
   await expect(page.locator('.toolbar-status')).toContainText('Validate range unavailable')

@@ -33,6 +33,8 @@ The product-readiness fixes add parser budgets of 32,768 input bytes, 1,024 toke
 
 Cross-sheet dependencies use stable sheet identities. After a source edit, the desktop refreshes formula displays whose dependency chain includes that cell. Workbook imports and transaction commits rebuild and validate the complete workbook graph, including cross-sheet cycle detection. A missing sheet produces a reference error.
 
+Aggregates and other formula operations propagate the first underlying error in argument and range order. `IFERROR` can supply a fallback. `IFNA` replaces typed `#N/A` errors and preserves other entries in a range.
+
 Derived function text and `&` concatenation are limited to 1,048,576 UTF-8 bytes, with expanding operations checked before output allocation. Combinatorial iteration and DDB periods are limited to 10,000 work iterations, FACT inputs to 170, FACTDOUBLE to 300 and FIXED decimal places to 1,000. Normalized dates are limited to years 1900–9999 and serial values `0 <= n < 2,958,465` in the existing Gregorian model; Excel's fictitious 1900 leap day is not emulated. Invalid, non-finite and overflowing integer inputs return errors. `PERMUTATIONA(n,k)` returns `n^k` for the supported nonnegative truncated inputs; the historical `PERMUTA` name is retained as an alias.
 
 Named ranges remain interface bookmarks and are not formula identifiers. Imported functions outside the supported set may return a formula error. Structural row and column edits rewrite supported direct A1 references, including absolute markers; check complex imported formulas after a structural change.
@@ -41,7 +43,7 @@ Named ranges remain interface bookmarks and are not formula identifiers. Importe
 
 The native file format remains format version 1. v0.5.0 reads `.900sheets` files written by v0.3.0 and v0.4.0. Files without current stable sheet identities are assigned noncolliding identities on import. v0.5 preserves stable identities, cross-sheet formula text, sparse cells, formats, active sheet, and supported feature metadata on save and reopen.
 
-Native files are limited to 100 MiB and 10,000,000 combined cells and formats. Unsupported native format versions are rejected rather than guessed.
+Native files are limited to 100 MiB and 10,000,000 combined cells and formats. The byte limit applies to reading, saving, and writing crash-recovery snapshots. A save above the limit reports an error before replacing the target file or making a rotating backup. Unsupported native format versions are rejected rather than guessed.
 
 ## Undo and transaction limits
 
@@ -116,7 +118,7 @@ There is no automated Microsoft Excel desktop runner in v0.5.0. Deterministic OO
 
 The workbook engine and virtualized desktop grid accept 1,000,000 rows and 16,384 columns, from `A1` through `XFD1000000`. Only a bounded viewport window is rendered at once. **Go To** accepts one cell or one normalized range inside those bounds. Frozen panes are limited to the first 20 rows and first 20 columns.
 
-Frontend operations that must enumerate every coordinate in a selection are limited to 200,000 cells. This applies to range formatting, copy or cut, paste, chart and pivot input, filters, duplicate removal, validation, conditional formatting, and range locks. Sparse deletion is limited to 200,000 populated cells. The limit is independent of the sparse grid bounds and prevents a full-column or full-sheet selection from allocating an unbounded coordinate list.
+Operations that must enumerate every coordinate in a selection are limited to 200,000 cells. This applies to range formatting, copy or cut, paste, sort, chart and pivot input, filters, duplicate removal, validation, conditional formatting, and range locks. Sort checks the selection area, including blanks, before the backend allocates sort rows and cells. Sparse deletion is limited to 200,000 populated cells.
 
 CSV, JSON, and print output reject dense areas above 5,000,000 cells. Before export, preflight reports the estimated dense work and warns when it reaches 1,000,000 cells. This prevents a sparse high-coordinate cell from causing an unexpectedly large export. XLSX stays sparse, so its preflight reports stored cell and format coordinates instead of applying the dense-grid limit.
 

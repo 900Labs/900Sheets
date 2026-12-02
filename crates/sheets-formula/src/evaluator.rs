@@ -3,6 +3,9 @@ use crate::error::FormulaError;
 use crate::functions::FunctionRegistry;
 use std::collections::HashSet;
 
+// Match the desktop calculation session's value-copy allowance.
+const MAX_IFNA_FALLBACK_COPY_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Number(f64),
@@ -96,10 +99,85 @@ impl Value {
     }
 
     pub fn is_error(&self) -> bool {
+        self.first_error().is_some()
+    }
+
+    fn first_error(&self) -> Option<&FormulaError> {
         match self {
-            Value::Error(_) => true,
-            Value::Array(arr) => arr.iter().any(|v| v.is_error()),
+            Value::Error(error) => Some(error),
+            Value::Array(arr) => arr.iter().find_map(Value::first_error),
+            _ => None,
+        }
+    }
+
+    fn contains_na(&self) -> bool {
+        match self {
+            Value::Error(FormulaError::NotAvailable(_)) => true,
+            Value::Array(values) => values.iter().any(Value::contains_na),
             _ => false,
+        }
+    }
+
+    fn replace_na(
+        &mut self,
+        fallback: &Value,
+        remaining_bytes: &mut usize,
+        provider: &dyn CellProvider,
+    ) -> Result<(), FormulaError> {
+        match self {
+            Value::Array(values) => {
+                if let Value::Array(fallbacks) = fallback {
+                    for (value, fallback) in values.iter_mut().zip(fallbacks) {
+                        value.replace_na(fallback, remaining_bytes, provider)?;
+                    }
+                } else {
+                    for value in values {
+                        value.replace_na(fallback, remaining_bytes, provider)?;
+                    }
+                }
+            }
+            Value::Error(FormulaError::NotAvailable(_)) => {
+                // A replacement occupies one leaf, using the same first-value
+                // projection as the grid if the corresponding fallback is an array.
+                let mut fallback = fallback;
+                while let Value::Array(values) = fallback {
+                    fallback = values.first().unwrap_or(&Value::Empty);
+                }
+                let bytes = fallback.scalar_payload_bytes();
+                *remaining_bytes = remaining_bytes
+                    .checked_sub(bytes)
+                    .ok_or_else(|| {
+                        FormulaError::EvalError(format!(
+                            "IFNA exceeds safe fallback-copy limit of {MAX_IFNA_FALLBACK_COPY_BYTES} bytes"
+                        ))
+                    })?;
+                if bytes != 0 {
+                    provider.reserve_value_copy(bytes)?;
+                }
+                *self = fallback.clone();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn scalar_payload_bytes(&self) -> usize {
+        match self {
+            Value::String(text)
+            | Value::Error(
+                FormulaError::ParseError(text)
+                | FormulaError::EvalError(text)
+                | FormulaError::UnknownFunction(text)
+                | FormulaError::InvalidArguments(text)
+                | FormulaError::RefError(text)
+                | FormulaError::NumError(text)
+                | FormulaError::ValueError(text)
+                | FormulaError::NotAvailable(text),
+            ) => text.len(),
+            Value::Error(FormulaError::TypeMismatch { expected, actual }) => {
+                expected.len().saturating_add(actual.len())
+            }
+            _ => 0,
         }
     }
 
@@ -178,6 +256,10 @@ pub trait CellProvider {
     }
 
     fn leave_evaluation(&self) {}
+
+    fn reserve_value_copy(&self, _bytes: usize) -> Result<(), FormulaError> {
+        Ok(())
+    }
 
     fn get_cell_on_sheet(&self, sheet: &str, row: u32, col: u32) -> Value {
         let _ = (row, col);
@@ -343,8 +425,8 @@ impl Evaluator {
             }
             Expr::UnaryOp { op, operand } => {
                 let val = self.eval_expr(operand, provider, visited);
-                if val.is_error() {
-                    return val;
+                if let Some(error) = val.first_error() {
+                    return Value::Error(error.clone());
                 }
                 match op {
                     UnaryOp::Neg => match val.as_number() {
@@ -360,11 +442,8 @@ impl Evaluator {
             Expr::BinOp { op, left, right } => {
                 let lv = self.eval_expr(left, provider, visited);
                 let rv = self.eval_expr(right, provider, visited);
-                if lv.is_error() {
-                    return lv;
-                }
-                if rv.is_error() {
-                    return rv;
+                if let Some(error) = lv.first_error().or_else(|| rv.first_error()) {
+                    return Value::Error(error.clone());
                 }
                 self.eval_binop(*op, lv, rv)
             }
@@ -379,8 +458,8 @@ impl Evaluator {
                         ));
                     }
                     let cond = self.eval_expr(&args[0], provider, visited);
-                    if cond.is_error() {
-                        return cond;
+                    if let Some(error) = cond.first_error() {
+                        return Value::Error(error.clone());
                     }
                     return match cond.as_boolean() {
                         Ok(true) => {
@@ -423,22 +502,29 @@ impl Evaluator {
                             "IFNA requires 2 arguments".into(),
                         ));
                     }
-                    let val = self.eval_expr(&args[0], provider, visited);
-                    if let Value::Error(FormulaError::NotAvailable(_)) = &val {
-                        self.eval_expr(&args[1], provider, visited)
-                    } else {
-                        val
+                    let mut val = self.eval_expr(&args[0], provider, visited);
+                    if !val.contains_na() {
+                        return val;
                     }
+                    let fallback = self.eval_expr(&args[1], provider, visited);
+                    if !matches!(val, Value::Array(_)) {
+                        return fallback;
+                    }
+                    // Replacement reuses the input array's slots. Bound the total
+                    // heap payload cloned into those slots, including error text.
+                    let mut remaining_bytes = MAX_IFNA_FALLBACK_COPY_BYTES;
+                    if let Err(error) = val.replace_na(&fallback, &mut remaining_bytes, provider) {
+                        return Value::Error(error);
+                    }
+                    val
                 } else {
                     // Eager evaluation for all other functions
                     let arg_values: Vec<Value> = args
                         .iter()
                         .map(|a| self.eval_expr(a, provider, visited))
                         .collect();
-                    for v in &arg_values {
-                        if v.is_error() {
-                            return v.clone();
-                        }
+                    if let Some(error) = arg_values.iter().find_map(Value::first_error) {
+                        return Value::Error(error.clone());
                     }
                     self.registry.call(
                         name,
@@ -724,6 +810,213 @@ mod tests {
         let expr = Parser::parse_formula("SUM(A1:C1)").unwrap();
         let result = evaluator.evaluate(&expr, &provider);
         assert_eq!(result, Value::Number(6.0));
+    }
+
+    #[test]
+    fn error_propagation_projects_first_range_error() {
+        let evaluator = Evaluator::new();
+        let mut provider = SimpleProvider::new();
+        provider.set_number(0, 0, 10.0);
+        provider.set(1, 0, Value::Error(FormulaError::DivisionByZero));
+        provider.set(
+            2,
+            0,
+            Value::Error(FormulaError::NotAvailable("later".into())),
+        );
+
+        for formula in [
+            "SUM(A1:A2)",
+            "SUM(A1:A3,A3)",
+            "-A1:A2",
+            "A1:A2%",
+            "A1:A2+A3",
+            "1+A1:A2",
+            "IF(A1:A2,1,2)",
+            "IFNA(SUM(A1:A2),99)",
+        ] {
+            let expr = Parser::parse_formula(formula).unwrap();
+            let result = evaluator.evaluate(&expr, &provider);
+            assert_eq!(
+                result,
+                Value::Error(FormulaError::DivisionByZero),
+                "{formula}"
+            );
+            assert_eq!(result.to_display(), "#DIV/0!", "{formula}");
+        }
+    }
+
+    #[test]
+    fn error_propagation_supports_lazy_fallbacks_and_range_results() {
+        let evaluator = Evaluator::new();
+        let mut provider = SimpleProvider::new();
+        provider.set_number(0, 0, 10.0);
+        let na = Value::Error(FormulaError::NotAvailable("missing row".into()));
+        provider.set(1, 0, Value::Array(vec![Value::Number(11.0), na.clone()]));
+        provider.set_number(0, 1, 20.0);
+        provider.set_number(1, 1, 30.0);
+
+        for (formula, expected) in [
+            ("SUM(A1:A2)", na.clone()),
+            (
+                "IFNA(A1:A2,99)",
+                Value::Array(vec![
+                    Value::Number(10.0),
+                    Value::Array(vec![Value::Number(11.0), Value::Number(99.0)]),
+                ]),
+            ),
+            ("IFNA(SUM(A1:A2),99)+1", Value::Number(100.0)),
+            ("IFERROR(SUM(A1:A2),SUM(B1:B2))", Value::Number(50.0)),
+            ("IF(TRUE,7,SUM(A1:A2))", Value::Number(7.0)),
+            ("SUM(IF(TRUE,B1:B2,A1:A2))", Value::Number(50.0)),
+            (
+                "IFERROR(B1:B2,SUM(A1:A2))",
+                Value::Array(vec![Value::Number(20.0), Value::Number(30.0)]),
+            ),
+            (
+                "IFNA(B1:B2,SUM(A1:A2))",
+                Value::Array(vec![Value::Number(20.0), Value::Number(30.0)]),
+            ),
+            (
+                "IF(TRUE,A1:A2,0)",
+                Value::Array(vec![
+                    Value::Number(10.0),
+                    Value::Array(vec![Value::Number(11.0), na]),
+                ]),
+            ),
+        ] {
+            let expr = Parser::parse_formula(formula).unwrap();
+            assert_eq!(evaluator.evaluate(&expr, &provider), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn ifna_replaces_only_na_cells_and_matches_array_fallback_positions() {
+        let evaluator = Evaluator::new();
+        let mut provider = SimpleProvider::new();
+        let na = Value::Error(FormulaError::NotAvailable("missing row".into()));
+        let div_zero = Value::Error(FormulaError::DivisionByZero);
+        provider.set_number(0, 0, 10.0);
+        provider.set(1, 0, na.clone());
+        provider.set(2, 0, div_zero.clone());
+        provider.set(3, 0, na.clone());
+        provider.set_number(0, 1, 40.0);
+        provider.set_number(1, 1, 50.0);
+
+        for (formula, expected) in [
+            (
+                "IFNA(A1:A2,99)",
+                Value::Array(vec![Value::Number(10.0), Value::Number(99.0)]),
+            ),
+            (
+                "IFNA(A1:A4,99)",
+                Value::Array(vec![
+                    Value::Number(10.0),
+                    Value::Number(99.0),
+                    div_zero.clone(),
+                    Value::Number(99.0),
+                ]),
+            ),
+            (
+                "IFNA(A3:A4,99)",
+                Value::Array(vec![div_zero, Value::Number(99.0)]),
+            ),
+            (
+                "IFNA(A1:A4,B1:B2)",
+                Value::Array(vec![
+                    Value::Number(10.0),
+                    Value::Number(50.0),
+                    Value::Error(FormulaError::DivisionByZero),
+                    na,
+                ]),
+            ),
+            (
+                "IFNA(A2,B1:B2)",
+                Value::Array(vec![Value::Number(40.0), Value::Number(50.0)]),
+            ),
+        ] {
+            let expr = Parser::parse_formula(formula).unwrap();
+            assert_eq!(evaluator.evaluate(&expr, &provider), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn ifna_evaluates_fallback_once_and_bounds_broadcast_payload() {
+        struct CountingProvider {
+            cells: SimpleProvider,
+            fallback_reads: std::cell::Cell<usize>,
+            remaining_copy_bytes: std::cell::Cell<Option<usize>>,
+        }
+
+        impl CellProvider for CountingProvider {
+            fn get_cell(&self, row: u32, col: u32) -> Value {
+                if col == 1 {
+                    self.fallback_reads.set(self.fallback_reads.get() + 1);
+                }
+                self.cells.get_cell(row, col)
+            }
+
+            fn get_raw(&self, row: u32, col: u32) -> String {
+                self.cells.get_raw(row, col)
+            }
+
+            fn reserve_value_copy(&self, bytes: usize) -> Result<(), FormulaError> {
+                if let Some(remaining) = self.remaining_copy_bytes.get() {
+                    let remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+                        FormulaError::EvalError("Shared copy budget exhausted".into())
+                    })?;
+                    self.remaining_copy_bytes.set(Some(remaining));
+                }
+                Ok(())
+            }
+        }
+
+        let mut provider = CountingProvider {
+            cells: SimpleProvider::new(),
+            fallback_reads: std::cell::Cell::new(0),
+            remaining_copy_bytes: std::cell::Cell::new(None),
+        };
+        let na = Value::Error(FormulaError::NotAvailable("missing row".into()));
+        for row in 0..33 {
+            provider.cells.set(row, 0, na.clone());
+        }
+        provider
+            .cells
+            .set(33, 0, Value::Error(FormulaError::DivisionByZero));
+        provider.cells.set_number(34, 0, 10.0);
+        provider
+            .cells
+            .set_string(0, 1, &"x".repeat(crate::functions::MAX_FUNCTION_TEXT_BYTES));
+
+        let evaluator = Evaluator::new();
+        let expr = Parser::parse_formula("IFNA(A34:A35,B1)").unwrap();
+        assert_eq!(
+            evaluator.evaluate(&expr, &provider),
+            Value::Array(vec![
+                Value::Error(FormulaError::DivisionByZero),
+                Value::Number(10.0)
+            ]),
+        );
+        assert_eq!(provider.fallback_reads.get(), 0);
+
+        let expr = Parser::parse_formula("IFNA(A1:A33,B1)").unwrap();
+        assert!(matches!(
+            evaluator.evaluate(&expr, &provider),
+            Value::Error(FormulaError::EvalError(message)) if message.contains("fallback-copy limit")
+        ));
+        assert_eq!(provider.fallback_reads.get(), 1);
+
+        provider
+            .remaining_copy_bytes
+            .set(Some(3 * crate::functions::MAX_FUNCTION_TEXT_BYTES));
+        let expr = Parser::parse_formula("SUM(IFNA(A1:A2,B1),IFNA(A1:A2,B1))").unwrap();
+        assert_eq!(
+            evaluator.evaluate(&expr, &provider),
+            Value::Error(FormulaError::EvalError(
+                "Shared copy budget exhausted".into()
+            )),
+        );
+        assert_eq!(provider.remaining_copy_bytes.get(), Some(0));
+        assert_eq!(provider.fallback_reads.get(), 3);
     }
 
     #[test]
