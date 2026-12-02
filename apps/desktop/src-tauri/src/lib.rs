@@ -274,6 +274,10 @@ impl<'a> CellProvider for TauriProvider<'a> {
         self.session.depth.set(self.session.depth.get() - 1);
     }
 
+    fn reserve_value_copy(&self, bytes: usize) -> Result<(), sheets_formula::error::FormulaError> {
+        self.session.reserve_value_bytes(bytes)
+    }
+
     fn get_cell(&self, row: u32, col: u32) -> Value {
         self.get_cell_by_sheet_id(self.current_sheet_id, row, col)
     }
@@ -4760,6 +4764,26 @@ mod tests {
             .find(|cell| (cell.row, cell.col) == (1, 1))
             .unwrap();
         assert_eq!(fallback.numeric_value, Some(25.0));
+    }
+
+    #[test]
+    fn snapshot_preserves_valid_values_in_an_ifna_range() {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "10".into());
+        sheet.set_cell_value(1, 0, "=NA()".into());
+        sheet.set_cell_value(0, 1, "=IFNA(A1:A2,99)".into());
+        sheet.set_cell_value(1, 1, "=SUM(IFNA(A1:A2,99))".into());
+
+        let snapshot = sheet_data(&workbook, 0).unwrap();
+        let cell = |row| {
+            snapshot
+                .iter()
+                .find(|cell| (cell.row, cell.col) == (row, 1))
+                .unwrap()
+        };
+        assert_eq!(cell(0).display, "10");
+        assert_eq!(cell(1).numeric_value, Some(109.0));
     }
 
     #[test]

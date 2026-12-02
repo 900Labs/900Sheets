@@ -13,7 +13,7 @@ sheets-chart = { path = "../sheets-chart" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-zip = "2"
+zip = "9.9"
 roxmltree = "0.20"
 
 [dev-dependencies]

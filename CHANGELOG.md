@@ -12,6 +12,8 @@
 
 - Native Save and crash recovery enforce the same 100 MiB limit as native Open before writing a file.
 - Aggregate formulas and other operations surface the first underlying error from a referenced range.
+- `IFNA` applies its fallback to individual `#N/A` values while preserving the other entries in a range.
+- Updated the ZIP dependency and refreshed the Rust and frontend lockfiles to address the dependency audit findings.
 - Case-insensitive Find and Replace uses the original UTF-8 character boundaries when case conversion changes a character's byte length.
 - Sort rejects selections above 200,000 cells before allocating space or changing the workbook.
 - Startup recovery cancellation retains snapshots for later inspection and restore.

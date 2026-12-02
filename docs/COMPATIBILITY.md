@@ -33,7 +33,7 @@ The product-readiness fixes add parser budgets of 32,768 input bytes, 1,024 toke
 
 Cross-sheet dependencies use stable sheet identities. After a source edit, the desktop refreshes formula displays whose dependency chain includes that cell. Workbook imports and transaction commits rebuild and validate the complete workbook graph, including cross-sheet cycle detection. A missing sheet produces a reference error.
 
-Aggregates and other formula operations propagate the first underlying error in argument and range order. `IFERROR` can supply a fallback, and `IFNA` handles a typed `#N/A` error specifically.
+Aggregates and other formula operations propagate the first underlying error in argument and range order. `IFERROR` can supply a fallback. `IFNA` replaces typed `#N/A` errors and preserves other entries in a range.
 
 Derived function text and `&` concatenation are limited to 1,048,576 UTF-8 bytes, with expanding operations checked before output allocation. Combinatorial iteration and DDB periods are limited to 10,000 work iterations, FACT inputs to 170, FACTDOUBLE to 300 and FIXED decimal places to 1,000. Normalized dates are limited to years 1900–9999 and serial values `0 <= n < 2,958,465` in the existing Gregorian model; Excel's fictitious 1900 leap day is not emulated. Invalid, non-finite and overflowing integer inputs return errors. `PERMUTATIONA(n,k)` returns `n^k` for the supported nonnegative truncated inputs; the historical `PERMUTA` name is retained as an alias.
 

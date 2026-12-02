@@ -22,6 +22,13 @@ Keep native workbooks reopenable and make calculation, text replacement, and lar
 - Find and Replace coverage includes Turkish dotted I, the Kelvin sign, contextual Greek sigma, and partial lowercase expansions.
 - Sort tests cover the exact limit, oversized sparse selections, and regular Sort behavior. Chromium exercises the rejection through the Data menu.
 
+## Draft review follow-up
+
+- `IFNA` keeps valid entries and replaces `#N/A` values individually. The desktop regression checks that `IFNA(A1:A2,99)` displays `10` for a range containing `10` and `#N/A`, and that its sum is `109`.
+- The Rust audit update resolves `cookie` 0.18.3, `url` 2.5.9, `zip` 9.9.0, `zstd` 0.14.5, `zstd-safe` 8.4.0, and `zstd-sys` 2.2.0+zstd.1.6.0.
+- The frontend audit update resolves `devalue` 5.9.3, `source-map-js` 1.2.2, and Vite 8.1.6.
+- The updated checkout passed `cargo audit`, `npm audit --prefix apps/desktop`, and the full local quality gate with 575 Rust tests, 31 Node tests, and 51 Chromium tests.
+
 ## Decisions
 
 - Save and crash recovery use the same byte limit as Open.
