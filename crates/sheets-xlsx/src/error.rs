@@ -12,6 +12,8 @@ pub enum XlsxError {
     InvalidFormat(String),
     #[error("File too large: {0} bytes (max {1})")]
     FileTooLarge(u64, u64),
+    #[error("XLSX import exceeds the limit of {max} {resource}. Save a smaller workbook or split it into multiple files.")]
+    ImportLimit { resource: &'static str, max: u64 },
     #[error("Too many cells: {0} (max {1})")]
     TooManyCells(usize, usize),
 }

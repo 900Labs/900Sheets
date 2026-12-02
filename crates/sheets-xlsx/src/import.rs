@@ -13,24 +13,171 @@ use sheets_validation::{
 use std::collections::HashMap;
 use std::io::Read;
 
-const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
+pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 const MAX_XML_ENTRY_SIZE: u64 = 25 * 1024 * 1024;
 const MAX_CELLS: usize = 10_000_000;
 const MAX_ROWS: u32 = 1_000_000;
 const MAX_COLS: u32 = 16_384;
 const MAX_FEATURE_RECORDS: usize = 100_000;
 
+// Allow several full-size parts while keeping decompression and owned cell text
+// well below the desktop memory target. Count optional and repeated part lookups
+// as work, including empty parts and lookups whose target is absent.
+const MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ARCHIVE_MEMBERS: usize = 16_384;
+const MAX_PART_READS: usize = 32_768;
+const MAX_WORKSHEETS: usize = 1_024;
+const MAX_OWNED_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ImportLimits {
+    entry_bytes: u64,
+    decompressed_bytes: u64,
+    archive_members: usize,
+    part_reads: usize,
+    worksheets: usize,
+    owned_text_bytes: usize,
+}
+
+const LIMITS: ImportLimits = ImportLimits {
+    entry_bytes: MAX_XML_ENTRY_SIZE,
+    decompressed_bytes: MAX_DECOMPRESSED_BYTES,
+    archive_members: MAX_ARCHIVE_MEMBERS,
+    part_reads: MAX_PART_READS,
+    worksheets: MAX_WORKSHEETS,
+    owned_text_bytes: MAX_OWNED_TEXT_BYTES,
+};
+
+fn limit_error(resource: &'static str, max: u64) -> XlsxError {
+    XlsxError::ImportLimit { resource, max }
+}
+
+struct PartReader<R> {
+    reader: R,
+    members: HashMap<String, zip::read::OwnedZipFileEntry>,
+    limits: ImportLimits,
+    bytes_remaining: u64,
+    reads_remaining: usize,
+}
+
+impl<R: Read + std::io::Seek> PartReader<R> {
+    fn new(mut reader: R, limits: ImportLimits) -> Result<Self, XlsxError> {
+        // Check the central directory count before building the index. Use
+        // the same directory for both the check and the indexed lookups.
+        let mut directory =
+            zip::unstable::read::ZipIterable::try_new(&mut reader, Default::default())?;
+        if directory.len() > limits.archive_members {
+            return Err(limit_error(
+                "ZIP archive members",
+                limits.archive_members as u64,
+            ));
+        }
+        let mut members = HashMap::with_capacity(directory.len());
+        for entry in directory.files()? {
+            let entry = entry?;
+            let name = entry.name()?.into_owned();
+            if members.insert(name, entry.into()).is_some() {
+                return Err(XlsxError::InvalidFormat("Duplicate ZIP part name".into()));
+            }
+        }
+        Ok(Self {
+            reader,
+            members,
+            limits,
+            bytes_remaining: limits.decompressed_bytes,
+            reads_remaining: limits.part_reads,
+        })
+    }
+
+    fn read(&mut self, name: &str) -> Result<String, XlsxError> {
+        self.reads_remaining = self
+            .reads_remaining
+            .checked_sub(1)
+            .ok_or_else(|| limit_error("ZIP part lookups", self.limits.part_reads as u64))?;
+        let member = self
+            .members
+            .get(name)
+            .ok_or(zip::result::ZipError::FileNotFound)?;
+        let entry_limit = self.limits.entry_bytes;
+        let byte_limit = self.bytes_remaining.min(entry_limit);
+        let limit_exceeded = |size| {
+            if self.bytes_remaining < entry_limit {
+                limit_error(
+                    "total decompressed XLSX bytes",
+                    self.limits.decompressed_bytes,
+                )
+            } else {
+                XlsxError::FileTooLarge(size, entry_limit)
+            }
+        };
+        if member.size() > byte_limit {
+            return Err(limit_exceeded(member.size()));
+        }
+        let file = member
+            .as_ref()
+            .with_reader(&mut self.reader, Default::default())?;
+        let mut content = Vec::new();
+        file.take(byte_limit + 1).read_to_end(&mut content)?;
+        if content.len() as u64 > byte_limit {
+            return Err(limit_exceeded(content.len() as u64));
+        }
+        self.bytes_remaining -= content.len() as u64;
+        String::from_utf8(content).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error()).into()
+        })
+    }
+}
+
+struct OwnedImportBudget {
+    cells: usize,
+    text_remaining: usize,
+    text_limit: usize,
+}
+
+impl OwnedImportBudget {
+    fn new(text_limit: usize) -> Self {
+        Self {
+            cells: 0,
+            text_remaining: text_limit,
+            text_limit,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), XlsxError> {
+        self.text_remaining = self
+            .text_remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| limit_error("owned XLSX text bytes", self.text_limit as u64))?;
+        Ok(())
+    }
+
+    fn charge_cell(&mut self) -> Result<(), XlsxError> {
+        if self.cells == MAX_CELLS {
+            return Err(XlsxError::TooManyCells(MAX_CELLS + 1, MAX_CELLS));
+        }
+        self.cells += 1;
+        Ok(())
+    }
+}
+
 pub fn import_workbook(data: &[u8]) -> Result<Workbook, XlsxError> {
     Ok(import_document(data)?.workbook)
 }
 
 pub fn import_document(data: &[u8]) -> Result<XlsxDocument, XlsxError> {
+    import_document_with_limits(data, LIMITS)
+}
+
+fn import_document_with_limits(
+    data: &[u8],
+    limits: ImportLimits,
+) -> Result<XlsxDocument, XlsxError> {
     if data.len() as u64 > MAX_FILE_SIZE {
         return Err(XlsxError::FileTooLarge(data.len() as u64, MAX_FILE_SIZE));
     }
 
     let cursor = std::io::Cursor::new(data);
-    let mut archive = zip::ZipArchive::new(cursor)?;
+    let mut archive = PartReader::new(cursor, limits)?;
 
     let shared_strings = read_shared_strings(&mut archive)?;
     let sheets = read_workbook_xml(&mut archive)?;
@@ -52,7 +199,7 @@ pub fn import_document(data: &[u8]) -> Result<XlsxDocument, XlsxError> {
             .map_err(|error| XlsxError::InvalidFormat(error.to_string()))?;
     }
 
-    let mut total_cells = 0usize;
+    let mut owned_budget = OwnedImportBudget::new(limits.owned_text_bytes);
     let mut total_features = 0usize;
     let mut sheet_features = Vec::with_capacity(sheets.len());
     for (i, (_, relationship_id)) in sheets.iter().enumerate() {
@@ -61,21 +208,17 @@ pub fn import_document(data: &[u8]) -> Result<XlsxDocument, XlsxError> {
                 "Workbook sheet relationship {relationship_id} was not found"
             ))
         })?;
-        let xml = read_zip_file(&mut archive, sheet_file)?;
-        let cells = parse_sheet_xml(&xml, &shared_strings)?;
-        total_cells += cells.len();
-        if total_cells > MAX_CELLS {
-            return Err(XlsxError::TooManyCells(total_cells, MAX_CELLS));
-        }
+        let xml = archive.read(sheet_file)?;
+        let cells = parse_sheet_xml(&xml, &shared_strings, &mut owned_budget)?;
         if let Some(sheet) = workbook.sheet_mut(i) {
             for ((row, col), value) in cells {
                 sheet.set_cell(row, col, value);
             }
-            apply_styles(sheet, &xml, &styles);
+            apply_styles(sheet, &xml, &styles, &mut owned_budget)?;
         }
-        let mut features = parse_sheet_features(&xml, &styles)?;
-        features.tables = parse_sheet_tables(&mut archive, sheet_file, &xml)?;
-        features.charts = parse_sheet_charts(&mut archive, sheet_file, &xml)?;
+        let mut features = parse_sheet_features(&xml, &styles, &mut owned_budget)?;
+        features.tables = parse_sheet_tables(&mut archive, sheet_file, &xml, &mut owned_budget)?;
+        features.charts = parse_sheet_charts(&mut archive, sheet_file, &xml, &mut owned_budget)?;
         total_features = total_features
             .checked_add(features.validations.len())
             .and_then(|count| count.checked_add(features.conditional_formats.len()))
@@ -96,45 +239,10 @@ pub fn import_document(data: &[u8]) -> Result<XlsxDocument, XlsxError> {
     })
 }
 
-fn read_zip_file<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    name: &str,
-) -> Result<String, XlsxError> {
-    read_zip_file_with_limit(archive, name, MAX_XML_ENTRY_SIZE)
-}
-
-fn read_zip_file_with_limit<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    name: &str,
-    max_entry_size: u64,
-) -> Result<String, XlsxError> {
-    let file = archive.by_name(name)?;
-    if file.size() > max_entry_size {
-        return Err(XlsxError::FileTooLarge(file.size(), max_entry_size));
-    }
-    let mut content = String::new();
-    let mut limited = file.take(max_entry_size + 1);
-    limited.read_to_string(&mut content)?;
-    if content.len() as u64 > max_entry_size {
-        return Err(XlsxError::FileTooLarge(
-            content.len() as u64,
-            max_entry_size,
-        ));
-    }
-    Ok(content)
-}
-
-fn read_shared_strings<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
+fn read_shared_strings<R: Read + std::io::Seek>(
+    archive: &mut PartReader<R>,
 ) -> Result<Vec<String>, XlsxError> {
-    read_shared_strings_with_limit(archive, MAX_XML_ENTRY_SIZE)
-}
-
-fn read_shared_strings_with_limit<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    max_entry_size: u64,
-) -> Result<Vec<String>, XlsxError> {
-    let xml = match read_zip_file_with_limit(archive, "xl/sharedStrings.xml", max_entry_size) {
+    let xml = match archive.read("xl/sharedStrings.xml") {
         Ok(content) => content,
         Err(XlsxError::Zip(zip::result::ZipError::FileNotFound)) => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -143,25 +251,26 @@ fn read_shared_strings_with_limit<R: std::io::Read + std::io::Seek>(
     let doc = Document::parse(&xml)?;
     let mut strings = Vec::new();
 
-    for node in doc.descendants() {
-        if node.has_tag_name("si") {
-            let text: String = node
-                .descendants()
-                .filter(|n| n.has_tag_name("t"))
-                .filter_map(|n| n.text())
-                .collect::<Vec<_>>()
-                .join("");
-            strings.push(text);
-        }
+    for node in doc
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("si"))
+    {
+        let text = node
+            .descendants()
+            .filter(|n| n.has_tag_name("t"))
+            .filter_map(|n| n.text())
+            .collect::<String>();
+        strings.push(text);
     }
 
     Ok(strings)
 }
 
 fn read_workbook_xml<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
+    archive: &mut PartReader<R>,
 ) -> Result<Vec<(String, String)>, XlsxError> {
-    let xml = read_zip_file(archive, "xl/workbook.xml")?;
+    let xml = archive.read("xl/workbook.xml")?;
     let doc = Document::parse(&xml)?;
 
     let mut sheets = Vec::new();
@@ -173,6 +282,9 @@ fn read_workbook_xml<R: std::io::Read + std::io::Seek>(
                     .find(|attribute| attribute.name() == "id")
                     .map(|attribute| attribute.value()),
             ) {
+                if sheets.len() == archive.limits.worksheets {
+                    return Err(limit_error("worksheets", archive.limits.worksheets as u64));
+                }
                 sheets.push((name.to_string(), relationship_id.to_string()));
             }
         }
@@ -181,9 +293,9 @@ fn read_workbook_xml<R: std::io::Read + std::io::Seek>(
 }
 
 fn read_workbook_rels<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
+    archive: &mut PartReader<R>,
 ) -> Result<HashMap<String, String>, XlsxError> {
-    let xml = read_zip_file(archive, "xl/_rels/workbook.xml.rels")?;
+    let xml = archive.read("xl/_rels/workbook.xml.rels")?;
     let doc = Document::parse(&xml)?;
 
     let mut targets = HashMap::new();
@@ -222,9 +334,14 @@ fn sheet_directory(sheet_file: &str) -> &str {
 
 /// Resolve a relationship target that may be package-relative (starting with
 /// `/`), part-relative, or use `..` segments, to a normalized archive path.
-fn normalize_zip_path(dir: &str, target: &str) -> String {
+fn normalize_zip_path(
+    dir: &str,
+    target: &str,
+    budget: &mut OwnedImportBudget,
+) -> Result<String, XlsxError> {
     if let Some(stripped) = target.strip_prefix('/') {
-        return stripped.to_string();
+        budget.charge(stripped.len())?;
+        return Ok(stripped.to_string());
     }
     let mut parts: Vec<&str> = Vec::new();
     if !dir.is_empty() {
@@ -239,7 +356,11 @@ fn normalize_zip_path(dir: &str, target: &str) -> String {
             s => parts.push(s),
         }
     }
-    parts.join("/")
+    // The owner directory can be repeated across many relative targets.
+    let path_len =
+        parts.iter().map(|part| part.len()).sum::<usize>() + parts.len().saturating_sub(1);
+    budget.charge(path_len)?;
+    Ok(parts.join("/"))
 }
 
 /// Read a worksheet's relationship part and return the relationships of a
@@ -248,12 +369,13 @@ fn normalize_zip_path(dir: &str, target: &str) -> String {
 /// example `/table`, `/drawing`, or `/chart`. Missing relationship parts are
 /// treated as an empty set.
 fn read_relationship_targets<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
+    archive: &mut PartReader<R>,
     owner_file: &str,
     type_suffix: &str,
+    budget: &mut OwnedImportBudget,
 ) -> Result<HashMap<String, String>, XlsxError> {
     let rels_path = worksheet_rels_path(owner_file);
-    let xml = match read_zip_file(archive, &rels_path) {
+    let xml = match archive.read(&rels_path) {
         Ok(content) => content,
         Err(XlsxError::Zip(zip::result::ZipError::FileNotFound)) => return Ok(HashMap::new()),
         Err(error) => return Err(error),
@@ -270,7 +392,10 @@ fn read_relationship_targets<R: std::io::Read + std::io::Seek>(
             continue;
         }
         if let (Some(id), Some(target)) = (node.attribute("Id"), node.attribute("Target")) {
-            targets.insert(id.to_string(), normalize_zip_path(owner_dir, target));
+            targets.insert(
+                id.to_string(),
+                normalize_zip_path(owner_dir, target, budget)?,
+            );
         }
     }
     Ok(targets)
@@ -281,11 +406,12 @@ fn read_relationship_targets<R: std::io::Read + std::io::Seek>(
 /// sheet. Malformed or out-of-bounds tables are skipped rather than failing
 /// the whole import, matching how unsupported validation types are handled.
 fn parse_sheet_tables<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
+    archive: &mut PartReader<R>,
     sheet_file: &str,
     worksheet_xml: &str,
+    budget: &mut OwnedImportBudget,
 ) -> Result<Vec<Table>, XlsxError> {
-    let table_targets = read_relationship_targets(archive, sheet_file, "/table")?;
+    let table_targets = read_relationship_targets(archive, sheet_file, "/table", budget)?;
     if table_targets.is_empty() {
         return Ok(Vec::new());
     }
@@ -308,7 +434,7 @@ fn parse_sheet_tables<R: std::io::Read + std::io::Seek>(
         let Some(target) = table_targets.get(&relationship_id) else {
             continue;
         };
-        let xml = read_zip_file(archive, target)?;
+        let xml = archive.read(target)?;
         if let Some(table) = parse_table_part(&xml)? {
             tables.push(table);
         }
@@ -405,11 +531,12 @@ fn parse_table_part(xml: &str) -> Result<Option<Table>, XlsxError> {
 /// resolved, are skipped rather than failing the whole import, matching how
 /// unsupported table and validation records are handled.
 fn parse_sheet_charts<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
+    archive: &mut PartReader<R>,
     sheet_file: &str,
     worksheet_xml: &str,
+    budget: &mut OwnedImportBudget,
 ) -> Result<Vec<ChartObject>, XlsxError> {
-    let drawing_targets = read_relationship_targets(archive, sheet_file, "/drawing")?;
+    let drawing_targets = read_relationship_targets(archive, sheet_file, "/drawing", budget)?;
     if drawing_targets.is_empty() {
         return Ok(Vec::new());
     }
@@ -432,17 +559,17 @@ fn parse_sheet_charts<R: std::io::Read + std::io::Seek>(
         let Some(drawing_path) = drawing_targets.get(&relationship_id) else {
             continue;
         };
-        let drawing_xml = read_zip_file(archive, drawing_path)?;
+        let drawing_xml = archive.read(drawing_path)?;
         let anchored_charts = parse_drawing_anchors(&drawing_xml)?;
         if anchored_charts.is_empty() {
             continue;
         }
-        let chart_targets = read_relationship_targets(archive, drawing_path, "/chart")?;
+        let chart_targets = read_relationship_targets(archive, drawing_path, "/chart", budget)?;
         for (anchor, chart_rid) in anchored_charts {
             let Some(chart_path) = chart_targets.get(&chart_rid) else {
                 continue;
             };
-            let chart_xml = read_zip_file(archive, chart_path)?;
+            let chart_xml = archive.read(chart_path)?;
             if let Some(mut chart) = parse_chart_space(&chart_xml)? {
                 chart.anchor = anchor;
                 charts.push(chart);
@@ -779,17 +906,10 @@ fn builtin_number_format(id: usize) -> Option<&'static str> {
     }
 }
 
-fn read_styles<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
+fn read_styles<R: Read + std::io::Seek>(
+    archive: &mut PartReader<R>,
 ) -> Result<XlsxStyles, XlsxError> {
-    read_styles_with_limit(archive, MAX_XML_ENTRY_SIZE)
-}
-
-fn read_styles_with_limit<R: std::io::Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    max_entry_size: u64,
-) -> Result<XlsxStyles, XlsxError> {
-    let xml = match read_zip_file_with_limit(archive, "xl/styles.xml", max_entry_size) {
+    let xml = match archive.read("xl/styles.xml") {
         Ok(content) => content,
         Err(XlsxError::Zip(zip::result::ZipError::FileNotFound)) => {
             return Ok(XlsxStyles::default())
@@ -967,7 +1087,11 @@ fn parse_differential_format(node: roxmltree::Node<'_, '_>) -> CellFormat {
     format
 }
 
-fn parse_sheet_features(xml: &str, styles: &XlsxStyles) -> Result<XlsxSheetFeatures, XlsxError> {
+fn parse_sheet_features(
+    xml: &str,
+    styles: &XlsxStyles,
+    budget: &mut OwnedImportBudget,
+) -> Result<XlsxSheetFeatures, XlsxError> {
     let doc = Document::parse(xml)?;
     let mut features = XlsxSheetFeatures::default();
 
@@ -1007,12 +1131,26 @@ fn parse_sheet_features(xml: &str, styles: &XlsxStyles) -> Result<XlsxSheetFeatu
             prompt_title: node.attribute("promptTitle").map(str::to_string),
             prompt_message: node.attribute("prompt").map(str::to_string),
         };
+        let validation_text_bytes = [
+            &validation.formula1,
+            &validation.formula2,
+            &validation.source,
+            &validation.error_title,
+            &validation.error_message,
+            &validation.prompt_title,
+            &validation.prompt_message,
+        ]
+        .into_iter()
+        .filter_map(Option::as_deref)
+        .map(str::len)
+        .sum();
         for range in parse_sqref(node.attribute("sqref").unwrap_or(""))? {
             if features.validations.len() >= MAX_FEATURE_RECORDS {
                 return Err(XlsxError::InvalidFormat(format!(
                     "Worksheet contains more than {MAX_FEATURE_RECORDS} validation ranges"
                 )));
             }
+            budget.charge(validation_text_bytes)?;
             features.validations.push(ValidationRule {
                 range,
                 validation: validation.clone(),
@@ -1039,18 +1177,32 @@ fn parse_sheet_features(xml: &str, styles: &XlsxStyles) -> Result<XlsxSheetFeatu
                 Some("duplicateValues") => ConditionType::Duplicate,
                 _ => continue,
             };
-            let values: Vec<String> = node
+            let mut values = node
                 .children()
                 .filter(|child| child.has_tag_name("formula"))
-                .filter_map(|child| child.text().map(str::to_string))
-                .collect();
+                .filter_map(|child| child.text());
+            let value1 = if matches!(
+                condition_type,
+                ConditionType::TextContains
+                    | ConditionType::TextNotContains
+                    | ConditionType::TextBeginsWith
+                    | ConditionType::TextEndsWith
+            ) {
+                values.next();
+                node.attribute("text")
+            } else {
+                values.next()
+            };
+            let value2 = values.next();
             let dxf_id = node
                 .attribute("dxfId")
                 .and_then(|value| value.parse::<usize>().ok());
-            let format = dxf_id
-                .and_then(|index| styles.differential_formats.get(index))
-                .cloned()
-                .unwrap_or_default();
+            let format = dxf_id.and_then(|index| styles.differential_formats.get(index));
+            let adds_formula_prefix = condition_type == ConditionType::Formula && value1.is_some();
+            let text_bytes = value1.map_or(0, str::len)
+                + value2.map_or(0, str::len)
+                + usize::from(adds_formula_prefix)
+                + format.map_or(0, format_text_bytes);
             for range in &ranges {
                 if features.conditional_formats.len() >= MAX_FEATURE_RECORDS {
                     return Err(XlsxError::InvalidFormat(format!(
@@ -1058,32 +1210,24 @@ fn parse_sheet_features(xml: &str, styles: &XlsxStyles) -> Result<XlsxSheetFeatu
                     )));
                 }
                 rule_counter += 1;
+                let id = format!("xlsx-cf-{rule_counter}");
+                budget.charge(text_bytes + id.len())?;
                 features.conditional_formats.push(ConditionalFormat {
-                    id: format!("xlsx-cf-{rule_counter}"),
+                    id,
                     condition_type: condition_type.clone(),
                     range: *range,
                     operator: node
                         .attribute("operator")
                         .and_then(parse_condition_operator),
-                    value1: if matches!(
-                        condition_type,
-                        ConditionType::TextContains
-                            | ConditionType::TextNotContains
-                            | ConditionType::TextBeginsWith
-                            | ConditionType::TextEndsWith
-                    ) {
-                        node.attribute("text").map(str::to_string)
-                    } else {
-                        values.first().map(|value| {
-                            if condition_type == ConditionType::Formula {
-                                format!("={value}")
-                            } else {
-                                value.clone()
-                            }
-                        })
-                    },
-                    value2: values.get(1).cloned(),
-                    format: format.clone(),
+                    value1: value1.map(|value| {
+                        if adds_formula_prefix {
+                            format!("={value}")
+                        } else {
+                            value.to_string()
+                        }
+                    }),
+                    value2: value2.map(str::to_string),
+                    format: format.cloned().unwrap_or_default(),
                     priority: node
                         .attribute("priority")
                         .and_then(|value| value.parse().ok())
@@ -1185,11 +1329,36 @@ fn parse_range_ref(value: &str) -> Option<(u32, u32, u32, u32)> {
     Some((start.0, start.1, end.0, end.1))
 }
 
-fn apply_styles(sheet: &mut sheets_core::sheet::Sheet, xml: &str, styles: &XlsxStyles) {
-    let doc = match Document::parse(xml) {
-        Ok(d) => d,
-        Err(_) => return,
-    };
+fn format_text_bytes(format: &CellFormat) -> usize {
+    [
+        &format.font_name,
+        &format.font_color,
+        &format.bg_color,
+        &format.number_format,
+    ]
+    .into_iter()
+    .filter_map(Option::as_deref)
+    .chain(
+        [
+            &format.border_top,
+            &format.border_bottom,
+            &format.border_left,
+            &format.border_right,
+        ]
+        .into_iter()
+        .filter_map(|border| border.as_ref()?.color.as_deref()),
+    )
+    .map(str::len)
+    .sum()
+}
+
+fn apply_styles(
+    sheet: &mut sheets_core::sheet::Sheet,
+    xml: &str,
+    styles: &XlsxStyles,
+    budget: &mut OwnedImportBudget,
+) -> Result<(), XlsxError> {
+    let doc = Document::parse(xml)?;
 
     for node in doc.descendants() {
         if node.has_tag_name("c") {
@@ -1206,36 +1375,48 @@ fn apply_styles(sheet: &mut sheets_core::sheet::Sheet, xml: &str, styles: &XlsxS
                 continue;
             }
             let xf = &styles.cell_xfs[style_idx];
-            let mut fmt = CellFormat::default();
-            if xf.font_id < styles.fonts.len() {
-                fmt = fmt.merge(&styles.fonts[xf.font_id]);
-            }
-            if xf.fill_id < styles.fills.len() && !styles.fills[xf.fill_id].is_empty() {
-                fmt.bg_color = Some(styles.fills[xf.fill_id].clone());
-            }
-            if xf.border_id < styles.borders.len() {
-                fmt = fmt.merge(&styles.borders[xf.border_id]);
-            }
-            fmt = fmt.merge(&xf.alignment);
-            if let Some(number_format) = styles
+            let font = styles.fonts.get(xf.font_id);
+            let fill = styles.fills.get(xf.fill_id).filter(|fill| !fill.is_empty());
+            let border = styles.borders.get(xf.border_id);
+            let number_format = styles
                 .num_fmts
                 .get(&xf.num_fmt_id)
-                .cloned()
-                .or_else(|| builtin_number_format(xf.num_fmt_id).map(str::to_string))
-            {
-                fmt.number_format = Some(number_format);
+                .map(String::as_str)
+                .or_else(|| builtin_number_format(xf.num_fmt_id));
+            budget.charge(
+                font.map_or(0, format_text_bytes)
+                    + fill.map_or(0, String::len)
+                    + border.map_or(0, format_text_bytes)
+                    + number_format.map_or(0, str::len),
+            )?;
+            let mut fmt = font.cloned().unwrap_or_default();
+            fmt.bg_color = fill.cloned();
+            if let Some(border) = border {
+                fmt.border_top.clone_from(&border.border_top);
+                fmt.border_bottom.clone_from(&border.border_bottom);
+                fmt.border_left.clone_from(&border.border_left);
+                fmt.border_right.clone_from(&border.border_right);
             }
+            fmt.h_align = xf.alignment.h_align;
+            fmt.v_align = xf.alignment.v_align;
+            fmt.wrap_text = xf.alignment.wrap_text;
+            fmt.number_format = number_format.map(str::to_string);
             if !fmt.is_empty() {
                 sheet.set_format(row, col, fmt);
             }
         }
     }
+    Ok(())
 }
 
-fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> Result<CellList, XlsxError> {
+fn parse_sheet_xml(
+    xml: &str,
+    shared_strings: &[String],
+    budget: &mut OwnedImportBudget,
+) -> Result<CellList, XlsxError> {
     let doc = Document::parse(xml)?;
     let mut cells = Vec::new();
-    let mut shared_formulas: HashMap<String, (u32, u32, String)> = HashMap::new();
+    let mut shared_formulas: HashMap<&str, (u32, u32, &str)> = HashMap::new();
 
     for node in doc.descendants() {
         if node.has_tag_name("c") {
@@ -1260,10 +1441,8 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> Result<CellList, Xls
                         ))
                     })?;
                     if !formula_text.is_empty() {
-                        shared_formulas.insert(
-                            shared_index.to_string(),
-                            (row, col, formula_text.to_string()),
-                        );
+                        shared_formulas.insert(shared_index, (row, col, formula_text));
+                        budget.charge(formula_text.len() + 1)?;
                         CellValue::formula(format!("={formula_text}"))
                     } else {
                         let (master_row, master_col, master_formula) =
@@ -1276,14 +1455,16 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> Result<CellList, Xls
                             master_formula,
                             i64::from(row) - i64::from(*master_row),
                             i64::from(col) - i64::from(*master_col),
+                            budget,
                         )?;
-                        CellValue::formula(format!("={translated}"))
+                        CellValue::formula(translated)
                     }
                 } else if formula_text.is_empty() {
                     return Err(XlsxError::InvalidFormat(format!(
                         "Formula cell {ref_attr} contains no formula text"
                     )));
                 } else {
+                    budget.charge(formula_text.len() + 1)?;
                     CellValue::formula(format!("={formula_text}"))
                 }
             } else {
@@ -1304,30 +1485,40 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> Result<CellList, Xls
                                 "Shared-string cell {ref_attr} refers to missing index {idx}"
                             ))
                         })?;
+                        budget.charge(value.len() * 2)?;
                         CellValue::text(value)
                     }
                     "str" | "inlineStr" => {
-                        let text: String = if let Some(is) = is_node {
-                            is.descendants()
-                                .filter(|n| n.has_tag_name("t"))
-                                .filter_map(|n| n.text())
-                                .collect::<Vec<_>>()
-                                .join("")
+                        if let Some(inline) = is_node {
+                            let runs = inline
+                                .descendants()
+                                .filter(|node| node.has_tag_name("t"))
+                                .filter_map(|node| node.text());
+                            let len = runs.clone().map(str::len).sum::<usize>();
+                            budget.charge(len * 2)?;
+                            CellValue::text(runs.collect::<String>())
                         } else {
-                            value_node.and_then(|n| n.text()).unwrap_or("").to_string()
-                        };
-                        CellValue::text(text)
+                            let text = value_node.and_then(|n| n.text()).unwrap_or("");
+                            budget.charge(text.len() * 2)?;
+                            CellValue::text(text)
+                        }
                     }
                     "b" => {
                         let val = value_node.and_then(|n| n.text()).unwrap_or("0");
-                        CellValue::boolean(val == "1" || val.eq_ignore_ascii_case("true"))
+                        let value = val == "1" || val.eq_ignore_ascii_case("true");
+                        budget.charge(if value { 8 } else { 10 })?;
+                        CellValue::boolean(value)
                     }
                     _ => {
                         if let Some(vn) = value_node {
                             if let Some(text) = vn.text() {
                                 if let Ok(n) = text.parse::<f64>() {
-                                    CellValue::number(n)
+                                    // Numeric rendering allocates a bounded pair of strings.
+                                    let value = CellValue::number(n);
+                                    budget.charge(value.raw.len() + value.display.len())?;
+                                    value
                                 } else {
+                                    budget.charge(text.len() * 2)?;
                                     CellValue::text(text)
                                 }
                             } else {
@@ -1341,6 +1532,7 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> Result<CellList, Xls
             };
 
             if !cell_value.is_empty() {
+                budget.charge_cell()?;
                 cells.push(((row, col), cell_value));
             }
         }
@@ -1353,9 +1545,16 @@ fn translate_shared_formula(
     formula: &str,
     row_delta: i64,
     col_delta: i64,
+    budget: &mut OwnedImportBudget,
 ) -> Result<String, XlsxError> {
     let bytes = formula.as_bytes();
-    let mut output = String::with_capacity(formula.len());
+    let mut output = String::new();
+    let mut append = |text: &str| {
+        budget.charge(text.len())?;
+        output.push_str(text);
+        Ok::<(), XlsxError>(())
+    };
+    append("=")?;
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'"' {
@@ -1372,7 +1571,7 @@ fn translate_shared_formula(
                 }
                 index += 1;
             }
-            output.push_str(&formula[start..index]);
+            append(&formula[start..index])?;
             continue;
         }
         let start = index;
@@ -1381,13 +1580,16 @@ fn translate_shared_formula(
             index += 1;
         }
         let col_start = index;
-        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+        while index < bytes.len() && index - col_start < 4 && bytes[index].is_ascii_alphabetic() {
             index += 1;
         }
         let col_end = index;
-        if col_end == col_start || col_end - col_start > 3 {
-            output.push(bytes[start] as char);
-            index = start + 1;
+        let boundary_before =
+            start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        if col_end == col_start || col_end - col_start > 3 || !boundary_before {
+            let ch = formula[start..].chars().next().expect("within formula");
+            index = start + ch.len_utf8();
+            append(&formula[start..index])?;
             continue;
         }
         let absolute_row = index < bytes.len() && bytes[index] == b'$';
@@ -1398,21 +1600,15 @@ fn translate_shared_formula(
         while index < bytes.len() && bytes[index].is_ascii_digit() {
             index += 1;
         }
-        let boundary_before =
-            start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
         let boundary_after =
             index == bytes.len() || (!bytes[index].is_ascii_alphanumeric() && bytes[index] != b'_');
-        if row_start == index
-            || !boundary_before
-            || !boundary_after
-            || (index < bytes.len() && bytes[index] == b'(')
-        {
-            output.push(bytes[start] as char);
+        if row_start == index || !boundary_after || (index < bytes.len() && bytes[index] == b'(') {
             index = start + 1;
+            append(&formula[start..index])?;
             continue;
         }
         let Some(column) = col_label_to_index(&formula[col_start..col_end]) else {
-            output.push_str(&formula[start..index]);
+            append(&formula[start..index])?;
             continue;
         };
         let row_number = formula[row_start..index]
@@ -1438,17 +1634,17 @@ fn translate_shared_formula(
             || translated_row < 0
             || translated_row >= i64::from(MAX_ROWS)
         {
-            output.push_str("#REF!");
+            append("#REF!")?;
             continue;
         }
         if absolute_col {
-            output.push('$');
+            append("$")?;
         }
-        output.push_str(&index_to_col_label(translated_col as u32));
+        append(&index_to_col_label(translated_col as u32))?;
         if absolute_row {
-            output.push('$');
+            append("$")?;
         }
-        output.push_str(&(translated_row + 1).to_string());
+        append(&(translated_row + 1).to_string())?;
     }
     Ok(output)
 }
@@ -1555,6 +1751,116 @@ mod tests {
     }
 
     #[test]
+    fn workbook_import_enforces_shared_budgets_at_the_boundary() {
+        let workbook = create_minimal_xlsx();
+        let decompressed_bytes =
+            (SHARED_STRINGS.len() + WORKBOOK_XML.len() + WORKBOOK_RELS.len() + SHEET_XML.len())
+                as u64;
+        let tight = ImportLimits {
+            decompressed_bytes,
+            archive_members: 6,
+            part_reads: 7,
+            worksheets: 1,
+            owned_text_bytes: 14, // "Hello" and "42" each have raw and display copies.
+            ..LIMITS
+        };
+        let document = import_document_with_limits(&workbook, tight).unwrap();
+        assert_eq!(
+            document.workbook.sheets()[0].cell_value(0, 0),
+            Some("Hello".into())
+        );
+        for (resource, limits) in [
+            (
+                "total decompressed XLSX bytes",
+                ImportLimits {
+                    decompressed_bytes: decompressed_bytes - 1,
+                    ..tight
+                },
+            ),
+            (
+                "ZIP archive members",
+                ImportLimits {
+                    archive_members: 5,
+                    ..tight
+                },
+            ),
+            (
+                "ZIP part lookups",
+                ImportLimits {
+                    part_reads: 6,
+                    ..tight
+                },
+            ),
+            (
+                "worksheets",
+                ImportLimits {
+                    worksheets: 0,
+                    ..tight
+                },
+            ),
+            (
+                "owned XLSX text bytes",
+                ImportLimits {
+                    owned_text_bytes: 13,
+                    ..tight
+                },
+            ),
+        ] {
+            assert!(
+                matches!(
+                    import_document_with_limits(&workbook, limits),
+                    Err(XlsxError::ImportLimit { resource: actual, .. }) if actual == resource
+                ),
+                "{resource}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_part_reads_consume_the_same_decompressed_budget() {
+        let limits = ImportLimits {
+            decompressed_bytes: (WORKBOOK_XML.len() * 2 - 1) as u64,
+            ..LIMITS
+        };
+        let mut archive = archive_with("xl/workbook.xml", WORKBOOK_XML, limits);
+        assert_eq!(
+            archive.read("xl/workbook.xml").unwrap().as_bytes(),
+            WORKBOOK_XML
+        );
+        assert!(matches!(
+            archive.read("xl/workbook.xml"),
+            Err(XlsxError::ImportLimit {
+                resource: "total decompressed XLSX bytes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cell_copy_budget_covers_text_and_translated_formulas() {
+        let xml = r#"<worksheet><sheetData>
+            <row r="1">
+                <c r="A1" t="inlineStr"><is><r><t>Å</t></r><r><t>b</t></r></is></c>
+                <c r="B1" t="str"><v>x</v></c>
+                <c r="C1" t="e"><v>#N/A</v></c>
+                <c r="D1"><f t="shared" si="0" ref="D1:D2">A1</f></c>
+            </row>
+            <row r="2"><c r="D2"><f t="shared" si="0"/></c></row>
+        </sheetData></worksheet>"#;
+        let text_bytes = 6 + 2 + 8 + 3 + 3;
+        let cells = parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(text_bytes)).unwrap();
+        assert_eq!(cells[0].1.display, "Åb");
+        assert_eq!(cells[4].1.raw, "=A2");
+        assert!(matches!(
+            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(text_bytes - 1)),
+            Err(XlsxError::ImportLimit {
+                resource: "owned XLSX text bytes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn test_read_zip_file_enforces_decompressed_entry_limit() {
         use std::io::Write;
 
@@ -1565,45 +1871,71 @@ mod tests {
         zip.write_all(b"abcdef").unwrap();
         let result = zip.finish().unwrap().into_inner();
 
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(result)).unwrap();
-        let result = read_zip_file_with_limit(&mut archive, "xl/workbook.xml", 5);
+        let limits = ImportLimits {
+            entry_bytes: 5,
+            ..LIMITS
+        };
+        let mut archive = PartReader::new(std::io::Cursor::new(result), limits).unwrap();
+        let result = archive.read("xl/workbook.xml");
         assert!(matches!(result, Err(XlsxError::FileTooLarge(6, 5))));
     }
 
-    fn archive_with(path: &str, contents: &[u8]) -> zip::ZipArchive<std::io::Cursor<Vec<u8>>> {
+    fn archive_with(
+        path: &str,
+        contents: &[u8],
+        limits: ImportLimits,
+    ) -> PartReader<std::io::Cursor<Vec<u8>>> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip.start_file(path, zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all(contents).unwrap();
-        zip::ZipArchive::new(std::io::Cursor::new(zip.finish().unwrap().into_inner())).unwrap()
+        PartReader::new(
+            std::io::Cursor::new(zip.finish().unwrap().into_inner()),
+            limits,
+        )
+        .unwrap()
     }
 
     #[test]
     fn malformed_and_oversized_shared_strings_are_errors() {
-        let mut malformed = archive_with("xl/sharedStrings.xml", b"<sst><si>");
+        let mut malformed = archive_with("xl/sharedStrings.xml", b"<sst><si>", LIMITS);
         assert!(matches!(
             read_shared_strings(&mut malformed),
             Err(XlsxError::Xml(_))
         ));
 
-        let mut oversized = archive_with("xl/sharedStrings.xml", b"123456");
+        let mut oversized = archive_with(
+            "xl/sharedStrings.xml",
+            b"123456",
+            ImportLimits {
+                entry_bytes: 5,
+                ..LIMITS
+            },
+        );
         assert!(matches!(
-            read_shared_strings_with_limit(&mut oversized, 5),
+            read_shared_strings(&mut oversized),
             Err(XlsxError::FileTooLarge(6, 5))
         ));
     }
 
     #[test]
     fn malformed_and_oversized_styles_are_errors() {
-        let mut malformed = archive_with("xl/styles.xml", b"<styleSheet><fonts>");
+        let mut malformed = archive_with("xl/styles.xml", b"<styleSheet><fonts>", LIMITS);
         assert!(matches!(
             read_styles(&mut malformed),
             Err(XlsxError::Xml(_))
         ));
 
-        let mut oversized = archive_with("xl/styles.xml", b"123456");
+        let mut oversized = archive_with(
+            "xl/styles.xml",
+            b"123456",
+            ImportLimits {
+                entry_bytes: 5,
+                ..LIMITS
+            },
+        );
         assert!(matches!(
-            read_styles_with_limit(&mut oversized, 5),
+            read_styles(&mut oversized),
             Err(XlsxError::FileTooLarge(6, 5))
         ));
     }
@@ -1612,13 +1944,13 @@ mod tests {
     fn invalid_and_missing_shared_string_indexes_are_errors() {
         let invalid = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>not-a-number</v></c></row></sheetData></worksheet>"#;
         assert!(matches!(
-            parse_sheet_xml(invalid, &["only".into()]),
+            parse_sheet_xml(invalid, &["only".into()], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)),
             Err(XlsxError::InvalidFormat(message)) if message.contains("invalid index")
         ));
 
         let missing = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>4</v></c></row></sheetData></worksheet>"#;
         assert!(matches!(
-            parse_sheet_xml(missing, &["only".into()]),
+            parse_sheet_xml(missing, &["only".into()], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)),
             Err(XlsxError::InvalidFormat(message)) if message.contains("missing index")
         ));
     }
@@ -1626,7 +1958,7 @@ mod tests {
     #[test]
     fn direct_font_boolean_false_values_remain_false() {
         let xml = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><b val="false"/><i val="0"/><u val="false"/><strike val="0"/></font></fonts></styleSheet>"#;
-        let mut archive = archive_with("xl/styles.xml", xml.as_bytes());
+        let mut archive = archive_with("xl/styles.xml", xml.as_bytes(), LIMITS);
         let styles = read_styles(&mut archive).unwrap();
         let format = &styles.fonts[0];
         assert_eq!(format.bold, Some(false));
@@ -1647,7 +1979,8 @@ mod tests {
 </row>
 </sheetData>
 </worksheet>"#;
-        let cells = parse_sheet_xml(xml, &[]).unwrap();
+        let cells =
+            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)).unwrap();
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].0, (0, 0));
         assert_eq!(cells[0].1.display, "3");
@@ -1659,7 +1992,8 @@ mod tests {
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <sheetData><row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row></sheetData>
 </worksheet>"#;
-        let cells = parse_sheet_xml(xml, &[]).unwrap();
+        let cells =
+            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)).unwrap();
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].1.raw, "=1+1");
         assert!(cells[0].1.is_formula());
@@ -1675,7 +2009,8 @@ mod tests {
   <row r="3"><c r="B3"><f t="shared" si="0"/><v>6</v></c></row>
 </sheetData>
 </worksheet>"#;
-        let cells = parse_sheet_xml(xml, &[]).unwrap();
+        let cells =
+            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)).unwrap();
         assert_eq!(cells[0].1.raw, "=A1*$D$1+LOG10(A1)+\"A1\"");
         assert_eq!(cells[1].1.raw, "=A2*$D$1+LOG10(A2)+\"A1\"");
         assert_eq!(cells[2].1.raw, "=A3*$D$1+LOG10(A3)+\"A1\"");
@@ -1685,7 +2020,7 @@ mod tests {
     fn test_shared_formula_follower_without_master_fails() {
         let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="shared" si="4"/><v>1</v></c></row></sheetData></worksheet>"#;
         assert!(matches!(
-            parse_sheet_xml(xml, &[]),
+            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)),
             Err(XlsxError::InvalidFormat(message)) if message.contains("no preceding master")
         ));
     }
@@ -1754,7 +2089,7 @@ mod tests {
             "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/><dataValidations count=\"1\"><dataValidation type=\"list\" sqref=\"{sqref}\"><formula1>&quot;Yes,No&quot;</formula1></dataValidation></dataValidations></worksheet>"
         );
         assert!(matches!(
-            parse_sheet_features(&xml, &XlsxStyles::default()),
+            parse_sheet_features(&xml, &XlsxStyles::default(), &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)),
             Err(XlsxError::InvalidFormat(message)) if message.contains("range list exceeds")
         ));
     }
@@ -1766,7 +2101,12 @@ mod tests {
 <dataValidations count="1"><dataValidation type="list" allowBlank="1" showDropDown="0" sqref="$A$1:$A$3 C2"><formula1>"Yes,No"</formula1></dataValidation></dataValidations>
 <conditionalFormatting sqref="D2:D4 F1"><cfRule type="cellIs" operator="greaterThan" priority="1"><formula>10</formula></cfRule></conditionalFormatting>
 </worksheet>"#;
-        let features = parse_sheet_features(xml, &XlsxStyles::default()).unwrap();
+        let features = parse_sheet_features(
+            xml,
+            &XlsxStyles::default(),
+            &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES),
+        )
+        .unwrap();
         assert_eq!(features.validations.len(), 2);
         assert_eq!(features.validations[0].range, (0, 0, 2, 0));
         assert_eq!(features.validations[1].range, (1, 2, 1, 2));
@@ -1798,7 +2138,7 @@ mod tests {
         archive.start_file("xl/styles.xml", options).unwrap();
         archive.write_all(xml.as_bytes()).unwrap();
         let data = archive.finish().unwrap().into_inner();
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).unwrap();
+        let mut archive = PartReader::new(std::io::Cursor::new(data), LIMITS).unwrap();
         let styles = read_styles(&mut archive).unwrap();
         let format = &styles.differential_formats[0];
         assert_eq!(format.bold, Some(false));
@@ -1943,7 +2283,37 @@ mod tests {
 </table>").unwrap();
 
         let data = zip.finish().unwrap().into_inner();
-        let document = import_document(&data).unwrap();
+        let archive = PartReader::new(std::io::Cursor::new(data.as_slice()), LIMITS).unwrap();
+        let consumed = [
+            "xl/sharedStrings.xml",
+            "xl/workbook.xml",
+            "xl/_rels/workbook.xml.rels",
+            "xl/worksheets/sheet1.xml",
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            "xl/tables/table1.xml",
+            "xl/worksheets/_rels/sheet1.xml.rels",
+        ]
+        .into_iter()
+        .map(|name| archive.members[name].size())
+        .sum::<u64>();
+        let limits = ImportLimits {
+            decompressed_bytes: consumed,
+            ..LIMITS
+        };
+        assert!(matches!(
+            import_document_with_limits(
+                &data,
+                ImportLimits {
+                    decompressed_bytes: consumed - 1,
+                    ..limits
+                }
+            ),
+            Err(XlsxError::ImportLimit {
+                resource: "total decompressed XLSX bytes",
+                ..
+            })
+        ));
+        let document = import_document_with_limits(&data, limits).unwrap();
 
         assert_eq!(document.sheet_features[0].tables.len(), 1);
         let table = &document.sheet_features[0].tables[0];

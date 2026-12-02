@@ -27,6 +27,7 @@
   import { MutationQueue } from './lib/utils/mutationQueue.js'
   import { RecoveryAutosave } from './lib/utils/recoveryAutosave.js'
   import { rebaseCopiedFormula, structuralMetadataBlockers } from './lib/utils/clipboard.js'
+  import { cleanSheetStates, safeCellColor, isSafeChartDefinition, canonicalChartDefinition } from './lib/utils/previewSafety.js'
   import {
     STARTER_TEMPLATES,
     FIRST_RUN_STEPS,
@@ -356,7 +357,8 @@
     chartXColumn: string
     chartYColumn: string
     chartLegendPosition: string
-    chartSvg: string
+    chartPreviewExists: boolean
+    chartDefinition: unknown
     printPageSize: string
     printOrientation: string
     showGridlines: boolean
@@ -393,6 +395,9 @@
   let chartYColumn: string = $state('')
   let chartLegendPosition: string = $state('Bottom')
   let chartSvg: string = $state('')
+  let chartPreviewExists: boolean = $state(false)
+  let chartDefinition: unknown = $state(null)
+  let chartPreviewGeneration = 0
   let savedChartTitle: string = $state('Chart')
   let savedChartType: string = $state('Column')
   let savedChartSeriesName: string = $state('Series 1')
@@ -1275,10 +1280,12 @@
     if (fmt.underline) styles.push('text-decoration: underline')
     if (fmt.strikethrough) styles.push('text-decoration: line-through')
     if (fmt.underline && fmt.strikethrough) styles.push('text-decoration: underline line-through')
-    if (fmt.font_size) styles.push(`font-size: ${fmt.font_size}px`)
-    if (fmt.font_color) styles.push(`color: ${fmt.font_color}`)
-    if (fmt.bg_color) styles.push(`background: ${fmt.bg_color}`)
-    const alignment = fmt.h_align && fmt.h_align !== 'general' ? fmt.h_align
+    if (typeof fmt.font_size === 'number' && Number.isFinite(fmt.font_size) && fmt.font_size > 0 && fmt.font_size <= 409) styles.push(`font-size: ${fmt.font_size}px`)
+    const fontColor = safeCellColor(fmt.font_color)
+    const bgColor = safeCellColor(fmt.bg_color)
+    if (fontColor) styles.push(`color: ${fontColor}`)
+    if (bgColor) styles.push(`background: ${bgColor}`)
+    const alignment = ['left', 'center', 'right'].includes(fmt.h_align ?? '') ? fmt.h_align
       : Number.isFinite(cellNumericValue(cellKey(row, col))) ? 'right' : 'left'
     styles.push(`text-align: ${alignment}`)
     return cssDecls([...styles, getFreezeStyle(row, col)])
@@ -1507,6 +1514,7 @@
       const r = normalizeRange(currentRange)
       chartTitle = `${activeSheetName()} ${rangeLabel(r)}`
       loadChartColumns()
+      void restoreChartPreview()
     }
     if (panel === 'filter') {
       const r = normalizeRange(currentRange)
@@ -1617,7 +1625,8 @@
       chartXColumn: savedChartXColumn,
       chartYColumn: savedChartYColumn,
       chartLegendPosition: savedChartLegendPosition,
-      chartSvg,
+      chartPreviewExists,
+      chartDefinition: clonePlain(chartDefinition),
       printPageSize,
       printOrientation,
       showGridlines,
@@ -1652,10 +1661,14 @@
     chartXColumn = savedChartXColumn
     chartYColumn = savedChartYColumn
     chartLegendPosition = savedChartLegendPosition
-    chartSvg = state?.chartSvg ?? ''
+    chartPreviewGeneration += 1
+    chartSvg = ''
+    chartPreviewExists = state?.chartPreviewExists === true
+    chartDefinition = canonicalChartDefinition(state?.chartDefinition)
     printPageSize = state?.printPageSize ?? 'Letter'
     printOrientation = state?.printOrientation ?? 'Portrait'
     showGridlines = state?.showGridlines ?? true
+    if (activePanel === 'chart') void restoreChartPreview()
   }
 
   function assertStructuralMetadataSupported() {
@@ -2635,7 +2648,7 @@
 
   function restoreNativeMetadata(metadata: Record<string, unknown>) {
     sheetFeatureStates = metadata.sheet_states && typeof metadata.sheet_states === 'object'
-      ? clonePlain(metadata.sheet_states as Record<string, SheetFeatureState>)
+      ? cleanSheetStates(metadata.sheet_states) as Record<string, SheetFeatureState>
       : {}
   }
 
@@ -2971,6 +2984,22 @@
     selectCell(result.row, result.col)
   }
 
+  async function restoreChartPreview() {
+    const generation = ++chartPreviewGeneration
+    const session = sessionGeneration
+    const sheet = activeSheetStableId
+    const selection = sheetSelectionGeneration
+    const definition = chartDefinition
+    chartSvg = ''
+    if (!isSafeChartDefinition(definition)) return
+    try {
+      const result = await invoke<ChartResult>('create_chart', { sheetId: activeSheetId, config: definition.config })
+      if (generation === chartPreviewGeneration && session === sessionGeneration && sheet === activeSheetStableId && selection === sheetSelectionGeneration && activePanel === 'chart') chartSvg = result.svg
+    } catch {
+      // Keep the regeneration message if the source data no longer supports a chart.
+    }
+  }
+
   async function runChart() {
     const r = normalizeRange(currentRange)
     if (!allowDenseRange(r, 'Create chart')) return
@@ -2986,36 +3015,48 @@
     }
     const yLabel = chartColumns.find((col) => col.col === yCol)?.name ?? colLabel(yCol)
     const xLabel = chartColumns.find((col) => col.col === xCol)?.name ?? colLabel(xCol)
+    const session = sessionGeneration
+    const sheet = activeSheetStableId
+    const selection = sheetSelectionGeneration
+    const generation = ++chartPreviewGeneration
+    const config = {
+      title: chartTitle || 'Chart',
+      chart_type: chartType,
+      series: [{ name: chartSeriesName || yLabel, x_column: xCol, y_column: yCol, color: null }],
+      header_row: r.startRow,
+      data_start_row: r.startRow + 1,
+      data_end_row: r.endRow,
+      x_axis_label: xLabel,
+      y_axis_label: yLabel,
+      legend_position: chartLegendPosition,
+    }
+    const definition = { range: r, config }
+    if (!isSafeChartDefinition(definition)) {
+      setError('Chart settings are invalid or too long', 'Chart unavailable')
+      return
+    }
+    const isCurrentChartRequest = () => generation === chartPreviewGeneration
+      && session === sessionGeneration && sheet === activeSheetStableId && selection === sheetSelectionGeneration
     try {
-      const result = await invoke<ChartResult>('create_chart', {
-        sheetId: activeSheetId,
-        config: {
-          title: chartTitle || 'Chart',
-          chart_type: chartType,
-          series: [{
-            name: chartSeriesName || yLabel,
-            x_column: xCol,
-            y_column: yCol,
-            color: null,
-          }],
-          header_row: r.startRow,
-          data_start_row: Math.min(r.startRow + 1, r.endRow),
-          data_end_row: r.endRow,
-          x_axis_label: xLabel,
-          y_axis_label: yLabel,
-          legend_position: chartLegendPosition,
-        },
-      })
-      const changed = await applyMetadataChange(() => {
-        savedChartTitle = chartTitle
-        savedChartType = chartType
-        savedChartSeriesName = chartSeriesName
-        savedChartXColumn = chartXColumn
-        savedChartYColumn = chartYColumn
-        savedChartLegendPosition = chartLegendPosition
+      const result = await invoke<ChartResult>('create_chart', { sheetId: activeSheetId, config })
+      if (!isCurrentChartRequest()) return
+      const changed = await runWorkbookTransaction(async () => {
+        if (!isCurrentChartRequest()) return false
+        savedChartTitle = config.title
+        savedChartType = config.chart_type
+        savedChartSeriesName = config.series[0].name
+        savedChartXColumn = String(xCol)
+        savedChartYColumn = String(yCol)
+        savedChartLegendPosition = config.legend_position
         chartSvg = result.svg
-      }, 'Chart failed')
-      if (changed) setStatus(`Created ${chartType.toLowerCase()} chart from ${rangeLabel(r)}`)
+        chartPreviewExists = true
+        chartDefinition = definition
+        return true
+      })
+      if (changed) {
+        markDirty()
+        setStatus(`Created ${config.chart_type.toLowerCase()} chart from ${rangeLabel(r)}`)
+      }
     } catch (e) {
       setError(e, 'Chart failed')
     }
@@ -4633,7 +4674,9 @@
               <button type="button" class="primary-btn" onclick={runChart}>Create Chart</button>
             </div>
             {#if chartSvg}
-              <div class="chart-preview">{@html chartSvg}</div>
+              <div class="chart-preview"><img src={"data:image/svg+xml;charset=utf-8," + encodeURIComponent(chartSvg)} alt="Chart preview" /></div>
+            {:else if chartPreviewExists}
+              <p class="panel-note">The saved chart preview is unavailable. Select its source range and create the chart again.</p>
             {/if}
           </div>
         {:else if activePanel === 'pivot'}

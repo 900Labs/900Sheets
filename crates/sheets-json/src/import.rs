@@ -3,7 +3,7 @@ use sheets_core::cell::CellValue;
 use sheets_core::sheet::Sheet;
 use sheets_core::workbook::Workbook;
 
-const MAX_JSON_SIZE: usize = 50 * 1024 * 1024;
+pub const MAX_JSON_SIZE: usize = 50 * 1024 * 1024;
 const MAX_CELLS: usize = 10_000_000;
 const MAX_DEPTH: usize = 64;
 const MAX_ROWS: usize = 1_000_000;

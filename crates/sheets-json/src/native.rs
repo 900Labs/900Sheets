@@ -6,7 +6,7 @@ use sheets_core::workbook::Workbook;
 use std::io::{self, Write};
 
 const FORMAT_VERSION: u32 = 1;
-const MAX_NATIVE_SIZE: usize = 100 * 1024 * 1024;
+pub const MAX_NATIVE_SIZE: usize = 100 * 1024 * 1024;
 const MAX_CELLS_AND_FORMATS: usize = 10_000_000;
 
 #[derive(Serialize, Deserialize)]

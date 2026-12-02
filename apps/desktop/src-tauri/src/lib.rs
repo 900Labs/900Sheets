@@ -1,4 +1,5 @@
 mod export_preflight;
+mod import_file;
 
 use export_preflight::{preflight_workbook, ExportKind, ExportPreflight};
 use sheets_advanced::{
@@ -2692,7 +2693,7 @@ fn import_xlsx_file(
 ) -> Result<NativeOpenResult, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["xlsx"])?;
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let data = import_file::read_bytes(&path, sheets_xlsx::import::MAX_FILE_SIZE as usize)?;
     import_xlsx(data, state, comments)
 }
 
@@ -2771,7 +2772,7 @@ fn import_csv_file(
 ) -> Result<Vec<SheetInfo>, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["csv", "tsv", "txt"])?;
-    let data = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let data = import_file::read_text(&path, sheets_csv::import::MAX_CSV_SIZE)?;
     import_csv_data(data, delimiter, sheet_id, state)
 }
 
@@ -2812,7 +2813,7 @@ fn import_json_file(
 ) -> Result<Vec<SheetInfo>, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["json"])?;
-    let data = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let data = import_file::read_text(&path, sheets_json::import::MAX_JSON_SIZE)?;
     import_json_data(data, state, comments)
 }
 
@@ -3069,7 +3070,7 @@ fn import_native_file(
 ) -> Result<NativeOpenResult, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["900sheets"])?;
-    let data = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let data = import_file::read_text(&path, sheets_json::native::MAX_NATIVE_SIZE)?;
     import_native_contents(&data, state.inner(), comments.inner())
 }
 
@@ -3176,8 +3177,7 @@ fn create_native_backup(
 ) -> Result<NativeBackupWriteResult, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["900sheets"])?;
-    ensure_regular_file_or_missing(&path, "Native workbook")?;
-    let data = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let data = import_file::read_text(&path, sheets_json::native::MAX_NATIVE_SIZE)?;
     backups.write_for_path(&path, &data)
 }
 
@@ -5480,7 +5480,7 @@ mod tests {
         ));
 
         write_atomic(&path, data.as_bytes()).unwrap();
-        let saved = std::fs::read_to_string(&path).unwrap();
+        let saved = import_file::read_text(&path, sheets_json::native::MAX_NATIVE_SIZE).unwrap();
         let (reopened, restored_metadata) =
             sheets_json::import_native_workbook_with_metadata(&saved).unwrap();
 

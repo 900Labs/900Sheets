@@ -1,6 +1,7 @@
 import { expect, type Page, test } from '@playwright/test'
 
 interface MockOptions {
+  initialNativeMetadata?: Record<string, unknown>
   recoveries?: Array<{ id: string; modified_millis: number }>
   discardFailures?: number
   discardFailuresAfter?: number
@@ -69,6 +70,7 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
       writes: [] as Array<Record<string, unknown>>,
       nativeSaves: [] as Array<Record<string, unknown>>,
       destroyed: 0,
+      charts: [] as Array<Record<string, unknown>>,
     }
     ;(window as Window & { __RECOVERY_TEST__?: typeof recoveryEvents }).__RECOVERY_TEST__ = recoveryEvents
     let closeCallbackId: number | null = null
@@ -94,6 +96,8 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
       for (const [key, comment] of value.comments) comments.set(key, cloneJson(comment))
       sheets.splice(0, sheets.length, ...cloneJson(value.sheets))
     }
+
+    if (options.initialNativeMetadata) savedNative = snapshot(options.initialNativeMetadata)
 
     const keyFor = (row: unknown, col: unknown) => `${Number(row)}:${Number(col)}`
     const commentKeyFor = (sheetId: unknown, row: unknown, col: unknown) => `${Number(sheetId)}:${Number(row)}:${Number(col)}`
@@ -265,6 +269,11 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
               sheets: cloneJson(sheets),
               metadata: cloneJson(savedNative.metadata),
             }
+          case 'get_pivot_columns':
+            return [{ col: 0, name: 'Month' }, { col: 1, name: 'Sales' }]
+          case 'create_chart':
+            recoveryEvents.charts.push(cloneJson(args))
+            return { svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>Chart preview</text></svg>' }
           case 'get_sheet_data': {
             const sheetId = String(args.sheetId ?? 0)
             const delay = options.sheetDataDelayMsById?.[sheetId] ?? 0
@@ -1580,4 +1589,43 @@ test('application menus switch, dismiss, and open keyboard help', async ({ page 
   await expect(page.getByText('Ctrl+Z', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Keyboard Shortcuts' })).toHaveCount(0)
+})
+
+test('native chart definitions restore inert previews and discard legacy markup', async ({ page }) => {
+  const definition = { range: { startRow: 0, endRow: 2, startCol: 0, endCol: 1 }, config: { title: 'Sales', chart_type: 'Column', series: [{ name: 'Sales', x_column: 0, y_column: 1, color: null }], header_row: 0, data_start_row: 1, data_end_row: 2, x_axis_label: 'Month', y_axis_label: 'Sales', legend_position: 'Bottom' } }
+  await installTauriMock(page, { initialNativeMetadata: { sheet_states: { '1': { chartDefinition: definition, chartPreviewExists: true }, '2': { chartSvg: '<svg><text>legacy sentinel</text></svg>' } } } })
+  await page.goto('/')
+  await expect(page.locator('button.cell[aria-label^="A1,"]')).toBeVisible()
+  const openChart = async () => {
+    await page.getByRole('button', { name: /^Analyze/ }).click()
+    await page.locator('.toolbar-popover').getByRole('button', { name: 'Chart', exact: true }).click()
+  }
+  await page.keyboard.press('Control+O')
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await openChart()
+  await expect(page.getByAltText('Chart preview')).toHaveAttribute('src', /^data:image\/svg\+xml/)
+  await expect(page.locator('.chart-preview svg')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Close' }).click()
+  await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
+  await openChart()
+  await expect(page.getByText('The saved chart preview is unavailable.', { exact: false })).toBeVisible()
+  await expect(page.getByText('legacy sentinel')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Close' }).click()
+  await page.getByRole('button', { name: 'Sheet1', exact: true }).click()
+  await openChart()
+  await expect(page.getByAltText('Chart preview')).toBeVisible()
+  await page.getByRole('button', { name: 'Close' }).click()
+  await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+  await page.getByRole('button', { name: 'Save Workbook' }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Saved')
+  const saved = await page.evaluate(() => (window as any).__RECOVERY_TEST__.nativeSaves.at(-1))
+  expect(saved.sheet_states['1'].chartDefinition).toEqual(definition)
+  expect(JSON.stringify(saved)).not.toContain('chartSvg')
+  await page.keyboard.press('Control+O')
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await openChart()
+  await expect(page.getByAltText('Chart preview')).toBeVisible()
+  const calls = await page.evaluate(() => (window as any).__RECOVERY_TEST__.charts)
+  expect(calls.length).toBeGreaterThanOrEqual(3)
+  expect(calls.at(-1).config).toEqual(definition.config)
 })

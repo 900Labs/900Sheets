@@ -14,6 +14,8 @@ This page describes v0.5.0. It records current behavior and limits. It does not 
 
 **Open XLSX** and **Open JSON** are replacement operations. They require confirmation when the current workbook has unsaved changes, clear the prior undo history, and leave the imported workbook dirty so it can be saved as `.900sheets`. **Import CSV** changes only the active sheet and participates in undo and redo.
 
+Desktop imports accept regular files up to 100 MiB for native workbooks, XLSX, CSV, TSV, and text, or 50 MiB for JSON. A file link or an explicit Windows network or device path is rejected. An import that reaches its limit leaves the open workbook intact.
+
 ## Formula compatibility
 
 Cross-sheet cell and range references are supported. Use:
@@ -89,6 +91,8 @@ Recovery protects dirty session state after a crash or interrupted close. Rotati
 The filesystem guarantees are covered on Unix and Windows code paths, but power-loss behavior still depends on the operating system, filesystem, and storage device honoring synchronization requests.
 
 ## XLSX compatibility
+
+XLSX import limits each XML part to 25 MiB. The whole workbook is limited to 128 MiB of decompression work, 16,384 archive entries, 32,768 part lookups, 1,024 worksheets, and 64 MiB of imported cell and feature text. Repeated reads count toward the workbook limits.
 
 The deterministic XLSX tests cover cached formula values, shared formulas, relationship-based worksheet ordering, multiple sheets, cross-sheet formula text, built-in and custom number formats, fonts, fills, alignment, wrapping, borders, formatted blank cells, shared strings, package relationships, supported validation records, supported conditional-formatting rules, and differential formatting. A generated workbook is also opened and re-saved by LibreOffice in CI.
 
