@@ -2939,7 +2939,10 @@
   }
 
   async function runReplace() {
-    if (!findQuery.trim()) return
+    const find = findQuery
+    const replace = replaceValue
+    const matchCase = findMatchCase
+    if (!find.trim()) return
     if (!commitActiveDrafts()) return
     const sheetId = activeSheetId
     const stableId = activeSheetStableId
@@ -2949,14 +2952,16 @@
       if (stableId !== activeSheetStableId || generation !== sessionGeneration) return
       const count = await runWorkbookTransaction(() => invoke<number>('replace_in_sheet_cmd', {
         sheetId,
-        find: findQuery,
-        replace: replaceValue,
-        matchCase: findMatchCase,
+        find,
+        replace,
+        matchCase,
       }))
-      await refreshSheetData()
-      markDirty()
+      if (count > 0) {
+        await refreshSheetData()
+        markDirty()
+      }
       findResults = []
-      setStatus(`Replaced ${count} match${count === 1 ? '' : 'es'}`)
+      setStatus(`Updated ${count} cell${count === 1 ? '' : 's'} (all occurrences)`)
     } catch (e) {
       setError(e, 'Replace failed')
     }

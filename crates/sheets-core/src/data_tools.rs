@@ -329,19 +329,7 @@ pub fn replace_in_sheet(sheet: &mut Sheet, find: &str, replace: &str, match_case
         };
 
         if new_raw != cell.raw {
-            let new_cell = match cell.cell_type {
-                CellType::Text => CellValue::text(new_raw),
-                CellType::Number => {
-                    if let Ok(n) = new_raw.parse::<f64>() {
-                        CellValue::number(n)
-                    } else {
-                        CellValue::text(new_raw)
-                    }
-                }
-                CellType::Formula => CellValue::formula(new_raw),
-                _ => CellValue::text(new_raw),
-            };
-            sheet.set_cell(result.row, result.col, new_cell);
+            sheet.set_cell(result.row, result.col, replacement_cell(&cell, new_raw));
         }
     }
 
@@ -354,42 +342,146 @@ pub fn replace_all_in_sheet(
     replace: &str,
     match_case: bool,
 ) -> usize {
-    let results = find_in_sheet(sheet, find, match_case);
-    let count = results.len();
+    replace_all_with_limits(sheet, find, replace, match_case, usize::MAX, usize::MAX)
+        .expect("unbounded replacement")
+        .0
+}
 
-    for result in &results {
-        let cell = sheet
-            .cell(result.row, result.col)
-            .cloned()
-            .unwrap_or(CellValue::empty());
-        let new_raw = if match_case {
-            cell.raw.replace(find, replace)
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReplaceAllLimitError {
+    Cells,
+    Bytes,
+}
+
+/// Replaces all occurrences atomically and returns the number of changed cells.
+/// The byte limit bounds the generated UTF-8 text and the retained before/after
+/// cell strings. Callers with a serialized history can check its overhead separately.
+pub fn replace_all_in_sheet_bounded(
+    sheet: &mut Sheet,
+    find: &str,
+    replace: &str,
+    match_case: bool,
+    max_cells: usize,
+    max_bytes: usize,
+) -> Result<usize, ReplaceAllLimitError> {
+    replace_all_with_limits(sheet, find, replace, match_case, max_cells, max_bytes)
+        .map(|(_, changed)| changed)
+}
+
+fn replace_all_with_limits(
+    sheet: &mut Sheet,
+    find: &str,
+    replace: &str,
+    match_case: bool,
+    max_cells: usize,
+    mut remaining_bytes: usize,
+) -> Result<(usize, usize), ReplaceAllLimitError> {
+    let query_lower = (!match_case && !find.is_empty()).then(|| find.to_lowercase());
+    let mut matched = 0;
+    let mut changes = Vec::new();
+    for ((row, col), cell) in sheet.iter_cells() {
+        let before_bytes = cell.raw.len().saturating_add(cell.display.len());
+        let output_budget = remaining_bytes.saturating_sub(before_bytes);
+        let (has_match, new_raw) = if let Some(lower) = &query_lower {
+            let text_lower = cell.raw.to_lowercase();
+            replacement_text(&cell.raw, replace, output_budget, || {
+                folded_case_insensitive_match_ranges(&cell.raw, &text_lower, lower)
+            })?
         } else {
-            case_insensitive_replace(&cell.raw, find, replace)
+            replacement_text(&cell.raw, replace, output_budget, || {
+                cell.raw
+                    .match_indices(find)
+                    .map(|(start, matched)| (start, start + matched.len()))
+            })?
         };
-
-        if new_raw != cell.raw {
-            let new_cell = match cell.cell_type {
-                CellType::Text => CellValue::text(new_raw),
-                CellType::Number => {
-                    if let Ok(n) = new_raw.parse::<f64>() {
-                        CellValue::number(n)
-                    } else {
-                        CellValue::text(new_raw)
-                    }
-                }
-                CellType::Formula => CellValue::formula(new_raw),
-                _ => CellValue::text(new_raw),
-            };
-            sheet.set_cell(result.row, result.col, new_cell);
+        matched += usize::from(has_match);
+        if let Some(new_raw) = new_raw {
+            let new_cell = replacement_cell(cell, new_raw);
+            if new_cell == *cell {
+                continue;
+            }
+            if changes.len() == max_cells {
+                return Err(ReplaceAllLimitError::Cells);
+            }
+            remaining_bytes = remaining_bytes
+                .checked_sub(before_bytes)
+                .and_then(|remaining| remaining.checked_sub(new_cell.raw.len()))
+                .and_then(|remaining| remaining.checked_sub(new_cell.display.len()))
+                .ok_or(ReplaceAllLimitError::Bytes)?;
+            changes.push(((row, col), new_cell));
         }
     }
 
-    count
+    let changed = changes.len();
+    for ((row, col), new_cell) in changes {
+        sheet.set_cell(row, col, new_cell);
+    }
+    Ok((matched, changed))
 }
 
-fn case_insensitive_replace(text: &str, find: &str, replace: &str) -> String {
-    case_insensitive_replace_n(text, find, replace, usize::MAX)
+fn replacement_cell(cell: &CellValue, new_raw: String) -> CellValue {
+    match cell.cell_type {
+        CellType::Number => match new_raw.parse::<f64>() {
+            Ok(number) => CellValue::number(number),
+            Err(_) => CellValue::text(new_raw),
+        },
+        CellType::Formula => CellValue::formula(new_raw),
+        _ => CellValue::text(new_raw),
+    }
+}
+
+fn replacement_text<I: Iterator<Item = (usize, usize)>>(
+    text: &str,
+    replace: &str,
+    max_bytes: usize,
+    ranges: impl Fn() -> I,
+) -> Result<(bool, Option<String>), ReplaceAllLimitError> {
+    let segments = || {
+        ranges()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .scan(0, |previous_end, range| {
+                let segments = if let Some((start, end)) = range {
+                    let gap = &text[*previous_end..start];
+                    *previous_end = end;
+                    (gap, Some(replace))
+                } else {
+                    (&text[*previous_end..], None)
+                };
+                Some(segments)
+            })
+    };
+    // Measure the exact UTF-8 output and detect no-ops before allocating it.
+    let mut bytes = 0usize;
+    let mut unchanged = true;
+    let mut matched = false;
+    for (gap, replacement) in segments() {
+        matched |= replacement.is_some();
+        for segment in [Some(gap), replacement].into_iter().flatten() {
+            unchanged = unchanged && text.as_bytes()[bytes..].starts_with(segment.as_bytes());
+            bytes = bytes
+                .checked_add(segment.len())
+                .ok_or(ReplaceAllLimitError::Bytes)?;
+            if !unchanged && bytes > max_bytes {
+                return Err(ReplaceAllLimitError::Bytes);
+            }
+        }
+    }
+
+    if unchanged && bytes == text.len() {
+        return Ok((matched, None));
+    }
+    if bytes > max_bytes {
+        return Err(ReplaceAllLimitError::Bytes);
+    }
+    let mut result = String::with_capacity(bytes);
+    for (gap, replacement) in segments() {
+        result.push_str(gap);
+        if let Some(replacement) = replacement {
+            result.push_str(replacement);
+        }
+    }
+    Ok((matched, Some(result)))
 }
 
 fn case_insensitive_replace_n(text: &str, find: &str, replace: &str, max: usize) -> String {
@@ -415,9 +507,16 @@ fn case_insensitive_match_ranges<'a>(
     text: &'a str,
     query_lower: &'a str,
 ) -> impl Iterator<Item = (usize, usize)> + 'a {
+    folded_case_insensitive_match_ranges(text, text.to_lowercase(), query_lower)
+}
+
+fn folded_case_insensitive_match_ranges<'a>(
+    text: &'a str,
+    text_lower: impl AsRef<str> + 'a,
+    query_lower: &'a str,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
     debug_assert!(!query_lower.is_empty());
-    // Lowercase the whole string to retain contextual mappings such as Greek final sigma.
-    let text_lower = text.to_lowercase();
+    // Whole-string lowercase retains contextual mappings such as Greek final sigma.
     let is_ascii = text.is_ascii();
     // Candidate starts and ends each increase monotonically, even when candidates overlap.
     let mut original_start = original_offset_cursor(text);
@@ -425,6 +524,7 @@ fn case_insensitive_match_ranges<'a>(
 
     let mut search_from = 0;
     std::iter::from_fn(move || {
+        let text_lower = text_lower.as_ref();
         while let Some(offset) = text_lower[search_from..].find(query_lower) {
             let start = search_from + offset;
             let end = start + query_lower.len();
@@ -463,6 +563,13 @@ fn original_offset_cursor(text: &str) -> impl FnMut(usize) -> Option<usize> + '_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn case_insensitive_replace(text: &str, find: &str, replace: &str) -> String {
+        let mut sheet = Sheet::new("Test");
+        sheet.set_cell(0, 0, CellValue::text(text));
+        replace_all_in_sheet(&mut sheet, find, replace, false);
+        sheet.cell(0, 0).unwrap().raw.clone()
+    }
 
     fn make_sheet() -> Sheet {
         let mut sheet = Sheet::new("Test");
@@ -674,6 +781,28 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(sheet.cell_value(0, 0), Some("qux bar".into()));
         assert_eq!(sheet.cell_value(1, 0), Some("qux baz".into()));
+    }
+
+    #[test]
+    fn bounded_replace_checks_utf8_bytes_and_counts_only_changes() {
+        let mut sheet = Sheet::new("Test");
+        sheet.set_cell(0, 0, CellValue::text("x"));
+        sheet.set_cell(1, 0, CellValue::text("éé"));
+        assert_eq!(
+            replace_all_in_sheet_bounded(&mut sheet, "x", "éé", false, 1, 9),
+            Err(ReplaceAllLimitError::Bytes)
+        );
+        assert_eq!(sheet.cell(0, 0).unwrap().raw, "x");
+        assert_eq!(
+            replace_all_in_sheet_bounded(&mut sheet, "x", "éé", false, 1, 10),
+            Ok(1)
+        );
+        assert_eq!(sheet.cell(0, 0).unwrap().raw, "éé");
+        assert_eq!(
+            replace_all_in_sheet_bounded(&mut sheet, "é", "é", false, 0, 0),
+            Ok(0)
+        );
+        assert_eq!(replace_all_in_sheet(&mut sheet, "é", "é", false), 2);
     }
 
     #[test]

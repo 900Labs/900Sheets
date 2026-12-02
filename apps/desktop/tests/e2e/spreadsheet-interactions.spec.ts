@@ -1499,3 +1499,85 @@ test('formatting an empty cell remains visible in controls before entering data'
   await expect(bold).toHaveAttribute('aria-pressed', 'true')
   await expect(cell(page, 'A1')).toHaveText('')
 })
+
+test('Replace All sends Unicode options, reports changed cells, and undoes as one action', async ({ page }) => {
+  await openWorkbook(page)
+  // Simulate only case-sensitive replacement at the Tauri boundary; Rust owns matching semantics.
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const original = runtime.invoke
+    ;(window as any).__REPLACE_CALLS__ = []
+    runtime.invoke = async (command: string, args: Record<string, any>) => {
+      if (command !== 'replace_in_sheet_cmd') return original(command, args)
+      ;(window as any).__REPLACE_CALLS__.push(args)
+      const rows = await original('get_sheet_data', { sheetId: args.sheetId })
+      let count = 0
+      for (const row of rows) {
+        const parts = row.value.split(args.find)
+        if (parts.length > 1) {
+          count++
+          await original('set_cell', { sheetId: args.sheetId, row: row.row, col: row.col, value: parts.join(args.replace) })
+        }
+      }
+      return count
+    }
+  })
+  const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
+  await formula.fill('猫 猫 dog')
+  await formula.press('Enter')
+  await expect(cell(page, 'A1')).toHaveText('猫 猫 dog')
+  await page.locator('.menu-bar button').filter({ hasText: /^Edit$/ }).click()
+  await page.getByRole('button', { name: 'Find and Replace...' }).click()
+  await page.getByLabel('Find', { exact: true }).fill('猫')
+  await page.getByLabel('Replace with').fill('🐈')
+  await page.getByLabel('Match case').check()
+  await page.getByRole('button', { name: 'Replace All' }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Updated 1 cell (all occurrences)')
+  await expect(cell(page, 'A1')).toHaveText('🐈 🐈 dog')
+  expect(await page.evaluate(() => (window as any).__REPLACE_CALLS__)).toEqual([
+    { sheetId: 0, find: '猫', replace: '🐈', matchCase: true },
+  ])
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await page.getByTitle('Undo (Ctrl+Z)', { exact: true }).click()
+  await expect(cell(page, 'A1')).toHaveText('猫 猫 dog')
+  await page.getByTitle('Redo (Ctrl+Y)', { exact: true }).click()
+  await expect(cell(page, 'A1')).toHaveText('🐈 🐈 dog')
+})
+
+test('Edit menu undo and redo restore cell content and dismiss the menu', async ({ page }) => {
+  await openWorkbook(page)
+  await enterCellText(page, 'A1', 'first')
+  await enterCellText(page, 'A1', 'second')
+  const edit = page.locator('.menu-bar button').filter({ hasText: /^Edit$/ })
+  await edit.click()
+  await expect(edit).toHaveAttribute('aria-expanded', 'true')
+  await page.locator('.app-menu').getByRole('button', { name: /^Undo/ }).click()
+  await expect(cell(page, 'A1')).toHaveText('first')
+  await expect(edit).toHaveAttribute('aria-expanded', 'false')
+  await edit.click()
+  await page.locator('.app-menu').getByRole('button', { name: /^Redo/ }).click()
+  await expect(cell(page, 'A1')).toHaveText('second')
+  await expect(edit).toHaveAttribute('aria-expanded', 'false')
+})
+
+test('application menus switch, dismiss, and open keyboard help', async ({ page }) => {
+  await openWorkbook(page)
+  const file = page.locator('.menu-bar button').filter({ hasText: /^File$/ })
+  const help = page.locator('.menu-bar button').filter({ hasText: /^Help$/ })
+  await file.click()
+  await expect(file).toHaveAttribute('aria-expanded', 'true')
+  await expect(page.locator('.app-menu')).toContainText('New Workbook')
+  await help.click()
+  await expect(file).toHaveAttribute('aria-expanded', 'false')
+  await expect(help).toHaveAttribute('aria-expanded', 'true')
+  await expect(page.locator('.app-menu')).toContainText('Keyboard Shortcuts')
+  await cell(page, 'A1').click()
+  await expect(help).toHaveAttribute('aria-expanded', 'false')
+  await expect(page.locator('.app-menu')).toHaveCount(0)
+  await help.click()
+  await page.locator('.app-menu').getByRole('button', { name: 'Keyboard Shortcuts' }).click()
+  await expect(page.getByRole('heading', { name: 'Keyboard Shortcuts' })).toBeVisible()
+  await expect(page.getByText('Ctrl+Z', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Keyboard Shortcuts' })).toHaveCount(0)
+})

@@ -3355,19 +3355,61 @@ fn replace_in_sheet_cmd(
     match_case: bool,
     state: State<AppState>,
 ) -> Result<usize, String> {
-    ensure_sheet_not_protected(state.inner(), sheet_id)?;
-    with_pending_mutation(state.inner(), |pending| {
+    replace_all_in_transaction(state.inner(), sheet_id, &find, &replace, match_case)
+}
+
+fn replace_all_in_transaction(
+    state: &AppState,
+    sheet_id: u32,
+    find: &str,
+    replace: &str,
+    match_case: bool,
+) -> Result<usize, String> {
+    replace_all_in_transaction_with_limits(
+        state,
+        sheet_id,
+        find,
+        replace,
+        match_case,
+        MAX_TRANSACTION_CELLS,
+        MAX_TRANSACTION_BYTES,
+    )
+}
+
+fn replace_all_in_transaction_with_limits(
+    state: &AppState,
+    sheet_id: u32,
+    find: &str,
+    replace: &str,
+    match_case: bool,
+    max_cells: usize,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    use sheets_core::data_tools::{replace_all_in_sheet_bounded, ReplaceAllLimitError};
+
+    ensure_sheet_not_protected(state, sheet_id)?;
+    with_pending_mutation(state, |pending| {
+        if find.is_empty() {
+            return Ok(0);
+        }
         let mut candidate = pending.workbook.clone();
-        let replaced = sheets_core::data_tools::replace_in_sheet(
-            candidate
-                .sheet_mut(sheet_id as usize)
-                .ok_or_else(|| format!("Sheet {} not found", sheet_id))?,
-            &find,
-            &replace,
-            match_case,
-        );
-        pending.dep_graph = dependency_graphs_for_workbook(&candidate)?;
-        pending.workbook = candidate;
+        let sheet = candidate
+            .sheet_mut(sheet_id as usize)
+            .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
+        let replaced =
+            replace_all_in_sheet_bounded(sheet, find, replace, match_case, max_cells, max_bytes)
+                .map_err(|error| match error {
+                    ReplaceAllLimitError::Cells => {
+                        "Operation exceeds the bounded undo coordinate budget"
+                    }
+                    ReplaceAllLimitError::Bytes => {
+                        "Operation exceeds the bounded undo history budget"
+                    }
+                })?;
+        if replaced != 0 {
+            pending.dep_graph = dependency_graphs_for_workbook(&candidate)?;
+            pending.workbook = candidate;
+        }
         Ok(replaced)
     })
 }
@@ -4183,6 +4225,135 @@ mod tests {
             serde_json::json!({"sheet_states": {}}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn replace_all_is_unicode_safe_and_one_undoable_transaction() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            let sheet = workbook.sheet_mut(0).unwrap();
+            sheet.set_cell_value(0, 0, "foo FOO foo".into());
+            sheet.set_cell_value(1, 0, "İ i İ".into());
+        }
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert_eq!(
+            replace_all_in_transaction(&state, 0, "foo", "bar", false).unwrap(),
+            1
+        );
+        assert_eq!(
+            replace_all_in_transaction(&state, 0, "i", "X", false).unwrap(),
+            1
+        );
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        {
+            let workbook = state.workbook.lock().unwrap();
+            assert_eq!(
+                workbook.sheet(0).unwrap().cell(0, 0).unwrap().raw,
+                "bar bar bar"
+            );
+            assert_eq!(workbook.sheet(0).unwrap().cell(1, 0).unwrap().raw, "İ X İ");
+        }
+        assert_eq!(state.history.lock().unwrap().undo.len(), 1);
+        restore_history_transaction(&state, &comments, false).unwrap();
+        let workbook = state.workbook.lock().unwrap();
+        assert_eq!(
+            workbook.sheet(0).unwrap().cell(0, 0).unwrap().raw,
+            "foo FOO foo"
+        );
+        assert_eq!(workbook.sheet(0).unwrap().cell(1, 0).unwrap().raw, "İ i İ");
+    }
+
+    #[test]
+    fn replace_all_noop_and_protection_leave_no_history() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        state
+            .workbook
+            .lock()
+            .unwrap()
+            .sheet_mut(0)
+            .unwrap()
+            .set_cell_value(0, 0, "foo foo".into());
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert_eq!(
+            replace_all_in_transaction(&state, 0, "foo", "foo", true).unwrap(),
+            0
+        );
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(state.history.lock().unwrap().undo.is_empty());
+        let mut protection = SheetProtection::default();
+        protection.protect("secret");
+        state.protections.lock().unwrap().push(protection);
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(replace_all_in_transaction(&state, 0, "foo", "bar", true).is_err());
+        abort_transaction(&state).unwrap();
+        assert_eq!(
+            state
+                .workbook
+                .lock()
+                .unwrap()
+                .sheet(0)
+                .unwrap()
+                .cell(0, 0)
+                .unwrap()
+                .raw,
+            "foo foo"
+        );
+        assert!(state.history.lock().unwrap().undo.is_empty());
+    }
+
+    #[test]
+    fn replace_all_budget_errors_preserve_pending_and_live_cells() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            let sheet = workbook.sheet_mut(0).unwrap();
+            sheet.set_cell_value(0, 0, "x".into());
+            sheet.set_cell_value(1, 0, "xxx".into());
+        }
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        for (cells, bytes, expected) in [(2, 20, "history"), (1, 128, "coordinate")] {
+            let error =
+                replace_all_in_transaction_with_limits(&state, 0, "x", "éé", true, cells, bytes)
+                    .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(
+            replace_all_in_transaction_with_limits(&state, 0, "", "éé", true, 0, 0).unwrap(),
+            0
+        );
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(state.history.lock().unwrap().undo.is_empty());
+        let workbook = state.workbook.lock().unwrap();
+        let sheet = workbook.sheet(0).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().raw, "x");
+        assert_eq!(sheet.cell(1, 0).unwrap().raw, "xxx");
+    }
+
+    #[test]
+    fn replace_all_validates_formulas_before_staging_typed_changes() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            let sheet = workbook.sheet_mut(0).unwrap();
+            sheet.set_cell(0, 0, CellValue::number(11.0));
+            sheet.set_cell(1, 0, CellValue::formula("=1+1"));
+        }
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(replace_all_in_transaction(&state, 0, "1", "(", true).is_err());
+        assert_eq!(
+            replace_all_in_transaction(&state, 0, "1", "2", true).unwrap(),
+            2
+        );
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        let workbook = state.workbook.lock().unwrap();
+        let sheet = workbook.sheet(0).unwrap();
+        assert_eq!(sheet.cell(0, 0), Some(&CellValue::number(22.0)));
+        assert_eq!(sheet.cell(1, 0), Some(&CellValue::formula("=2+2")));
     }
 
     #[test]
