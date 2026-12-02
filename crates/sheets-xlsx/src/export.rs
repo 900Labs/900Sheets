@@ -1,5 +1,6 @@
 use crate::document::{XlsxDocument, XlsxSheetFeatures};
 use crate::error::XlsxError;
+use crate::import::{ImportLimits, OwnedImportBudget, LIMITS, MAX_FEATURE_RECORDS};
 use sheets_chart::{ChartObject, ChartType, LegendPosition};
 use sheets_core::cell::CellType;
 use sheets_core::format::CellFormat;
@@ -11,167 +12,359 @@ use sheets_validation::{
 };
 use std::io::Write;
 
-const MAX_FEATURE_RECORDS: usize = 100_000;
-
 pub fn export_workbook(workbook: &Workbook) -> Result<Vec<u8>, XlsxError> {
-    export_document(&XlsxDocument::new(workbook.clone()))
+    let features = vec![XlsxSheetFeatures::default(); workbook.sheet_count()];
+    export_with_limits(workbook, &features, LIMITS)
 }
 
 pub fn export_document(document: &XlsxDocument) -> Result<Vec<u8>, XlsxError> {
-    validate_document(document)?;
-    let workbook = &document.workbook;
-    let buf: Vec<u8> = Vec::new();
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(buf));
-    let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+    export_with_limits(&document.workbook, &document.sheet_features, LIMITS)
+}
 
-    let style_table = build_style_table(workbook, &document.sheet_features);
-    let has_styles =
-        !style_table.formats.is_empty() || !style_table.differential_formats.is_empty();
-    let table_plan = plan_tables(document);
-    let table_count = table_plan.len();
-    let chart_plan = plan_charts(document, &table_plan);
-    let chart_count = chart_plan.len();
-    let drawing_count = drawing_part_count(&chart_plan);
+fn export_limit(resource: &'static str, max: u64) -> XlsxError {
+    XlsxError::ExportLimit { resource, max }
+}
 
-    zip.start_file("[Content_Types].xml", opts)?;
-    zip.write_all(
+fn export_budget_error(error: XlsxError) -> XlsxError {
+    match error {
+        XlsxError::ImportLimit { resource, max } => export_limit(resource, max),
+        XlsxError::TooManyCells(_, max) => export_limit("cells", max as u64),
+        other => other,
+    }
+}
+
+struct PackageWriter<'a> {
+    zip: zip::ZipWriter<SizeLimitedOutput<'a>>,
+    limits: ImportLimits,
+    bytes_remaining: u64,
+    output_limit_exceeded: &'a std::cell::Cell<bool>,
+}
+
+impl<'a> PackageWriter<'a> {
+    fn new(limits: ImportLimits, output_limit_exceeded: &'a std::cell::Cell<bool>) -> Self {
+        Self {
+            zip: zip::ZipWriter::new(SizeLimitedOutput {
+                cursor: std::io::Cursor::new(Vec::new()),
+                max: limits.file_bytes,
+                end: 0,
+                exceeded: output_limit_exceeded,
+            }),
+            limits,
+            bytes_remaining: limits.decompressed_bytes,
+            output_limit_exceeded,
+        }
+    }
+
+    fn part(
+        &mut self,
+        name: &str,
+        import_reads: u64,
+        generate: impl FnOnce(&mut XmlBuffer),
+    ) -> Result<(), XlsxError> {
+        let entry_limit = self.limits.entry_bytes;
+        // The two package metadata files the importer never reads are
+        // generated from the bounded part inventory and fixed metadata.
+        let (max, resource, limit) = if import_reads == 0 {
+            (usize::MAX, "XML part bytes", entry_limit)
+        } else {
+            let aggregate_limit = self.bytes_remaining / import_reads;
+            if aggregate_limit < entry_limit {
+                (
+                    aggregate_limit as usize,
+                    "total decompressed XLSX bytes",
+                    self.limits.decompressed_bytes,
+                )
+            } else {
+                (entry_limit as usize, "XML part bytes", entry_limit)
+            }
+        };
+        let mut xml = XmlBuffer {
+            content: String::new(),
+            max,
+            exceeded: false,
+        };
+        generate(&mut xml);
+        if xml.exceeded {
+            return Err(export_limit(resource, limit));
+        }
+        let bytes = xml.content.as_bytes();
+        self.bytes_remaining -= bytes.len() as u64 * import_reads;
+        self.zip
+            .start_file(name, zip::write::SimpleFileOptions::default())?;
+        self.zip.write_all(bytes)?;
+        if self.output_limit_exceeded.get() {
+            return Err(export_limit("XLSX file bytes", self.limits.file_bytes));
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<u8>, XlsxError> {
+        let output = self.zip.finish()?;
+        if self.output_limit_exceeded.get() {
+            return Err(export_limit("XLSX file bytes", self.limits.file_bytes));
+        }
+        Ok(output.cursor.into_inner())
+    }
+}
+
+struct SizeLimitedOutput<'a> {
+    cursor: std::io::Cursor<Vec<u8>>,
+    max: u64,
+    end: u64,
+    exceeded: &'a std::cell::Cell<bool>,
+}
+
+impl Write for SizeLimitedOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let next = self.cursor.position().saturating_add(bytes.len() as u64);
+        self.end = self.end.max(next);
+        if self.exceeded.get() || next > self.max {
+            // Keep the ZIP writer's seek offsets valid through finalization,
+            // while discarding bytes once this package cannot be returned.
+            self.exceeded.set(true);
+            self.cursor.set_position(next);
+            return Ok(bytes.len());
+        }
+        self.cursor.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.cursor.flush()
+    }
+}
+
+impl std::io::Seek for SizeLimitedOutput<'_> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        use std::io::SeekFrom;
+        let position = match position {
+            SeekFrom::End(offset) => {
+                let target = self.end.checked_add_signed(offset).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid ZIP seek")
+                })?;
+                SeekFrom::Start(target)
+            }
+            position => position,
+        };
+        self.cursor.seek(position)
+    }
+}
+
+struct XmlBuffer {
+    content: String,
+    max: usize,
+    exceeded: bool,
+}
+
+impl XmlBuffer {
+    fn push_str(&mut self, value: &str) {
+        let _ = std::fmt::Write::write_str(self, value);
+    }
+
+    fn push(&mut self, value: char) {
+        self.push_str(value.encode_utf8(&mut [0; 4]));
+    }
+
+    fn push_fmt(&mut self, args: std::fmt::Arguments<'_>) {
+        let _ = std::fmt::Write::write_fmt(self, args);
+    }
+}
+
+impl std::fmt::Write for XmlBuffer {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if self.exceeded || value.len() > self.max - self.content.len() {
+            self.exceeded = true;
+            return Err(std::fmt::Error);
+        }
+        self.content.push_str(value);
+        Ok(())
+    }
+}
+
+fn export_with_limits(
+    workbook: &Workbook,
+    sheet_features: &[XlsxSheetFeatures],
+    limits: ImportLimits,
+) -> Result<Vec<u8>, XlsxError> {
+    validate_document(workbook, sheet_features, limits)?;
+    let table_count = sheet_features
+        .iter()
+        .map(|features| features.tables.len())
+        .sum::<usize>();
+    let chart_count = sheet_features
+        .iter()
+        .map(|features| features.charts.len())
+        .sum::<usize>();
+    let drawing_count = sheet_features
+        .iter()
+        .filter(|features| !features.charts.is_empty())
+        .count();
+    let worksheet_rels = sheet_features
+        .iter()
+        .filter(|features| !features.tables.is_empty() || !features.charts.is_empty())
+        .count();
+    let has_styles = workbook
+        .sheets()
+        .iter()
+        .any(|sheet| sheet.iter_formats().any(|(_, format)| !format.is_empty()))
+        || sheet_features
+            .iter()
+            .flat_map(|features| &features.conditional_formats)
+            .any(|rule| !rule.format.is_empty());
+    let member_count = 5
+        + usize::from(has_styles)
+        + workbook.sheet_count()
+        + worksheet_rels
+        + table_count
+        + chart_count
+        + drawing_count * 2;
+    if member_count > limits.archive_members {
+        return Err(export_limit(
+            "ZIP archive members",
+            limits.archive_members as u64,
+        ));
+    }
+    // A sheet and its relationship lookup for each of tables and drawings.
+    // The styles lookup counts even if the package does not have a style part.
+    let import_reads =
+        4 + workbook.sheet_count() * 3 + table_count + chart_count + drawing_count * 2;
+    if import_reads > limits.part_reads {
+        return Err(export_limit("ZIP part lookups", limits.part_reads as u64));
+    }
+
+    let table_plan = plan_tables(sheet_features);
+    let chart_plan = plan_charts(sheet_features, &table_plan);
+    validate_owned_budget(workbook, sheet_features, &table_plan, &chart_plan, limits)?;
+
+    let style_table = build_style_table(workbook, sheet_features);
+    let output_limit_exceeded = std::cell::Cell::new(false);
+    let mut package = PackageWriter::new(limits, &output_limit_exceeded);
+    package.part("[Content_Types].xml", 0, |xml| {
         generate_content_types_xml(
+            xml,
             workbook,
             has_styles,
             table_count,
             drawing_count,
             chart_count,
         )
-        .as_bytes(),
-    )?;
-
-    zip.start_file("_rels/.rels", opts)?;
-    zip.write_all(ROOT_RELS_XML.as_bytes())?;
-
-    zip.start_file("xl/workbook.xml", opts)?;
-    zip.write_all(generate_workbook_xml(workbook).as_bytes())?;
-
-    zip.start_file("xl/_rels/workbook.xml.rels", opts)?;
-    zip.write_all(generate_workbook_rels_xml(workbook, has_styles).as_bytes())?;
+    })?;
+    package.part("_rels/.rels", 0, |xml| xml.push_str(ROOT_RELS_XML))?;
+    package.part("xl/workbook.xml", 1, |xml| {
+        generate_workbook_xml(xml, workbook)
+    })?;
+    package.part("xl/_rels/workbook.xml.rels", 1, |xml| {
+        generate_workbook_rels_xml(xml, workbook, has_styles)
+    })?;
 
     let mut shared_strings = Vec::new();
-    let mut shared_string_index: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-
-    for sheet_idx in 0..workbook.sheet_count() {
-        if let Some(sheet) = workbook.sheet(sheet_idx) {
-            for (_, cell) in sheet.iter_cells() {
-                if cell.cell_type == CellType::Text {
-                    shared_string_index
-                        .entry(cell.raw.clone())
-                        .or_insert_with(|| {
-                            let idx = shared_strings.len();
-                            shared_strings.push(cell.raw.clone());
-                            idx
-                        });
-                }
-            }
+    let mut shared_string_index = std::collections::HashMap::new();
+    for sheet in workbook.sheets() {
+        for (_, cell) in sheet
+            .iter_cells()
+            .filter(|(_, cell)| cell.cell_type == CellType::Text)
+        {
+            shared_string_index
+                .entry(cell.raw.as_str())
+                .or_insert_with(|| {
+                    let idx = shared_strings.len();
+                    shared_strings.push(cell.raw.as_str());
+                    idx
+                });
         }
     }
-
-    zip.start_file("xl/sharedStrings.xml", opts)?;
-    zip.write_all(generate_shared_strings_xml(&shared_strings).as_bytes())?;
-
+    package.part("xl/sharedStrings.xml", 1, |xml| {
+        generate_shared_strings_xml(xml, &shared_strings)
+    })?;
     if has_styles {
-        zip.start_file("xl/styles.xml", opts)?;
-        zip.write_all(generate_styles_xml(&style_table).as_bytes())?;
+        package.part("xl/styles.xml", 1, |xml| {
+            generate_styles_xml(xml, &style_table)
+        })?;
     }
 
-    for sheet_idx in 0..workbook.sheet_count() {
+    for (sheet_idx, features) in sheet_features.iter().enumerate() {
         let path = format!("xl/worksheets/sheet{}.xml", sheet_idx + 1);
-        zip.start_file(&path, opts)?;
-        let features = &document.sheet_features[sheet_idx];
-        let sheet_table_ids: Vec<String> = table_plan
+        let table_ids: Vec<&str> = table_plan
             .iter()
-            .filter(|assignment| assignment.sheet_idx == sheet_idx)
-            .map(|assignment| assignment.relationship_id.clone())
+            .filter(|part| part.sheet_idx == sheet_idx)
+            .map(|part| part.relationship_id.as_str())
             .collect();
-        let sheet_drawing_id = chart_plan
+        let drawing_id = chart_plan
             .iter()
-            .find(|assignment| assignment.sheet_idx == sheet_idx)
-            .map(|assignment| assignment.worksheet_relationship_id.clone());
-        let xml = generate_sheet_xml(
-            workbook,
-            sheet_idx,
-            &shared_string_index,
-            &style_table,
-            features,
-            &sheet_table_ids,
-            sheet_drawing_id.as_deref(),
-        );
-        zip.write_all(xml.as_bytes())?;
+            .find(|part| part.sheet_idx == sheet_idx)
+            .map(|part| part.worksheet_relationship_id.as_str());
+        package.part(&path, 1, |xml| {
+            generate_sheet_xml(
+                xml,
+                &workbook.sheets()[sheet_idx],
+                &shared_string_index,
+                &style_table,
+                features,
+                &table_ids,
+                drawing_id,
+            )
+        })?;
     }
 
     for sheet_idx in 0..workbook.sheet_count() {
-        let sheet_table_assignments: Vec<&TablePartAssignment<'_>> = table_plan
+        let tables: Vec<&TablePartAssignment<'_>> = table_plan
             .iter()
-            .filter(|assignment| assignment.sheet_idx == sheet_idx)
+            .filter(|part| part.sheet_idx == sheet_idx)
             .collect();
-        let sheet_drawing = chart_plan
+        let drawing = chart_plan
             .iter()
-            .find(|assignment| assignment.sheet_idx == sheet_idx)
-            .map(|assignment| {
+            .find(|part| part.sheet_idx == sheet_idx)
+            .map(|part| {
                 (
-                    assignment.worksheet_relationship_id.as_str(),
-                    assignment.drawing_part_number,
+                    part.worksheet_relationship_id.as_str(),
+                    part.drawing_part_number,
                 )
             });
-        if sheet_table_assignments.is_empty() && sheet_drawing.is_none() {
-            continue;
+        if !tables.is_empty() || drawing.is_some() {
+            let path = format!("xl/worksheets/_rels/sheet{}.xml.rels", sheet_idx + 1);
+            // The import reads this part separately for tables and for drawings.
+            package.part(&path, 2, |xml| {
+                generate_worksheet_rels_xml(xml, &tables, drawing)
+            })?;
         }
-        let rels_path = format!("xl/worksheets/_rels/sheet{}.xml.rels", sheet_idx + 1);
-        zip.start_file(&rels_path, opts)?;
-        zip.write_all(
-            generate_worksheet_rels_xml(&sheet_table_assignments, sheet_drawing).as_bytes(),
+    }
+
+    for part in &table_plan {
+        let path = format!("xl/tables/table{}.xml", part.part_number);
+        package.part(&path, 1, |xml| generate_table_xml(xml, part))?;
+    }
+
+    for sheet_idx in 0..workbook.sheet_count() {
+        let charts: Vec<&ChartPartAssignment<'_>> = chart_plan
+            .iter()
+            .filter(|part| part.sheet_idx == sheet_idx)
+            .collect();
+        let Some(first) = charts.first() else {
+            continue;
+        };
+        let part_number = first.drawing_part_number;
+        package.part(&format!("xl/drawings/drawing{part_number}.xml"), 1, |xml| {
+            generate_drawing_xml(xml, &charts)
+        })?;
+        package.part(
+            &format!("xl/drawings/_rels/drawing{part_number}.xml.rels"),
+            1,
+            |xml| generate_drawing_rels_xml(xml, &charts),
         )?;
     }
 
-    for assignment in &table_plan {
-        let path = format!("xl/tables/table{}.xml", assignment.part_number);
-        zip.start_file(&path, opts)?;
-        zip.write_all(generate_table_xml(assignment).as_bytes())?;
+    for part in &chart_plan {
+        let path = format!("xl/charts/chart{}.xml", part.chart_part_number);
+        package.part(&path, 1, |xml| generate_chart_xml(xml, part))?;
     }
-
-    for sheet_idx in 0..workbook.sheet_count() {
-        let sheet_chart_assignments: Vec<&ChartPartAssignment<'_>> = chart_plan
-            .iter()
-            .filter(|assignment| assignment.sheet_idx == sheet_idx)
-            .collect();
-        if sheet_chart_assignments.is_empty() {
-            continue;
-        }
-        let drawing_part_number = sheet_chart_assignments[0].drawing_part_number;
-        let drawing_path = format!("xl/drawings/drawing{}.xml", drawing_part_number);
-        zip.start_file(&drawing_path, opts)?;
-        zip.write_all(generate_drawing_xml(&sheet_chart_assignments).as_bytes())?;
-
-        let drawing_rels_path =
-            format!("xl/drawings/_rels/drawing{}.xml.rels", drawing_part_number);
-        zip.start_file(&drawing_rels_path, opts)?;
-        zip.write_all(generate_drawing_rels_xml(&sheet_chart_assignments).as_bytes())?;
-    }
-
-    for assignment in &chart_plan {
-        let path = format!("xl/charts/chart{}.xml", assignment.chart_part_number);
-        zip.start_file(&path, opts)?;
-        zip.write_all(generate_chart_xml(assignment).as_bytes())?;
-    }
-
-    let result = zip.finish()?;
-    Ok(result.into_inner())
+    package.finish()
 }
 
-fn generate_workbook_xml(workbook: &Workbook) -> String {
-    let mut xml = String::from(
+fn generate_workbook_xml(xml: &mut XmlBuffer, workbook: &Workbook) {
+    xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n<sheets>\n",
     );
     for (i, sheet) in workbook.sheets().iter().enumerate() {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>\n",
             escape_xml(sheet.name()),
             i + 1,
@@ -179,67 +372,56 @@ fn generate_workbook_xml(workbook: &Workbook) -> String {
         ));
     }
     xml.push_str("</sheets>\n</workbook>");
-    xml
 }
 
-fn generate_workbook_rels_xml(workbook: &Workbook, has_styles: bool) -> String {
-    let mut xml = String::from(
+fn generate_workbook_rels_xml(xml: &mut XmlBuffer, workbook: &Workbook, has_styles: bool) {
+    xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n",
     );
     for i in 0..workbook.sheet_count() {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{}.xml\"/>\n",
             i + 1,
             i + 1
         ));
     }
     let mut next_id = workbook.sheet_count() + 1;
-    xml.push_str(&format!(
+    xml.push_fmt(format_args!(
         "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>\n",
         next_id
     ));
     next_id += 1;
     if has_styles {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n",
             next_id
         ));
     }
     xml.push_str("</Relationships>");
-    xml
 }
 
-fn generate_shared_strings_xml(strings: &[String]) -> String {
-    let mut xml = String::from(
+fn generate_shared_strings_xml(xml: &mut XmlBuffer, strings: &[&str]) {
+    xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n",
     );
     for s in strings {
-        xml.push_str(&format!("<si><t>{}</t></si>\n", escape_xml(s)));
+        xml.push_fmt(format_args!("<si><t>{}</t></si>\n", escape_xml(s)));
     }
     xml.push_str("</sst>");
-    xml
 }
 
 fn generate_sheet_xml(
-    workbook: &Workbook,
-    sheet_idx: usize,
-    shared_string_index: &std::collections::HashMap<String, usize>,
+    xml: &mut XmlBuffer,
+    sheet: &sheets_core::sheet::Sheet,
+    shared_string_index: &std::collections::HashMap<&str, usize>,
     style_table: &StyleTable,
     features: &XlsxSheetFeatures,
-    table_relationship_ids: &[String],
+    table_relationship_ids: &[&str],
     drawing_relationship_id: Option<&str>,
-) -> String {
-    let mut xml = String::from(
+) {
+    xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n<sheetData>\n",
     );
-
-    let sheet = match workbook.sheet(sheet_idx) {
-        Some(s) => s,
-        None => {
-            xml.push_str("</sheetData>\n</worksheet>");
-            return xml;
-        }
-    };
 
     let mut positions = std::collections::BTreeSet::new();
 
@@ -256,7 +438,7 @@ fn generate_sheet_xml(
     }
 
     for (row, cols) in &rows {
-        xml.push_str(&format!("<row r=\"{}\">\n", row + 1));
+        xml.push_fmt(format_args!("<row r=\"{}\">\n", row + 1));
         for col in cols {
             let ref_str = format!("{}{}", col_to_label(*col), row + 1);
             let style_idx = sheet
@@ -268,13 +450,13 @@ fn generate_sheet_xml(
             };
             let Some(cell) = sheet.cell(*row, *col) else {
                 if !s_attr.is_empty() {
-                    xml.push_str(&format!("<c r=\"{}\"{}/>\n", ref_str, s_attr));
+                    xml.push_fmt(format_args!("<c r=\"{}\"{}/>\n", ref_str, s_attr));
                 }
                 continue;
             };
             match cell.cell_type {
                 CellType::Number => {
-                    xml.push_str(&format!(
+                    xml.push_fmt(format_args!(
                         "<c r=\"{}\"{} t=\"n\"><v>{}</v></c>\n",
                         ref_str,
                         s_attr,
@@ -282,13 +464,13 @@ fn generate_sheet_xml(
                     ));
                 }
                 CellType::Text => {
-                    if let Some(&idx) = shared_string_index.get(&cell.raw) {
-                        xml.push_str(&format!(
+                    if let Some(&idx) = shared_string_index.get(cell.raw.as_str()) {
+                        xml.push_fmt(format_args!(
                             "<c r=\"{}\"{} t=\"s\"><v>{}</v></c>\n",
                             ref_str, s_attr, idx
                         ));
                     } else {
-                        xml.push_str(&format!(
+                        xml.push_fmt(format_args!(
                             "<c r=\"{}\"{} t=\"inlineStr\"><is><t>{}</t></is></c>\n",
                             ref_str,
                             s_attr,
@@ -302,14 +484,14 @@ fn generate_sheet_xml(
                     } else {
                         "0"
                     };
-                    xml.push_str(&format!(
+                    xml.push_fmt(format_args!(
                         "<c r=\"{}\"{} t=\"b\"><v>{}</v></c>\n",
                         ref_str, s_attr, val
                     ));
                 }
                 CellType::Formula => {
                     let formula = cell.raw.strip_prefix('=').unwrap_or(&cell.raw);
-                    xml.push_str(&format!(
+                    xml.push_fmt(format_args!(
                         "<c r=\"{}\"{}><f>{}</f></c>\n",
                         ref_str,
                         s_attr,
@@ -317,7 +499,7 @@ fn generate_sheet_xml(
                     ));
                 }
                 CellType::Error => {
-                    xml.push_str(&format!(
+                    xml.push_fmt(format_args!(
                         "<c r=\"{}\"{} t=\"e\"><v>{}</v></c>\n",
                         ref_str,
                         s_attr,
@@ -331,12 +513,11 @@ fn generate_sheet_xml(
     }
 
     xml.push_str("</sheetData>\n");
-    write_conditional_formats(&mut xml, &features.conditional_formats, style_table);
-    write_data_validations(&mut xml, &features.validations);
-    write_drawing_ref(&mut xml, drawing_relationship_id);
-    write_table_parts(&mut xml, table_relationship_ids);
+    write_conditional_formats(xml, &features.conditional_formats, style_table);
+    write_data_validations(xml, &features.validations);
+    write_drawing_ref(xml, drawing_relationship_id);
+    write_table_parts(xml, table_relationship_ids);
     xml.push_str("</worksheet>");
-    xml
 }
 
 fn col_to_label(col: u32) -> String {
@@ -372,10 +553,10 @@ struct TablePartAssignment<'a> {
 /// Assign each table a workbook-global part number (`tableN.xml`) and a
 /// per-worksheet relationship id. Part numbers and OOXML `id` values are
 /// 1-based and unique across the workbook, matching Excel's output.
-fn plan_tables(document: &XlsxDocument) -> Vec<TablePartAssignment<'_>> {
+fn plan_tables(sheet_features: &[XlsxSheetFeatures]) -> Vec<TablePartAssignment<'_>> {
     let mut plan = Vec::new();
     let mut next_part = 1u32;
-    for (sheet_idx, features) in document.sheet_features.iter().enumerate() {
+    for (sheet_idx, features) in sheet_features.iter().enumerate() {
         let mut next_rel_id = 1u32;
         for table in &features.tables {
             plan.push(TablePartAssignment {
@@ -392,52 +573,52 @@ fn plan_tables(document: &XlsxDocument) -> Vec<TablePartAssignment<'_>> {
     plan
 }
 
-fn write_table_parts(xml: &mut String, relationship_ids: &[String]) {
+fn write_table_parts(xml: &mut XmlBuffer, relationship_ids: &[&str]) {
     if relationship_ids.is_empty() {
         return;
     }
-    xml.push_str(&format!(
+    xml.push_fmt(format_args!(
         "<tableParts count=\"{}\">",
         relationship_ids.len()
     ));
     for id in relationship_ids {
-        xml.push_str(&format!("<tablePart r:id=\"{id}\"/>"));
+        xml.push_fmt(format_args!("<tablePart r:id=\"{id}\"/>"));
     }
     xml.push_str("</tableParts>\n");
 }
 
 /// Emit the worksheet `<drawing r:id="..."/>` reference. OOXML schema places the
 /// drawing element before `tableParts`, so this is written first.
-fn write_drawing_ref(xml: &mut String, relationship_id: Option<&str>) {
+fn write_drawing_ref(xml: &mut XmlBuffer, relationship_id: Option<&str>) {
     if let Some(id) = relationship_id {
-        xml.push_str(&format!("<drawing r:id=\"{id}\"/>\n"));
+        xml.push_fmt(format_args!("<drawing r:id=\"{id}\"/>\n"));
     }
 }
 
 fn generate_worksheet_rels_xml(
+    xml: &mut XmlBuffer,
     table_assignments: &[&TablePartAssignment<'_>],
     drawing: Option<(&str, u32)>,
-) -> String {
-    let mut xml = String::from(
+) {
+    xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n",
     );
     for assignment in table_assignments {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{}.xml\"/>\n",
             assignment.relationship_id, assignment.part_number
         ));
     }
     if let Some((relationship_id, part_number)) = drawing {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{}.xml\"/>\n",
             relationship_id, part_number
         ));
     }
     xml.push_str("</Relationships>");
-    xml
 }
 
-fn generate_table_xml(assignment: &TablePartAssignment<'_>) -> String {
+fn generate_table_xml(xml: &mut XmlBuffer, assignment: &TablePartAssignment<'_>) {
     let table = assignment.table;
     let (start_row, start_col, end_row, end_col) = table.range;
     let reference = format!(
@@ -448,7 +629,7 @@ fn generate_table_xml(assignment: &TablePartAssignment<'_>) -> String {
         end_row + 1
     );
     let totals_row_count = if table.totals_row_shown { 1 } else { 0 };
-    let mut xml = format!(
+    xml.push_fmt(format_args!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" id=\"{}\" name=\"{}\" displayName=\"{}\" ref=\"{}\" headerRowCount=\"{}\" totalsRowCount=\"{}\">\n",
         assignment.table_id,
         escape_xml(&table.name),
@@ -456,7 +637,7 @@ fn generate_table_xml(assignment: &TablePartAssignment<'_>) -> String {
         reference,
         table.header_row_count,
         totals_row_count
-    );
+    ));
     if let Some((af_start_row, af_start_col, af_end_row, af_end_col)) = table.auto_filter_range {
         let af_reference = format!(
             "{}{}:{}{}",
@@ -465,9 +646,9 @@ fn generate_table_xml(assignment: &TablePartAssignment<'_>) -> String {
             col_to_label(af_end_col),
             af_end_row + 1
         );
-        xml.push_str(&format!("<autoFilter ref=\"{af_reference}\"/>\n"));
+        xml.push_fmt(format_args!("<autoFilter ref=\"{af_reference}\"/>\n"));
     }
-    xml.push_str(&format!(
+    xml.push_fmt(format_args!(
         "<tableColumns count=\"{}\">\n",
         table.columns.len()
     ));
@@ -478,22 +659,18 @@ fn generate_table_xml(assignment: &TablePartAssignment<'_>) -> String {
                 format!(" totalsRowFunction=\"{}\"", function.as_xml())
             })
             .unwrap_or_default();
-        let label = column
-            .totals_row_label
-            .as_ref()
-            .map(|label| format!(" totalsRowLabel=\"{}\"", escape_xml(label)))
-            .unwrap_or_default();
-        xml.push_str(&format!(
-            "<tableColumn id=\"{}\" name=\"{}\"{}{}/>\n",
+        xml.push_fmt(format_args!(
+            "<tableColumn id=\"{}\" name=\"{}\"{}",
             column.id,
             escape_xml(&column.name),
-            function,
-            label
+            function
         ));
+        write_optional_attribute(xml, "totalsRowLabel", column.totals_row_label.as_deref());
+        xml.push_str("/>\n");
     }
     xml.push_str("</tableColumns>\n");
     let style = &table.style;
-    xml.push_str(&format!(
+    xml.push_fmt(format_args!(
         "<tableStyleInfo name=\"{}\" showFirstColumn=\"{}\" showLastColumn=\"{}\" showRowStripes=\"{}\" showColumnStripes=\"{}\"/>\n",
         escape_xml(style.name.as_deref().unwrap_or("")),
         bool_int(style.show_first_column),
@@ -502,7 +679,6 @@ fn generate_table_xml(assignment: &TablePartAssignment<'_>) -> String {
         bool_int(style.show_column_stripes)
     ));
     xml.push_str("</table>");
-    xml
 }
 
 /// A chart assigned part numbers and relationship ids during export. Charts on
@@ -525,7 +701,7 @@ struct ChartPartAssignment<'a> {
 /// tables so the same relationship part stays collision-free. Each worksheet
 /// with charts gets exactly one drawing part, shared by all its charts.
 fn plan_charts<'a>(
-    document: &'a XlsxDocument,
+    sheet_features: &'a [XlsxSheetFeatures],
     table_plan: &[TablePartAssignment<'_>],
 ) -> Vec<ChartPartAssignment<'a>> {
     let mut rel_ids_used_by_sheet = std::collections::HashMap::new();
@@ -538,7 +714,7 @@ fn plan_charts<'a>(
     let mut plan = Vec::new();
     let mut next_drawing_part = 1u32;
     let mut next_chart_part = 1u32;
-    for (sheet_idx, features) in document.sheet_features.iter().enumerate() {
+    for (sheet_idx, features) in sheet_features.iter().enumerate() {
         if features.charts.is_empty() {
             continue;
         }
@@ -564,33 +740,22 @@ fn plan_charts<'a>(
     plan
 }
 
-/// Number of distinct drawing parts the chart plan will emit: one per
-/// worksheet that has at least one chart.
-fn drawing_part_count(chart_plan: &[ChartPartAssignment<'_>]) -> usize {
-    let mut seen = std::collections::HashSet::new();
-    for assignment in chart_plan {
-        seen.insert(assignment.drawing_part_number);
-    }
-    seen.len()
-}
-
-fn generate_drawing_rels_xml(assignments: &[&ChartPartAssignment<'_>]) -> String {
-    let mut xml = String::from(
+fn generate_drawing_rels_xml(xml: &mut XmlBuffer, assignments: &[&ChartPartAssignment<'_>]) {
+    xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n",
     );
     for assignment in assignments {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{}.xml\"/>\n",
             assignment.drawing_relationship_id, assignment.chart_part_number
         ));
     }
     xml.push_str("</Relationships>");
-    xml
 }
 
-fn generate_drawing_xml(assignments: &[&ChartPartAssignment<'_>]) -> String {
+fn generate_drawing_xml(xml: &mut XmlBuffer, assignments: &[&ChartPartAssignment<'_>]) {
     use sheets_chart::ChartAnchorKind;
-    let mut xml = String::from(
+    xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n",
     );
     for assignment in assignments {
@@ -601,21 +766,21 @@ fn generate_drawing_xml(assignments: &[&ChartPartAssignment<'_>]) -> String {
             "<xdr:graphicFrame macro=\"\">\n<xdr:nvGraphicFramePr><xdr:cNvPr id=\"{frame_id}\" name=\"Chart {frame_id}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>\n<xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>\n<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"{rid}\"/></a:graphicData></a:graphic>\n</xdr:graphicFrame>\n<xdr:clientData/>\n"
         );
         match anchor.kind {
-            ChartAnchorKind::TwoCell => xml.push_str(&format!(
+            ChartAnchorKind::TwoCell => xml.push_fmt(format_args!(
                 "<xdr:twoCellAnchor editAs=\"oneCell\">\n<xdr:from><xdr:col>{from_col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{from_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>\n<xdr:to><xdr:col>{to_col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{to_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>\n{graphic_frame}</xdr:twoCellAnchor>\n",
                 from_col = anchor.from_col,
                 from_row = anchor.from_row,
                 to_col = anchor.to_col,
                 to_row = anchor.to_row,
             )),
-            ChartAnchorKind::OneCell => xml.push_str(&format!(
+            ChartAnchorKind::OneCell => xml.push_fmt(format_args!(
                 "<xdr:oneCellAnchor>\n<xdr:from><xdr:col>{from_col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{from_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>\n<xdr:ext cx=\"{ext_cx}\" cy=\"{ext_cy}\"/>\n{graphic_frame}</xdr:oneCellAnchor>\n",
                 from_col = anchor.from_col,
                 from_row = anchor.from_row,
                 ext_cx = anchor.ext_cx,
                 ext_cy = anchor.ext_cy,
             )),
-            ChartAnchorKind::Absolute => xml.push_str(&format!(
+            ChartAnchorKind::Absolute => xml.push_fmt(format_args!(
                 "<xdr:absoluteAnchor>\n<xdr:pos x=\"{pos_x}\" y=\"{pos_y}\"/>\n<xdr:ext cx=\"{ext_cx}\" cy=\"{ext_cy}\"/>\n{graphic_frame}</xdr:absoluteAnchor>\n",
                 pos_x = anchor.pos_x,
                 pos_y = anchor.pos_y,
@@ -625,7 +790,6 @@ fn generate_drawing_xml(assignments: &[&ChartPartAssignment<'_>]) -> String {
         }
     }
     xml.push_str("</xdr:wsDr>");
-    xml
 }
 
 /// Stable axis identifiers shared between a chart-type element and its axis
@@ -633,96 +797,88 @@ fn generate_drawing_xml(assignments: &[&ChartPartAssignment<'_>]) -> String {
 const CATEGORY_AXIS_ID: &str = "111111111";
 const VALUE_AXIS_ID: &str = "222222222";
 
-fn generate_chart_xml(assignment: &ChartPartAssignment<'_>) -> String {
+fn generate_chart_xml(xml: &mut XmlBuffer, assignment: &ChartPartAssignment<'_>) {
     let chart = assignment.chart;
-    let title_xml = match &chart.title {
-        Some(title) => format!(
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:chart>");
+    if let Some(title) = &chart.title {
+        xml.push_fmt(format_args!(
             "<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\"/><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>",
             escape_xml(title)
+        ));
+    }
+    xml.push_str("<c:plotArea><c:layout/>");
+    let (tag, properties) = match chart.chart_type {
+        ChartType::Bar => (
+            "barChart",
+            "<c:barDir val=\"bar\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>",
         ),
-        None => String::new(),
+        ChartType::Column => (
+            "barChart",
+            "<c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>",
+        ),
+        ChartType::Line => (
+            "lineChart",
+            "<c:grouping val=\"clustered\"/><c:marker val=\"1\"/><c:varyColors val=\"0\"/>",
+        ),
+        ChartType::Area => (
+            "areaChart",
+            "<c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>",
+        ),
+        ChartType::Pie => ("pieChart", "<c:varyColors val=\"1\"/>"),
+        ChartType::Doughnut => ("doughnutChart", "<c:varyColors val=\"1\"/>"),
+        ChartType::Scatter => unreachable!("export validation rejects scatter charts"),
     };
-    let legend_xml = if chart.legend_position == LegendPosition::None {
-        String::new()
-    } else {
-        format!(
+    let has_axes = !matches!(chart.chart_type, ChartType::Pie | ChartType::Doughnut);
+    xml.push_fmt(format_args!("<c:{tag}>{properties}"));
+    write_chart_series_xml(xml, chart);
+    if has_axes {
+        xml.push_fmt(format_args!(
+            "<c:axId val=\"{CATEGORY_AXIS_ID}\"/><c:axId val=\"{VALUE_AXIS_ID}\"/>"
+        ));
+    }
+    xml.push_fmt(format_args!("</c:{tag}>"));
+    if has_axes {
+        xml.push_fmt(format_args!(
+            "<c:catAx><c:axId val=\"{CATEGORY_AXIS_ID}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:crossAx val=\"{VALUE_AXIS_ID}\"/></c:catAx><c:valAx><c:axId val=\"{VALUE_AXIS_ID}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"l\"/><c:crossAx val=\"{CATEGORY_AXIS_ID}\"/></c:valAx>"
+        ));
+    }
+    xml.push_str("</c:plotArea>");
+    if chart.legend_position != LegendPosition::None {
+        xml.push_fmt(format_args!(
             "<c:legend><c:legendPos val=\"{}\"/><c:overlay val=\"0\"/></c:legend>",
             legend_position_xml(&chart.legend_position)
-        )
-    };
-    let plot_area_xml = build_plot_area_xml(chart);
-
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:chart>{title_xml}<c:plotArea>{plot_area_xml}</c:plotArea>{legend_xml}<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>"
-    )
-}
-
-/// Build the contents of `<c:plotArea>`: layout, the chart-type element with its
-/// series, and (for cartesian families) the category and value axes that Excel
-/// requires. Pie and doughnut charts omit the axes.
-fn build_plot_area_xml(chart: &ChartObject) -> String {
-    let chart_type_xml = build_chart_type_xml(chart);
-    let axes_xml = match chart.chart_type {
-        ChartType::Pie | ChartType::Doughnut => String::new(),
-        _ => format!(
-            "<c:catAx><c:axId val=\"{CATEGORY_AXIS_ID}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:crossAx val=\"{VALUE_AXIS_ID}\"/></c:catAx><c:valAx><c:axId val=\"{VALUE_AXIS_ID}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"l\"/><c:crossAx val=\"{CATEGORY_AXIS_ID}\"/></c:valAx>"
-        ),
-    };
-    format!("<c:layout/>{chart_type_xml}{axes_xml}")
-}
-
-fn build_chart_type_xml(chart: &ChartObject) -> String {
-    let series_xml = build_chart_series_xml(chart);
-    match chart.chart_type {
-        ChartType::Bar => format!(
-            "<c:barChart><c:barDir val=\"bar\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>{series_xml}<c:axId val=\"{CATEGORY_AXIS_ID}\"/><c:axId val=\"{VALUE_AXIS_ID}\"/></c:barChart>"
-        ),
-        ChartType::Column => format!(
-            "<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>{series_xml}<c:axId val=\"{CATEGORY_AXIS_ID}\"/><c:axId val=\"{VALUE_AXIS_ID}\"/></c:barChart>"
-        ),
-        ChartType::Line => format!(
-            "<c:lineChart><c:grouping val=\"clustered\"/><c:marker val=\"1\"/><c:varyColors val=\"0\"/>{series_xml}<c:axId val=\"{CATEGORY_AXIS_ID}\"/><c:axId val=\"{VALUE_AXIS_ID}\"/></c:lineChart>"
-        ),
-        ChartType::Area => format!(
-            "<c:areaChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>{series_xml}<c:axId val=\"{CATEGORY_AXIS_ID}\"/><c:axId val=\"{VALUE_AXIS_ID}\"/></c:areaChart>"
-        ),
-        ChartType::Pie => format!(
-            "<c:pieChart><c:varyColors val=\"1\"/>{series_xml}</c:pieChart>"
-        ),
-        ChartType::Doughnut => format!(
-            "<c:doughnutChart><c:varyColors val=\"1\"/>{series_xml}</c:doughnutChart>"
-        ),
-        ChartType::Scatter => String::new(),
+        ));
     }
+    xml.push_str(
+        "<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>",
+    );
 }
 
-fn build_chart_series_xml(chart: &ChartObject) -> String {
-    let mut xml = String::new();
+fn write_chart_series_xml(xml: &mut XmlBuffer, chart: &ChartObject) {
     for (index, series) in chart.series.iter().enumerate() {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<c:ser><c:idx val=\"{index}\"/><c:order val=\"{index}\"/>"
         ));
         if let Some(name_ref) = &series.name_ref {
-            xml.push_str(&format!(
+            xml.push_fmt(format_args!(
                 "<c:tx><c:strRef><c:f>{}</c:f></c:strRef></c:tx>",
                 escape_xml(name_ref)
             ));
         }
         if let Some(category_ref) = &series.category_ref {
-            xml.push_str(&format!(
+            xml.push_fmt(format_args!(
                 "<c:cat><c:strRef><c:f>{}</c:f></c:strRef></c:cat>",
                 escape_xml(category_ref)
             ));
         }
         if let Some(value_ref) = &series.value_ref {
-            xml.push_str(&format!(
+            xml.push_fmt(format_args!(
                 "<c:val><c:numRef><c:f>{}</c:f></c:numRef></c:val>",
                 escape_xml(value_ref)
             ));
         }
         xml.push_str("</c:ser>");
     }
-    xml
 }
 
 fn legend_position_xml(position: &LegendPosition) -> &'static str {
@@ -803,8 +959,8 @@ fn build_style_table(workbook: &Workbook, sheet_features: &[XlsxSheetFeatures]) 
     }
 }
 
-fn generate_styles_xml(table: &StyleTable) -> String {
-    let mut xml = String::from(
+fn generate_styles_xml(xml: &mut XmlBuffer, table: &StyleTable) {
+    xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n",
     );
 
@@ -820,9 +976,9 @@ fn generate_styles_xml(table: &StyleTable) -> String {
         }
     }
     if !num_fmts.is_empty() {
-        xml.push_str(&format!("<numFmts count=\"{}\">\n", num_fmts.len()));
+        xml.push_fmt(format_args!("<numFmts count=\"{}\">\n", num_fmts.len()));
         for (i, nf) in num_fmts.iter().enumerate() {
-            xml.push_str(&format!(
+            xml.push_fmt(format_args!(
                 "<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>\n",
                 164 + i,
                 escape_xml(nf)
@@ -831,7 +987,10 @@ fn generate_styles_xml(table: &StyleTable) -> String {
         xml.push_str("</numFmts>\n");
     }
 
-    xml.push_str(&format!("<fonts count=\"{}\">\n", table.formats.len() + 1));
+    xml.push_fmt(format_args!(
+        "<fonts count=\"{}\">\n",
+        table.formats.len() + 1
+    ));
     xml.push_str("<font><sz val=\"11\"/><name val=\"Calibri\"/></font>\n");
     for fmt in &table.formats {
         xml.push_str("<font>");
@@ -847,24 +1006,27 @@ fn generate_styles_xml(table: &StyleTable) -> String {
         if fmt.strikethrough == Some(true) {
             xml.push_str("<strike/>");
         }
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<sz val=\"{}\"/><name val=\"{}\"/>",
             fmt.font_size.unwrap_or(11.0),
             escape_xml(fmt.font_name.as_deref().unwrap_or("Calibri"))
         ));
         if let Some(color) = &fmt.font_color {
-            xml.push_str(&format!("<color rgb=\"{}\"/>", xlsx_color(color)));
+            xml.push_fmt(format_args!("<color rgb=\"{}\"/>", xlsx_color(color)));
         }
         xml.push_str("</font>\n");
     }
     xml.push_str("</fonts>\n");
 
-    xml.push_str(&format!("<fills count=\"{}\">\n", table.formats.len() + 2));
+    xml.push_fmt(format_args!(
+        "<fills count=\"{}\">\n",
+        table.formats.len() + 2
+    ));
     xml.push_str("<fill><patternFill patternType=\"none\"/></fill>\n");
     xml.push_str("<fill><patternFill patternType=\"gray125\"/></fill>\n");
     for fmt in &table.formats {
         if let Some(color) = &fmt.bg_color {
-            xml.push_str(&format!(
+            xml.push_fmt(format_args!(
                 "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/><bgColor indexed=\"64\"/></patternFill></fill>\n",
                 xlsx_color(color)
             ));
@@ -874,21 +1036,21 @@ fn generate_styles_xml(table: &StyleTable) -> String {
     }
     xml.push_str("</fills>\n");
 
-    xml.push_str(&format!(
+    xml.push_fmt(format_args!(
         "<borders count=\"{}\"><border/>\n",
         table.formats.len() + 1
     ));
     for fmt in &table.formats {
         xml.push_str("<border>");
-        write_border(&mut xml, "left", fmt.border_left.as_ref());
-        write_border(&mut xml, "right", fmt.border_right.as_ref());
-        write_border(&mut xml, "top", fmt.border_top.as_ref());
-        write_border(&mut xml, "bottom", fmt.border_bottom.as_ref());
+        write_border(xml, "left", fmt.border_left.as_ref());
+        write_border(xml, "right", fmt.border_right.as_ref());
+        write_border(xml, "top", fmt.border_top.as_ref());
+        write_border(xml, "bottom", fmt.border_bottom.as_ref());
         xml.push_str("<diagonal/></border>\n");
     }
     xml.push_str("</borders>\n");
 
-    xml.push_str(&format!(
+    xml.push_fmt(format_args!(
         "<cellXfs count=\"{}\">\n",
         table.formats.len() + 1
     ));
@@ -899,7 +1061,7 @@ fn generate_styles_xml(table: &StyleTable) -> String {
             .as_ref()
             .and_then(|nf| num_fmt_indices.get(nf).copied())
             .unwrap_or(0);
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<xf numFmtId=\"{}\" fontId=\"{}\" fillId=\"{}\" borderId=\"{}\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"{}>",
             num_fmt_id,
             index + 1,
@@ -916,7 +1078,7 @@ fn generate_styles_xml(table: &StyleTable) -> String {
                     sheets_core::format::HorizontalAlignment::Right => "right",
                     sheets_core::format::HorizontalAlignment::General => "general",
                 };
-                xml.push_str(&format!(" horizontal=\"{value}\""));
+                xml.push_fmt(format_args!(" horizontal=\"{value}\""));
             }
             if let Some(vertical) = fmt.v_align {
                 let value = match vertical {
@@ -924,7 +1086,7 @@ fn generate_styles_xml(table: &StyleTable) -> String {
                     sheets_core::format::VerticalAlignment::Middle => "center",
                     sheets_core::format::VerticalAlignment::Bottom => "bottom",
                 };
-                xml.push_str(&format!(" vertical=\"{value}\""));
+                xml.push_fmt(format_args!(" vertical=\"{value}\""));
             }
             if let Some(wrap) = fmt.wrap_text {
                 xml.push_str(if wrap {
@@ -939,27 +1101,29 @@ fn generate_styles_xml(table: &StyleTable) -> String {
     }
     xml.push_str("</cellXfs>\n");
     if !table.differential_formats.is_empty() {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<dxfs count=\"{}\">\n",
             table.differential_formats.len()
         ));
         for format in &table.differential_formats {
-            write_differential_format(&mut xml, format);
+            write_differential_format(xml, format);
         }
         xml.push_str("</dxfs>\n");
     }
     xml.push_str("</styleSheet>");
-    xml
 }
 
-fn write_data_validations(xml: &mut String, rules: &[ValidationRule]) {
+fn write_data_validations(xml: &mut XmlBuffer, rules: &[ValidationRule]) {
     if rules.is_empty() {
         return;
     }
-    xml.push_str(&format!("<dataValidations count=\"{}\">\n", rules.len()));
+    xml.push_fmt(format_args!(
+        "<dataValidations count=\"{}\">\n",
+        rules.len()
+    ));
     for rule in rules {
         let validation = &rule.validation;
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<dataValidation type=\"{}\" allowBlank=\"{}\" showDropDown=\"{}\" errorStyle=\"{}\" sqref=\"{}\"",
             validation_type_name(&validation.validation_type),
             bool_xml(validation.allow_blank),
@@ -972,7 +1136,7 @@ fn write_data_validations(xml: &mut String, rules: &[ValidationRule]) {
             validation.validation_type,
             ValidationType::List | ValidationType::Custom
         ) {
-            xml.push_str(&format!(
+            xml.push_fmt(format_args!(
                 " operator=\"{}\"",
                 validation_operator_name(&validation.operator)
             ));
@@ -983,22 +1147,42 @@ fn write_data_validations(xml: &mut String, rules: &[ValidationRule]) {
         write_optional_attribute(xml, "prompt", validation.prompt_message.as_deref());
         xml.push_str(">\n");
 
-        let formula1 = match validation.validation_type {
-            ValidationType::List => validation.source.as_deref().map(list_source_formula),
-            _ => validation.formula1.clone(),
-        };
-        if let Some(formula) = formula1.as_deref() {
-            xml.push_str(&format!("<formula1>{}</formula1>\n", escape_xml(formula)));
+        if validation.validation_type == ValidationType::List {
+            if let Some(source) = validation.source.as_deref() {
+                if let Some(reference) = source.strip_prefix('=') {
+                    xml.push_fmt(format_args!(
+                        "<formula1>{}</formula1>\n",
+                        escape_xml(reference)
+                    ));
+                } else {
+                    xml.push_fmt(format_args!(
+                        "<formula1>&quot;{}&quot;</formula1>\n",
+                        escape_formula_literal(source)
+                    ));
+                }
+            }
+        } else if let Some(formula) = validation.formula1.as_deref() {
+            xml.push_fmt(format_args!(
+                "<formula1>{}</formula1>\n",
+                escape_xml(formula)
+            ));
         }
         if let Some(formula) = validation.formula2.as_deref() {
-            xml.push_str(&format!("<formula2>{}</formula2>\n", escape_xml(formula)));
+            xml.push_fmt(format_args!(
+                "<formula2>{}</formula2>\n",
+                escape_xml(formula)
+            ));
         }
         xml.push_str("</dataValidation>\n");
     }
     xml.push_str("</dataValidations>\n");
 }
 
-fn write_conditional_formats(xml: &mut String, rules: &[ConditionalFormat], styles: &StyleTable) {
+fn write_conditional_formats(
+    xml: &mut XmlBuffer,
+    rules: &[ConditionalFormat],
+    styles: &StyleTable,
+) {
     let priorities = normalized_conditional_priorities(rules);
     for (rule, priority) in rules.iter().zip(priorities) {
         let (rule_type, operator) = match rule.condition_type {
@@ -1016,17 +1200,17 @@ fn write_conditional_formats(xml: &mut String, rules: &[ConditionalFormat], styl
             ConditionType::Duplicate => ("duplicateValues", None),
             _ => unreachable!("export validation rejects unsupported conditional-format types"),
         };
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<conditionalFormatting sqref=\"{}\"><cfRule type=\"{}\" priority=\"{}\"",
             range_to_sqref(rule.range),
             rule_type,
             priority,
         ));
         if let Some(operator) = operator {
-            xml.push_str(&format!(" operator=\"{operator}\""));
+            xml.push_fmt(format_args!(" operator=\"{operator}\""));
         }
         if let Some(dxf_id) = styles.get_differential_index(&rule.format) {
-            xml.push_str(&format!(" dxfId=\"{dxf_id}\""));
+            xml.push_fmt(format_args!(" dxfId=\"{dxf_id}\""));
         }
         if rule.stop_if_true {
             xml.push_str(" stopIfTrue=\"1\"");
@@ -1041,16 +1225,16 @@ fn write_conditional_formats(xml: &mut String, rules: &[ConditionalFormat], styl
             write_optional_attribute(xml, "text", rule.value1.as_deref());
         }
         xml.push('>');
-        let generated_formula = generated_conditional_formula(rule);
-        let first_formula = generated_formula.as_deref().or(rule.value1.as_deref());
-        if let Some(value) = first_formula {
-            xml.push_str(&format!(
-                "<formula>{}</formula>",
-                escape_xml(value.trim_start_matches('='))
-            ));
+        if !write_generated_conditional_formula(xml, rule) {
+            if let Some(value) = rule.value1.as_deref() {
+                xml.push_fmt(format_args!(
+                    "<formula>{}</formula>",
+                    escape_xml(value.trim_start_matches('='))
+                ));
+            }
         }
         if let Some(value) = rule.value2.as_deref() {
-            xml.push_str(&format!(
+            xml.push_fmt(format_args!(
                 "<formula>{}</formula>",
                 escape_xml(value.trim_start_matches('='))
             ));
@@ -1079,7 +1263,7 @@ fn normalized_conditional_priorities(rules: &[ConditionalFormat]) -> Vec<u32> {
         .collect()
 }
 
-fn write_differential_format(xml: &mut String, format: &CellFormat) {
+fn write_differential_format(xml: &mut XmlBuffer, format: &CellFormat) {
     xml.push_str("<dxf>");
     if format.bold.is_some()
         || format.italic.is_some()
@@ -1107,19 +1291,19 @@ fn write_differential_format(xml: &mut String, format: &CellFormat) {
             });
         }
         if let Some(size) = format.font_size {
-            xml.push_str(&format!("<sz val=\"{size}\"/>"));
+            xml.push_fmt(format_args!("<sz val=\"{size}\"/>"));
         }
         if let Some(name) = format.font_name.as_deref() {
-            xml.push_str(&format!("<name val=\"{}\"/>", escape_xml(name)));
+            xml.push_fmt(format_args!("<name val=\"{}\"/>", escape_xml(name)));
         }
         if let Some(color) = format.font_color.as_deref() {
-            xml.push_str(&format!("<color rgb=\"{}\"/>", xlsx_color(color)));
+            xml.push_fmt(format_args!("<color rgb=\"{}\"/>", xlsx_color(color)));
         }
         xml.push_str("</font>");
     }
     if let Some(color) = format.bg_color.as_deref() {
         // Excel uses bgColor for a solid differential fill.
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<fill><patternFill><bgColor rgb=\"{}\"/></patternFill></fill>",
             xlsx_color(color)
         ));
@@ -1137,7 +1321,7 @@ fn write_differential_format(xml: &mut String, format: &CellFormat) {
         xml.push_str("<diagonal/></border>");
     }
     if let Some(number_format) = format.number_format.as_deref() {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<numFmt numFmtId=\"0\" formatCode=\"{}\"/>",
             escape_xml(number_format)
         ));
@@ -1145,16 +1329,178 @@ fn write_differential_format(xml: &mut String, format: &CellFormat) {
     xml.push_str("</dxf>\n");
 }
 
-fn validate_document(document: &XlsxDocument) -> Result<(), XlsxError> {
-    let sheet_count = document.workbook.sheet_count();
-    if document.sheet_features.len() != sheet_count {
+fn validate_owned_budget(
+    workbook: &Workbook,
+    sheet_features: &[XlsxSheetFeatures],
+    tables: &[TablePartAssignment<'_>],
+    charts: &[ChartPartAssignment<'_>],
+    limits: ImportLimits,
+) -> Result<(), XlsxError> {
+    let mut budget = OwnedImportBudget::new(limits);
+    let account =
+        |budget: &mut OwnedImportBudget, bytes| budget.charge(bytes).map_err(export_budget_error);
+    for (sheet, features) in workbook.sheets().iter().zip(sheet_features) {
+        for (_, cell) in sheet
+            .iter_cells()
+            .filter(|(_, cell)| cell.cell_type != CellType::Empty)
+        {
+            use sheets_core::cell::CellValue;
+            budget.charge_cell().map_err(export_budget_error)?;
+            let bytes = match cell.cell_type {
+                CellType::Text => cell.raw.len() * 2,
+                CellType::Formula => {
+                    let formula = cell.raw.strip_prefix('=').unwrap_or(&cell.raw);
+                    if formula.is_empty() {
+                        return Err(XlsxError::InvalidFormat(
+                            "XLSX export requires formula text".into(),
+                        ));
+                    }
+                    formula.len() + 1
+                }
+                CellType::Boolean => {
+                    if cell.raw.eq_ignore_ascii_case("true") {
+                        8
+                    } else {
+                        10
+                    }
+                }
+                CellType::Number | CellType::Error => {
+                    cell.raw.parse::<f64>().map(CellValue::number).map_or_else(
+                        |_| cell.raw.len() * 2,
+                        |number| number.raw.len() + number.display.len(),
+                    )
+                }
+                CellType::Empty => unreachable!("empty cells are filtered out"),
+            };
+            account(&mut budget, bytes)?;
+        }
+        for (_, format) in sheet
+            .iter_formats()
+            .filter(|(_, format)| !format.is_empty())
+        {
+            account(&mut budget, exported_format_text_bytes(format, true))?;
+        }
+        for rule in &features.validations {
+            let rule = &rule.validation;
+            let formula1 = if rule.validation_type == ValidationType::List {
+                // A reference gets its equal sign restored, and a literal is unquoted.
+                rule.source.as_deref()
+            } else {
+                rule.formula1.as_deref()
+            };
+            let bytes = [
+                formula1,
+                rule.formula2.as_deref(),
+                rule.error_title.as_deref(),
+                rule.error_message.as_deref(),
+                rule.prompt_title.as_deref(),
+                rule.prompt_message.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::len)
+            .sum();
+            account(&mut budget, bytes)?;
+        }
+        for (index, rule) in features.conditional_formats.iter().enumerate() {
+            let bytes = conditional_text_bytes(rule)
+                + "xlsx-cf-".len()
+                + (index + 1).ilog10() as usize
+                + 1
+                + exported_format_text_bytes(&rule.format, false);
+            account(&mut budget, bytes)?;
+        }
+    }
+
+    // These are the normalized targets the reader owns after following the
+    // generated worksheet- and drawing-relationship files.
+    for table in tables {
+        account(
+            &mut budget,
+            "xl/tables/table.xml".len() + table.part_number.ilog10() as usize + 1,
+        )?;
+    }
+    for (index, chart) in charts.iter().enumerate() {
+        account(
+            &mut budget,
+            "xl/charts/chart.xml".len() + chart.chart_part_number.ilog10() as usize + 1,
+        )?;
+        if index == 0 || charts[index - 1].sheet_idx != chart.sheet_idx {
+            account(
+                &mut budget,
+                "xl/drawings/drawing.xml".len() + chart.drawing_part_number.ilog10() as usize + 1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn exported_format_text_bytes(format: &CellFormat, direct: bool) -> usize {
+    use sheets_core::format::BorderStyle;
+
+    let font = format
+        .font_name
+        .as_deref()
+        .map_or(if direct { "Calibri".len() } else { 0 }, str::len);
+    let number_format = format.number_format.as_deref().map_or(0, str::len);
+    // Exported colors are eight-digit ARGB. Import retains '#' plus six RGB digits.
+    let colors = usize::from(format.font_color.is_some())
+        + usize::from(format.bg_color.is_some())
+        + [
+            &format.border_top,
+            &format.border_bottom,
+            &format.border_left,
+            &format.border_right,
+        ]
+        .into_iter()
+        .filter_map(Option::as_ref)
+        .filter(|border| border.style != BorderStyle::None && border.color.is_some())
+        .count();
+    font + number_format + colors * 7
+}
+
+fn conditional_text_bytes(rule: &ConditionalFormat) -> usize {
+    let first = rule.value1.as_deref().unwrap_or("").trim_start_matches('=');
+    let second = rule.value2.as_deref().unwrap_or("").trim_start_matches('=');
+    let formula_bytes = first.len() + second.len();
+    match rule.condition_type {
+        ConditionType::TextContains
+        | ConditionType::TextNotContains
+        | ConditionType::TextBeginsWith
+        | ConditionType::TextEndsWith => {
+            // Generated search formula is discarded for text conditions.
+            rule.value1.as_deref().map_or(0, str::len) + second.len()
+        }
+        ConditionType::Blanks | ConditionType::NoBlanks => {
+            let (row, col, _, _) = rule.range;
+            "LEN(TRIM())=0".len()
+                + col_to_label(col).len()
+                + (row + 1).ilog10() as usize
+                + 1
+                + second.len()
+        }
+        ConditionType::Formula if formula_bytes > 0 => formula_bytes + 1,
+        _ => formula_bytes,
+    }
+}
+
+fn validate_document(
+    workbook: &Workbook,
+    sheet_features: &[XlsxSheetFeatures],
+    limits: ImportLimits,
+) -> Result<(), XlsxError> {
+    let sheet_count = workbook.sheet_count();
+    if sheet_count > limits.worksheets {
+        return Err(export_limit("worksheets", limits.worksheets as u64));
+    }
+    if sheet_features.len() != sheet_count {
         return Err(XlsxError::InvalidFormat(format!(
             "XLSX feature mapping has {} sheet entries for a workbook with {sheet_count} sheets",
-            document.sheet_features.len()
+            sheet_features.len()
         )));
     }
     let mut total = 0usize;
-    for (sheet_index, features) in document.sheet_features.iter().enumerate() {
+    for (sheet_index, features) in sheet_features.iter().enumerate() {
         total = total
             .checked_add(features.validations.len())
             .and_then(|count| count.checked_add(features.conditional_formats.len()))
@@ -1224,19 +1570,32 @@ fn validate_document(document: &XlsxDocument) -> Result<(), XlsxError> {
     Ok(())
 }
 
-fn generated_conditional_formula(rule: &ConditionalFormat) -> Option<String> {
-    let text = rule.value1.as_deref().unwrap_or("").replace('"', "\"\"");
+fn write_generated_conditional_formula(xml: &mut XmlBuffer, rule: &ConditionalFormat) -> bool {
+    let text = escape_formula_literal(rule.value1.as_deref().unwrap_or(""));
     let (row, col, _, _) = rule.range;
     let cell = format!("{}{}", col_to_label(col), row + 1);
     match rule.condition_type {
-        ConditionType::TextContains => Some(format!("NOT(ISERROR(SEARCH(\"{text}\",{cell})))")),
-        ConditionType::TextNotContains => Some(format!("ISERROR(SEARCH(\"{text}\",{cell}))")),
-        ConditionType::TextBeginsWith => Some(format!("LEFT({cell},LEN(\"{text}\"))=\"{text}\"")),
-        ConditionType::TextEndsWith => Some(format!("RIGHT({cell},LEN(\"{text}\"))=\"{text}\"")),
-        ConditionType::Blanks => Some(format!("LEN(TRIM({cell}))=0")),
-        ConditionType::NoBlanks => Some(format!("LEN(TRIM({cell}))>0")),
-        _ => None,
+        ConditionType::TextContains => xml.push_fmt(format_args!(
+            "<formula>NOT(ISERROR(SEARCH(&quot;{text}&quot;,{cell})))</formula>"
+        )),
+        ConditionType::TextNotContains => xml.push_fmt(format_args!(
+            "<formula>ISERROR(SEARCH(&quot;{text}&quot;,{cell}))</formula>"
+        )),
+        ConditionType::TextBeginsWith => xml.push_fmt(format_args!(
+            "<formula>LEFT({cell},LEN(&quot;{text}&quot;))=&quot;{text}&quot;</formula>"
+        )),
+        ConditionType::TextEndsWith => xml.push_fmt(format_args!(
+            "<formula>RIGHT({cell},LEN(&quot;{text}&quot;))=&quot;{text}&quot;</formula>"
+        )),
+        ConditionType::Blanks => {
+            xml.push_fmt(format_args!("<formula>LEN(TRIM({cell}))=0</formula>"))
+        }
+        ConditionType::NoBlanks => {
+            xml.push_fmt(format_args!("<formula>LEN(TRIM({cell}))&gt;0</formula>"))
+        }
+        _ => return false,
     }
+    true
 }
 
 fn validation_type_name(value: &ValidationType) -> &'static str {
@@ -1285,17 +1644,9 @@ fn validation_error_style_name(value: &ValidationErrorStyle) -> &'static str {
     }
 }
 
-fn list_source_formula(source: &str) -> String {
-    if let Some(formula) = source.strip_prefix('=') {
-        formula.to_string()
-    } else {
-        format!("\"{}\"", source.replace('"', "\"\""))
-    }
-}
-
-fn write_optional_attribute(xml: &mut String, name: &str, value: Option<&str>) {
+fn write_optional_attribute(xml: &mut XmlBuffer, name: &str, value: Option<&str>) {
     if let Some(value) = value {
-        xml.push_str(&format!(" {name}=\"{}\"", escape_xml(value)));
+        xml.push_fmt(format_args!(" {name}=\"{}\"", escape_xml(value)));
     }
 }
 
@@ -1323,19 +1674,19 @@ fn range_to_sqref((start_row, start_col, end_row, end_col): (u32, u32, u32, u32)
 
 fn xlsx_color(color: &str) -> String {
     let hex = color.trim_start_matches('#');
-    if hex.len() == 8 {
+    if hex.len() == 8 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         hex.to_ascii_uppercase()
-    } else if hex.len() == 6 {
+    } else if hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         format!("FF{}", hex.to_ascii_uppercase())
     } else {
         "FF000000".to_string()
     }
 }
 
-fn write_border(xml: &mut String, side: &str, border: Option<&sheets_core::format::Border>) {
+fn write_border(xml: &mut XmlBuffer, side: &str, border: Option<&sheets_core::format::Border>) {
     use sheets_core::format::BorderStyle;
     let Some(border) = border else {
-        xml.push_str(&format!("<{side}/>"));
+        xml.push_fmt(format_args!("<{side}/>"));
         return;
     };
     let style = match border.style {
@@ -1348,63 +1699,93 @@ fn write_border(xml: &mut String, side: &str, border: Option<&sheets_core::forma
         BorderStyle::Double => Some("double"),
     };
     let Some(style) = style else {
-        xml.push_str(&format!("<{side}/>"));
+        xml.push_fmt(format_args!("<{side}/>"));
         return;
     };
-    xml.push_str(&format!("<{side} style=\"{style}\">"));
+    xml.push_fmt(format_args!("<{side} style=\"{style}\">"));
     if let Some(color) = &border.color {
-        xml.push_str(&format!("<color rgb=\"{}\"/>", xlsx_color(color)));
+        xml.push_fmt(format_args!("<color rgb=\"{}\"/>", xlsx_color(color)));
     }
-    xml.push_str(&format!("</{side}>"));
+    xml.push_fmt(format_args!("</{side}>"));
 }
 
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+struct Escaped<'a> {
+    text: &'a str,
+    double_quotes: bool,
+}
+impl std::fmt::Display for Escaped<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut start = 0;
+        for (index, ch) in self.text.char_indices() {
+            let entity = match ch {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '"' if self.double_quotes => "&quot;&quot;",
+                '"' => "&quot;",
+                '\'' => "&apos;",
+                _ => continue,
+            };
+            out.write_str(&self.text[start..index])?;
+            out.write_str(entity)?;
+            start = index + ch.len_utf8();
+        }
+        out.write_str(&self.text[start..])
+    }
+}
+fn escape_xml(text: &str) -> Escaped<'_> {
+    Escaped {
+        text,
+        double_quotes: false,
+    }
+}
+
+fn escape_formula_literal(text: &str) -> Escaped<'_> {
+    Escaped {
+        text,
+        double_quotes: true,
+    }
 }
 
 fn generate_content_types_xml(
+    xml: &mut XmlBuffer,
     workbook: &Workbook,
     has_styles: bool,
     table_count: usize,
     drawing_count: usize,
     chart_count: usize,
-) -> String {
-    let mut xml = String::from(
+) {
+    xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n<Default Extension=\"xml\" ContentType=\"application/xml\"/>\n<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\n<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>\n",
     );
     if has_styles {
         xml.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\n");
     }
     for i in 0..workbook.sheet_count() {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\n",
             i + 1
         ));
     }
     for part_number in 1..=table_count {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<Override PartName=\"/xl/tables/table{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>\n",
             part_number
         ));
     }
     for part_number in 1..=drawing_count {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<Override PartName=\"/xl/drawings/drawing{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>\n",
             part_number
         ));
     }
     for part_number in 1..=chart_count {
-        xml.push_str(&format!(
+        xml.push_fmt(format_args!(
             "<Override PartName=\"/xl/charts/chart{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>\n",
             part_number
         ));
     }
     xml.push_str("</Types>");
-    xml
 }
 
 const ROOT_RELS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
@@ -1415,6 +1796,209 @@ const ROOT_RELS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_export_and_import_agree_for_a_workbook_with_features() {
+        use crate::import::import_document_with_limits;
+        use sheets_core::format::{Border, BorderStyle};
+        use sheets_validation::DataValidation;
+
+        let mut document = XlsxDocument::new(Workbook::new());
+        let sheet = document.workbook.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "One & two".into());
+        sheet.set_cell_value(1, 0, "One & two".into());
+        sheet.set_cell_value(2, 0, "=A1".into());
+        sheet.set_format(
+            2,
+            0,
+            CellFormat {
+                font_color: Some("#AABBCC".into()),
+                bg_color: Some("#112233".into()),
+                border_top: Some(Border {
+                    style: BorderStyle::Thin,
+                    color: Some("#778899".into()),
+                }),
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        document.sheet_features[0].validations.push(ValidationRule {
+            range: (0, 0, 2, 0),
+            validation: DataValidation {
+                prompt_message: Some("Enter a value".into()),
+                ..DataValidation::list(r#"One,"two""#)
+            },
+        });
+        document.sheet_features[0]
+            .conditional_formats
+            .push(ConditionalFormat {
+                condition_type: ConditionType::Formula,
+                range: (0, 0, 2, 0),
+                value1: Some("=A1<>0".into()),
+                format: CellFormat {
+                    number_format: Some("0.000".into()),
+                    font_color: Some("#102030".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        document.sheet_features[0]
+            .tables
+            .push(Table::new("Sales", (0, 0, 2, 1)));
+        document.sheet_features[0].charts.push(column_chart());
+
+        let data = export_document(&document).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data.as_slice())).unwrap();
+        let mut entry_bytes = 0;
+        let mut decompressed_bytes = 0;
+        for index in 0..archive.len() {
+            let part = archive.by_index(index).unwrap();
+            let name = part.name().unwrap();
+            let reads = match &*name {
+                "[Content_Types].xml" | "_rels/.rels" => 0,
+                "xl/worksheets/_rels/sheet1.xml.rels" => 2,
+                _ => 1,
+            };
+            if reads > 0 {
+                entry_bytes = entry_bytes.max(part.size());
+            }
+            decompressed_bytes += part.size() * reads;
+        }
+        let owned_text_bytes = "One & two".len() * 4
+            + "=A1".len()
+            + "Calibri".len()
+            + 3 * "#AABBCC".len()
+            + "One,\"two\"".len()
+            + "Enter a value".len()
+            + "=A1<>0".len()
+            + "xlsx-cf-1".len()
+            + "0.000".len()
+            + "#102030".len()
+            + "xl/tables/table1.xml".len()
+            + "xl/drawings/drawing1.xml".len()
+            + "xl/charts/chart1.xml".len();
+        let exact = ImportLimits {
+            file_bytes: data.len() as u64,
+            entry_bytes,
+            decompressed_bytes,
+            archive_members: archive.len(),
+            part_reads: 11,
+            worksheets: 1,
+            cells: 3,
+            owned_text_bytes,
+        };
+        let export =
+            |limits| export_with_limits(&document.workbook, &document.sheet_features, limits);
+        let reopened = import_document_with_limits(&export(exact).unwrap(), exact).unwrap();
+        let cell_format = reopened
+            .workbook
+            .sheet(0)
+            .unwrap()
+            .get_format(2, 0)
+            .unwrap();
+        assert_eq!(cell_format.font_name.as_deref(), Some("Calibri"));
+        assert_eq!(cell_format.number_format, None);
+        assert_eq!(
+            reopened.sheet_features[0].conditional_formats[0]
+                .format
+                .number_format
+                .as_deref(),
+            Some("0.000")
+        );
+        assert_eq!(reopened.sheet_features[0].tables.len(), 1);
+        assert_eq!(reopened.sheet_features[0].charts.len(), 1);
+        assert!(import_document_with_limits(
+            &data,
+            ImportLimits {
+                owned_text_bytes: owned_text_bytes - 1,
+                ..exact
+            }
+        )
+        .is_err());
+
+        for (resource, limits) in [
+            (
+                "XLSX file bytes",
+                ImportLimits {
+                    file_bytes: exact.file_bytes - 1,
+                    ..exact
+                },
+            ),
+            (
+                "XML part bytes",
+                ImportLimits {
+                    entry_bytes: entry_bytes - 1,
+                    ..exact
+                },
+            ),
+            (
+                "total decompressed XLSX bytes",
+                ImportLimits {
+                    decompressed_bytes: decompressed_bytes - 1,
+                    ..exact
+                },
+            ),
+            (
+                "ZIP archive members",
+                ImportLimits {
+                    archive_members: exact.archive_members - 1,
+                    ..exact
+                },
+            ),
+            (
+                "ZIP part lookups",
+                ImportLimits {
+                    part_reads: exact.part_reads - 1,
+                    ..exact
+                },
+            ),
+            (
+                "worksheets",
+                ImportLimits {
+                    worksheets: 0,
+                    ..exact
+                },
+            ),
+            (
+                "cells",
+                ImportLimits {
+                    cells: exact.cells - 1,
+                    ..exact
+                },
+            ),
+            (
+                "owned XLSX text bytes",
+                ImportLimits {
+                    owned_text_bytes: owned_text_bytes - 1,
+                    ..exact
+                },
+            ),
+        ] {
+            let result = export(limits);
+            assert!(
+                matches!(result, Err(XlsxError::ExportLimit { resource: actual, .. }) if actual == resource),
+                "{resource} produced {:?}",
+                result.as_ref().map(Vec::len)
+            );
+        }
+    }
+
+    #[test]
+    fn empty_worksheet_exports_and_reopens_at_the_minimum_workbook_counts() {
+        let limits = ImportLimits {
+            worksheets: 1,
+            cells: 0,
+            owned_text_bytes: 0,
+            archive_members: 6,
+            part_reads: 7,
+            ..LIMITS
+        };
+        let workbook = Workbook::new();
+        let data = export_with_limits(&workbook, &[XlsxSheetFeatures::default()], limits).unwrap();
+        let reopened = crate::import::import_document_with_limits(&data, limits).unwrap();
+        assert_eq!(reopened.workbook.sheet_count(), 1);
+        assert_eq!(reopened.workbook.sheet(0).unwrap().cell_count(), 0);
+    }
 
     #[test]
     fn test_export_empty_workbook() {
@@ -1880,8 +2464,8 @@ mod tests {
 
     #[test]
     fn test_escape_xml() {
-        assert_eq!(escape_xml("a<b>c"), "a&lt;b&gt;c");
-        assert_eq!(escape_xml("a&b"), "a&amp;b");
+        assert_eq!(escape_xml("a<b>c").to_string(), "a&lt;b&gt;c");
+        assert_eq!(escape_xml("a&b").to_string(), "a&amp;b");
     }
 
     #[test]

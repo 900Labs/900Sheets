@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sheets_core::sheet::Sheet;
+use std::fmt::{self, Write};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +69,16 @@ pub enum ChartError {
     NoData,
     #[error("Invalid data range")]
     InvalidRange,
+    #[error("Chart has too many rows or series. Choose a smaller range or fewer series.")]
+    RangeLimit,
+    #[error("Chart range has too many potential points. Choose a smaller range or fewer series.")]
+    PointLimit,
+    #[error("Chart data is too large to read. Choose a smaller range.")]
+    DataLimit,
+    #[error("Chart labels are too large. Shorten the labels or choose a smaller range.")]
+    LabelLimit,
+    #[error("Chart preview is too large to display. Choose a smaller range or shorter labels.")]
+    SvgLimit,
     #[error("Series {0} has no numeric data")]
     NoNumericData(String),
 }
@@ -259,26 +270,12 @@ pub enum ChartObjectError {
     AnchorOutOfRange,
 }
 
-fn extract_cell_number(sheet: &Sheet, row: u32, col: u32) -> Option<f64> {
-    sheet.cell(row, col).and_then(|c| c.as_number())
-}
+const DEFAULT_COLORS: [&str; 10] = [
+    "#4285F4", "#EA4335", "#FBBC04", "#34A853", "#FF6D01", "#46BDC6", "#7B1FA2", "#E91E63",
+    "#00BCD4", "#8BC34A",
+];
 
-fn extract_cell_text(sheet: &Sheet, row: u32, col: u32) -> String {
-    sheet.cell_value(row, col).unwrap_or_default()
-}
-
-fn default_colors() -> Vec<&'static str> {
-    vec![
-        "#4285F4", "#EA4335", "#FBBC04", "#34A853", "#FF6D01", "#46BDC6", "#7B1FA2", "#E91E63",
-        "#00BCD4", "#8BC34A",
-    ]
-}
-
-/// Validate a caller-supplied chart series color before it is interpolated
-/// into SVG `fill`/`stroke` attributes and rendered. The color reaches the
-/// renderer through the `create_chart` IPC from the frontend, so it is treated
-/// as untrusted: a value like `red" onload="alert(1)` would otherwise break out
-/// of the attribute and inject markup into the SVG that is shown via `@html`.
+/// Validate a caller-supplied color before writing it to SVG `fill` and `stroke` attributes.
 ///
 /// Accepts `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA` hex, `rgb()/rgba()` with
 /// digits and separators only, and the CSS named colors 900Sheets uses.
@@ -314,69 +311,137 @@ fn is_safe_rgb_color(value: &str) -> bool {
 }
 
 fn is_named_color(value: &str) -> bool {
-    matches!(
-        value.to_ascii_lowercase().as_str(),
-        "red"
-            | "green"
-            | "blue"
-            | "yellow"
-            | "orange"
-            | "purple"
-            | "pink"
-            | "brown"
-            | "black"
-            | "white"
-            | "gray"
-            | "grey"
-            | "cyan"
-            | "magenta"
-            | "lime"
-            | "teal"
-            | "navy"
-            | "maroon"
-            | "olive"
-            | "silver"
-            | "aqua"
-            | "fuchsia"
-    )
+    value.len() <= "fuchsia".len()
+        && matches!(
+            value.to_ascii_lowercase().as_str(),
+            "red"
+                | "green"
+                | "blue"
+                | "yellow"
+                | "orange"
+                | "purple"
+                | "pink"
+                | "brown"
+                | "black"
+                | "white"
+                | "gray"
+                | "grey"
+                | "cyan"
+                | "magenta"
+                | "lime"
+                | "teal"
+                | "navy"
+                | "maroon"
+                | "olive"
+                | "silver"
+                | "aqua"
+                | "fuchsia"
+        )
 }
+
+#[derive(Clone, Copy)]
+struct ChartLimits {
+    rows: u32,
+    series: usize,
+    points: usize,
+    numeric_bytes: usize,
+    label_bytes: usize,
+    svg_bytes: usize,
+}
+
+const CHART_LIMITS: ChartLimits = ChartLimits {
+    rows: 10_000,
+    series: 32,
+    points: 20_000,
+    numeric_bytes: 4 * 1024 * 1024,
+    label_bytes: 1024 * 1024,
+    svg_bytes: 4 * 1024 * 1024,
+};
 
 pub fn extract_chart_data(
     sheet: &Sheet,
     config: &ChartConfig,
 ) -> Result<Vec<ChartData>, ChartError> {
+    extract_bounded_data(sheet, config, CHART_LIMITS)
+}
+
+fn extract_bounded_data(
+    sheet: &Sheet,
+    config: &ChartConfig,
+    limits: ChartLimits,
+) -> Result<Vec<ChartData>, ChartError> {
     if config.series.is_empty() {
         return Err(ChartError::NoSeries);
     }
+    if config.data_end_row < config.data_start_row
+        || config.data_end_row >= sheet.max_rows()
+        || config.header_row >= sheet.max_rows()
+    {
+        return Err(ChartError::InvalidRange);
+    }
+    let rows = config.data_end_row - config.data_start_row + 1;
+    if rows > limits.rows || config.series.len() > limits.series {
+        return Err(ChartError::RangeLimit);
+    }
+    if config
+        .series
+        .iter()
+        .any(|series| series.x_column >= sheet.max_cols() || series.y_column >= sheet.max_cols())
+    {
+        return Err(ChartError::InvalidRange);
+    }
+    // Count row lookups even when the data is sparse.
+    if rows as usize > limits.points / config.series.len() {
+        return Err(ChartError::PointLimit);
+    }
 
-    let colors = default_colors();
-    let mut all_data = Vec::new();
+    let mut label_bytes = limits.label_bytes;
+    let mut numeric_bytes = limits.numeric_bytes;
+    let mut charge_label = |bytes: usize| {
+        label_bytes = label_bytes
+            .checked_sub(bytes)
+            .ok_or(ChartError::LabelLimit)?;
+        Ok(())
+    };
+    charge_label(config.title.len())?;
+    charge_label(config.x_axis_label.as_deref().unwrap_or("X").len())?;
+    charge_label(config.y_axis_label.as_deref().unwrap_or("Y").len())?;
 
-    for (si, s) in config.series.iter().enumerate() {
+    let mut all_data = Vec::with_capacity(config.series.len());
+    for (index, series) in config.series.iter().enumerate() {
+        charge_label(series.name.len())?;
+        let fallback = DEFAULT_COLORS[index % DEFAULT_COLORS.len()];
+        let color = series.color.as_deref().unwrap_or(fallback);
+        // Include colors before scanning or allocating in the sanitizer. Reserve
+        // room for the default color if an invalid value is shorter than it.
+        charge_label(color.len().max(fallback.len()))?;
+        let color = sanitize_chart_color(color, fallback);
+
         let mut points = Vec::new();
-        let mut has_numeric = false;
-
         for row in config.data_start_row..=config.data_end_row {
-            let x_val = extract_cell_text(sheet, row, s.x_column);
-            if let Some(y_val) = extract_cell_number(sheet, row, s.y_column) {
-                points.push((x_val, y_val));
-                has_numeric = true;
-            }
-        }
+            let Some(y_cell) = sheet.cell(row, series.y_column) else {
+                continue;
+            };
+            numeric_bytes = numeric_bytes
+                .checked_sub(y_cell.raw.len())
+                .ok_or(ChartError::DataLimit)?;
+            let Some(y_val) = y_cell.as_number().filter(|value| value.is_finite()) else {
+                continue;
+            };
 
-        if !has_numeric {
-            return Err(ChartError::NoNumericData(s.name.clone()));
+            let label = sheet
+                .cell(row, series.x_column)
+                .filter(|cell| !cell.is_empty())
+                .map_or("", |cell| cell.raw.as_str());
+            charge_label(label.len())?;
+            points.push((label.to_owned(), y_val));
         }
 
         if points.is_empty() {
-            return Err(ChartError::NoData);
+            return Err(ChartError::NoNumericData(series.name.clone()));
         }
-
-        let fallback = colors[si % colors.len()];
-        let color = sanitize_chart_color(s.color.as_deref().unwrap_or(fallback), fallback);
-
         all_data.push(ChartData {
-            series_name: s.name.clone(),
+            series_name: series.name.clone(),
             points,
             color,
         });
@@ -385,64 +450,85 @@ pub fn extract_chart_data(
     Ok(all_data)
 }
 
-pub fn build_chart(sheet: &Sheet, config: &ChartConfig) -> Result<ChartResult, ChartError> {
-    let data = extract_chart_data(sheet, config)?;
+/// Owned chart data extracted from a sheet within the chart preview limits.
+pub struct PreparedChart {
+    title: String,
+    chart_type: ChartType,
+    data: Vec<ChartData>,
+    x_axis_label: String,
+    y_axis_label: String,
+    legend_position: LegendPosition,
+    svg_bytes: usize,
+}
 
-    let x_label = config
-        .x_axis_label
-        .clone()
-        .unwrap_or_else(|| "X".to_string());
-    let y_label = config
-        .y_axis_label
-        .clone()
-        .unwrap_or_else(|| "Y".to_string());
+pub fn prepare_chart(sheet: &Sheet, config: &ChartConfig) -> Result<PreparedChart, ChartError> {
+    prepare_bounded_chart(sheet, config, CHART_LIMITS)
+}
 
-    let svg = match config.chart_type {
-        ChartType::Bar | ChartType::Column => generate_bar_svg(
-            &config.title,
-            &data,
-            &x_label,
-            &y_label,
-            &config.legend_position,
-            config.chart_type == ChartType::Bar,
-        ),
-        ChartType::Line => generate_line_svg(
-            &config.title,
-            &data,
-            &x_label,
-            &y_label,
-            &config.legend_position,
-        ),
-        ChartType::Area => generate_area_svg(
-            &config.title,
-            &data,
-            &x_label,
-            &y_label,
-            &config.legend_position,
-        ),
-        ChartType::Pie | ChartType::Doughnut => generate_pie_svg(
-            &config.title,
-            &data,
-            &config.legend_position,
-            config.chart_type == ChartType::Doughnut,
-        ),
-        ChartType::Scatter => generate_scatter_svg(
-            &config.title,
-            &data,
-            &x_label,
-            &y_label,
-            &config.legend_position,
-        ),
-    };
-
-    Ok(ChartResult {
+fn prepare_bounded_chart(
+    sheet: &Sheet,
+    config: &ChartConfig,
+    limits: ChartLimits,
+) -> Result<PreparedChart, ChartError> {
+    let data = extract_bounded_data(sheet, config, limits)?;
+    Ok(PreparedChart {
         title: config.title.clone(),
         chart_type: config.chart_type.clone(),
         data,
-        x_axis_label: x_label,
-        y_axis_label: y_label,
-        svg,
+        x_axis_label: config.x_axis_label.as_deref().unwrap_or("X").to_owned(),
+        y_axis_label: config.y_axis_label.as_deref().unwrap_or("Y").to_owned(),
+        legend_position: config.legend_position.clone(),
+        svg_bytes: limits.svg_bytes,
     })
+}
+
+impl PreparedChart {
+    pub fn render(self) -> Result<ChartResult, ChartError> {
+        let mut svg = SvgOutput::new(self.svg_bytes);
+        let title = &self.title;
+        let data = &self.data;
+        let x_label = &self.x_axis_label;
+        let y_label = &self.y_axis_label;
+        let legend = &self.legend_position;
+        let result = match self.chart_type {
+            ChartType::Bar | ChartType::Column => {
+                generate_bar_svg(&mut svg, title, data, x_label, y_label, legend)
+            }
+            ChartType::Line | ChartType::Area => generate_line_svg(
+                &mut svg,
+                title,
+                data,
+                x_label,
+                y_label,
+                legend,
+                self.chart_type == ChartType::Area,
+            ),
+            ChartType::Pie | ChartType::Doughnut => generate_pie_svg(
+                &mut svg,
+                title,
+                data,
+                legend,
+                self.chart_type == ChartType::Doughnut,
+            ),
+            ChartType::Scatter => {
+                generate_scatter_svg(&mut svg, title, data, x_label, y_label, legend)
+            }
+        };
+        result.map_err(|_| ChartError::SvgLimit)?;
+
+        Ok(ChartResult {
+            title: self.title,
+            chart_type: self.chart_type,
+            data: self.data,
+            x_axis_label: self.x_axis_label,
+            y_axis_label: self.y_axis_label,
+            svg: svg.text,
+        })
+    }
+}
+
+pub fn build_chart(sheet: &Sheet, config: &ChartConfig) -> Result<ChartResult, ChartError> {
+    prepare_chart(sheet, config)?.render()
 }
 
 const SVG_W: f64 = 800.0;
@@ -450,43 +536,79 @@ const SVG_H: f64 = 450.0;
 const PAD: f64 = 50.0;
 const LEGEND_W: f64 = 150.0;
 
-fn escape_svg_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+struct SvgOutput {
+    text: String,
+    limit: usize,
+}
+
+impl SvgOutput {
+    fn new(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            limit,
+        }
+    }
+}
+
+impl Write for SvgOutput {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let needed = self.text.len().checked_add(value.len()).ok_or(fmt::Error)?;
+        if needed > self.limit {
+            return Err(fmt::Error);
+        }
+        if needed > self.text.capacity() {
+            let capacity = (self.text.capacity() * 2).max(needed).min(self.limit);
+            self.text.reserve_exact(capacity - self.text.len());
+        }
+        self.text.push_str(value);
+        Ok(())
+    }
+}
+
+struct EscapedSvgText<'a>(&'a str);
+
+impl fmt::Display for EscapedSvgText<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut start = 0;
+        for (index, ch) in self.0.match_indices(['&', '<', '>']) {
+            out.write_str(&self.0[start..index])?;
+            out.write_str(match ch {
+                "&" => "&amp;",
+                "<" => "&lt;",
+                _ => "&gt;",
+            })?;
+            start = index + ch.len();
+        }
+        out.write_str(&self.0[start..])
+    }
 }
 
 fn generate_bar_svg(
+    svg: &mut SvgOutput,
     title: &str,
     data: &[ChartData],
     x_label: &str,
     y_label: &str,
     legend: &LegendPosition,
-    _horizontal: bool,
-) -> String {
-    let mut svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n",
+) -> fmt::Result {
+    writeln!(svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">",
         SVG_W, SVG_H, SVG_W, SVG_H
-    );
+    )?;
 
-    svg.push_str(&format!(
-        "<text x=\"{}\" y=\"25\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"bold\">{}</text>\n",
+    writeln!(svg,
+        "<text x=\"{}\" y=\"25\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"bold\">{}</text>",
         SVG_W / 2.0,
-        escape_svg_text(title)
-    ));
+        EscapedSvgText(title)
+    )?;
 
-    let all_values: Vec<f64> = data
+    let max_val = data
         .iter()
         .flat_map(|d| d.points.iter().map(|p| p.1))
-        .collect();
-    let max_val = all_values.iter().cloned().fold(0.0f64, f64::max);
+        .fold(0.0f64, f64::max);
     let max_val = if max_val == 0.0 { 1.0 } else { max_val * 1.1 };
 
-    let categories: Vec<String> = if !data.is_empty() {
-        data[0].points.iter().map(|p| p.0.clone()).collect()
-    } else {
-        vec![]
-    };
+    let categories = &data[0].points;
 
     let chart_w = SVG_W - PAD * 2.0 - LEGEND_W;
     let chart_h = SVG_H - PAD * 2.0 - 20.0;
@@ -498,29 +620,32 @@ fn generate_bar_svg(
     let group_w = chart_w / n_cats as f64;
     let bar_w = (group_w * 0.8 / n_series as f64).max(2.0);
 
-    svg.push_str(&format!(
-        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>\n",
+    writeln!(
+        svg,
+        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>",
         chart_x,
         chart_y + chart_h,
         chart_x + chart_w,
         chart_y + chart_h
-    ));
-    svg.push_str(&format!(
-        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>\n",
+    )?;
+    writeln!(
+        svg,
+        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>",
         chart_x,
         chart_y,
         chart_x,
         chart_y + chart_h
-    ));
+    )?;
 
-    for (ci, cat) in categories.iter().enumerate() {
+    for (ci, (cat, _)) in categories.iter().enumerate() {
         let group_center = chart_x + ci as f64 * group_w + group_w / 2.0;
-        svg.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"11\">{}</text>\n",
+        writeln!(
+            svg,
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"11\">{}</text>",
             group_center,
             chart_y + chart_h + 15.0,
-            escape_svg_text(cat)
-        ));
+            EscapedSvgText(cat)
+        )?;
 
         for (si, series) in data.iter().enumerate() {
             if ci >= series.points.len() {
@@ -531,14 +656,15 @@ fn generate_bar_svg(
             let bar_x = chart_x + ci as f64 * group_w + si as f64 * bar_w + group_w * 0.1;
             let bar_y = chart_y + chart_h - bar_h;
 
-            svg.push_str(&format!(
-                "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\" rx=\"2\"/>\n",
+            writeln!(
+                svg,
+                "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\" rx=\"2\"/>",
                 bar_x,
                 bar_y,
                 bar_w * 0.9,
                 bar_h,
                 series.color
-            ));
+            )?;
         }
     }
 
@@ -546,27 +672,29 @@ fn generate_bar_svg(
     for i in 0..=5 {
         let y = chart_y + chart_h - (i as f64 / 5.0) * chart_h;
         let val = (i as f64 / 5.0) * max_val;
-        svg.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" font-size=\"10\">{:.0}</text>\n",
+        writeln!(
+            svg,
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" font-size=\"10\">{:.0}</text>",
             chart_x - 5.0,
             y + 3.0,
             val
-        ));
+        )?;
     }
 
     // Axis labels
-    svg.push_str(&format!(
-        "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\">{}</text>\n",
+    writeln!(
+        svg,
+        "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\">{}</text>",
         chart_x + chart_w / 2.0,
         SVG_H - 5.0,
-        escape_svg_text(x_label)
-    ));
-    svg.push_str(&format!(
-        "<text x=\"15\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\" transform=\"rotate(-90 15 {})\" >{}</text>\n",
+        EscapedSvgText(x_label)
+    )?;
+    writeln!(svg,
+        "<text x=\"15\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\" transform=\"rotate(-90 15 {})\" >{}</text>",
         chart_y + chart_h / 2.0,
         chart_y + chart_h / 2.0,
-        escape_svg_text(y_label)
-    ));
+        EscapedSvgText(y_label)
+    )?;
 
     // Legend
     if *legend != LegendPosition::None {
@@ -574,46 +702,48 @@ fn generate_bar_svg(
         let legend_y = chart_y;
         for (si, series) in data.iter().enumerate() {
             let ly = legend_y + si as f64 * 20.0;
-            svg.push_str(&format!(
-                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" fill=\"{}\"/>\n",
+            writeln!(
+                svg,
+                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" fill=\"{}\"/>",
                 legend_x, ly, series.color
-            ));
-            svg.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"11\">{}</text>\n",
+            )?;
+            writeln!(
+                svg,
+                "<text x=\"{}\" y=\"{}\" font-size=\"11\">{}</text>",
                 legend_x + 16.0,
                 ly + 10.0,
-                escape_svg_text(&series.series_name)
-            ));
+                EscapedSvgText(&series.series_name)
+            )?;
         }
     }
 
-    svg.push_str("</svg>");
-    svg
+    svg.write_str("</svg>")
 }
 
 fn generate_line_svg(
+    svg: &mut SvgOutput,
     title: &str,
     data: &[ChartData],
     x_label: &str,
     y_label: &str,
     legend: &LegendPosition,
-) -> String {
-    let mut svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n",
+    area: bool,
+) -> fmt::Result {
+    writeln!(svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">",
         SVG_W, SVG_H, SVG_W, SVG_H
-    );
+    )?;
 
-    svg.push_str(&format!(
-        "<text x=\"{}\" y=\"25\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"bold\">{}</text>\n",
+    writeln!(svg,
+        "<text x=\"{}\" y=\"25\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"bold\">{}</text>",
         SVG_W / 2.0,
-        escape_svg_text(title)
-    ));
+        EscapedSvgText(title)
+    )?;
 
-    let all_values: Vec<f64> = data
+    let max_val = data
         .iter()
         .flat_map(|d| d.points.iter().map(|p| p.1))
-        .collect();
-    let max_val = all_values.iter().cloned().fold(0.0f64, f64::max);
+        .fold(0.0f64, f64::max);
     let max_val = if max_val == 0.0 { 1.0 } else { max_val * 1.1 };
 
     let n_points = if !data.is_empty() {
@@ -628,55 +758,59 @@ fn generate_line_svg(
     let chart_y = PAD + 10.0;
 
     // Axes
-    svg.push_str(&format!(
-        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>\n",
+    writeln!(
+        svg,
+        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>",
         chart_x,
         chart_y + chart_h,
         chart_x + chart_w,
         chart_y + chart_h
-    ));
-    svg.push_str(&format!(
-        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>\n",
+    )?;
+    writeln!(
+        svg,
+        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>",
         chart_x,
         chart_y,
         chart_x,
         chart_y + chart_h
-    ));
+    )?;
 
     // Grid lines
     for i in 0..=5 {
         let y = chart_y + chart_h - (i as f64 / 5.0) * chart_h;
         let val = (i as f64 / 5.0) * max_val;
-        svg.push_str(&format!(
-            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#eee\"/>\n",
+        writeln!(
+            svg,
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#eee\"/>",
             chart_x,
             y,
             chart_x + chart_w,
             y
-        ));
-        svg.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" font-size=\"10\">{:.0}</text>\n",
+        )?;
+        writeln!(
+            svg,
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" font-size=\"10\">{:.0}</text>",
             chart_x - 5.0,
             y + 3.0,
             val
-        ));
+        )?;
     }
 
     // X labels
     if n_points > 0 {
-        let categories: Vec<String> = data[0].points.iter().map(|p| p.0.clone()).collect();
         let step = (n_points / 10).max(1);
-        for (i, cat) in categories.iter().enumerate() {
+        for (i, (cat, _)) in data[0].points.iter().enumerate() {
             if i % step != 0 && i != n_points - 1 {
                 continue;
             }
             let x = chart_x + (i as f64 / (n_points - 1).max(1) as f64) * chart_w;
-            svg.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"10\">{}</text>\n",
+            writeln!(
+                svg,
+                "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"10\">{}</text>",
                 x,
                 chart_y + chart_h + 15.0,
-                escape_svg_text(cat)
-            ));
+                EscapedSvgText(cat)
+            )?;
         }
     }
 
@@ -685,45 +819,48 @@ fn generate_line_svg(
         if series.points.is_empty() {
             continue;
         }
-        let mut path = String::new();
+        svg.write_str("<path d=\"")?;
         for (i, (_, val)) in series.points.iter().enumerate() {
             let x = chart_x + (i as f64 / (n_points - 1).max(1) as f64) * chart_w;
             let y = chart_y + chart_h - (val / max_val) * chart_h;
             if i == 0 {
-                path.push_str(&format!("M {} {}", x, y));
+                write!(svg, "M {} {}", x, y)?;
             } else {
-                path.push_str(&format!(" L {} {}", x, y));
+                write!(svg, " L {} {}", x, y)?;
             }
         }
-        svg.push_str(&format!(
-            "<path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\"/>\n",
-            path, series.color
-        ));
+        writeln!(
+            svg,
+            "\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\"/>",
+            series.color
+        )?;
 
         // Points
         for (i, (_, val)) in series.points.iter().enumerate() {
             let x = chart_x + (i as f64 / (n_points - 1).max(1) as f64) * chart_w;
             let y = chart_y + chart_h - (val / max_val) * chart_h;
-            svg.push_str(&format!(
-                "<circle cx=\"{}\" cy=\"{}\" r=\"3\" fill=\"{}\"/>\n",
+            writeln!(
+                svg,
+                "<circle cx=\"{}\" cy=\"{}\" r=\"3\" fill=\"{}\"/>",
                 x, y, series.color
-            ));
+            )?;
         }
     }
 
     // Axis labels
-    svg.push_str(&format!(
-        "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\">{}</text>\n",
+    writeln!(
+        svg,
+        "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\">{}</text>",
         chart_x + chart_w / 2.0,
         SVG_H - 5.0,
-        escape_svg_text(x_label)
-    ));
-    svg.push_str(&format!(
-        "<text x=\"15\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\" transform=\"rotate(-90 15 {})\" >{}</text>\n",
+        EscapedSvgText(x_label)
+    )?;
+    writeln!(svg,
+        "<text x=\"15\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\" transform=\"rotate(-90 15 {})\" >{}</text>",
         chart_y + chart_h / 2.0,
         chart_y + chart_h / 2.0,
-        escape_svg_text(y_label)
-    ));
+        EscapedSvgText(y_label)
+    )?;
 
     // Legend
     if *legend != LegendPosition::None {
@@ -731,108 +868,77 @@ fn generate_line_svg(
         let legend_y = chart_y;
         for (si, series) in data.iter().enumerate() {
             let ly = legend_y + si as f64 * 20.0;
-            svg.push_str(&format!(
-                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" fill=\"{}\"/>\n",
+            writeln!(
+                svg,
+                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" fill=\"{}\"/>",
                 legend_x, ly, series.color
-            ));
-            svg.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"11\">{}</text>\n",
+            )?;
+            writeln!(
+                svg,
+                "<text x=\"{}\" y=\"{}\" font-size=\"11\">{}</text>",
                 legend_x + 16.0,
                 ly + 10.0,
-                escape_svg_text(&series.series_name)
-            ));
+                EscapedSvgText(&series.series_name)
+            )?;
         }
     }
 
-    svg.push_str("</svg>");
-    svg
-}
+    if area {
+        for series in data {
+            if series.points.is_empty() {
+                continue;
+            }
+            let x0 = chart_x;
+            let y0 = chart_y + chart_h;
+            write!(svg, "<path d=\"M {} {}", x0, y0)?;
 
-fn generate_area_svg(
-    title: &str,
-    data: &[ChartData],
-    x_label: &str,
-    y_label: &str,
-    legend: &LegendPosition,
-) -> String {
-    let mut svg = generate_line_svg(title, data, x_label, y_label, legend);
+            for (i, (_, val)) in series.points.iter().enumerate() {
+                let x = chart_x + (i as f64 / (n_points - 1).max(1) as f64) * chart_w;
+                let y = chart_y + chart_h - (val / max_val) * chart_h;
+                write!(svg, " L {} {}", x, y)?;
+            }
+            let x_end = chart_x + chart_w;
+            write!(svg, " L {} {} Z", x_end, y0)?;
 
-    let all_values: Vec<f64> = data
-        .iter()
-        .flat_map(|d| d.points.iter().map(|p| p.1))
-        .collect();
-    let max_val = all_values.iter().cloned().fold(0.0f64, f64::max);
-    let max_val = if max_val == 0.0 { 1.0 } else { max_val * 1.1 };
-
-    let n_points = if !data.is_empty() {
-        data[0].points.len()
-    } else {
-        0
-    };
-    let chart_w = SVG_W - PAD * 2.0 - LEGEND_W;
-    let chart_h = SVG_H - PAD * 2.0 - 20.0;
-    let chart_x = PAD;
-    let chart_y = PAD + 10.0;
-
-    let insert_pos = svg.rfind("</svg>").unwrap_or(svg.len());
-    let mut area_svg = String::new();
-
-    for series in data {
-        if series.points.is_empty() {
-            continue;
+            let color = &series.color;
+            writeln!(
+                svg,
+                "\" fill=\"{}\" fill-opacity=\"0.3\" stroke=\"none\"/>",
+                color
+            )?;
         }
-        let mut path = String::new();
-        let x0 = chart_x;
-        let y0 = chart_y + chart_h;
-        path.push_str(&format!("M {} {}", x0, y0));
-
-        for (i, (_, val)) in series.points.iter().enumerate() {
-            let x = chart_x + (i as f64 / (n_points - 1).max(1) as f64) * chart_w;
-            let y = chart_y + chart_h - (val / max_val) * chart_h;
-            path.push_str(&format!(" L {} {}", x, y));
-        }
-        let x_end = chart_x + chart_w;
-        path.push_str(&format!(" L {} {} Z", x_end, y0));
-
-        let color = &series.color;
-        area_svg.push_str(&format!(
-            "<path d=\"{}\" fill=\"{}\" fill-opacity=\"0.3\" stroke=\"none\"/>\n",
-            path, color
-        ));
     }
 
-    svg.insert_str(insert_pos, &area_svg);
-    svg
+    svg.write_str("</svg>")
 }
 
 fn generate_pie_svg(
+    svg: &mut SvgOutput,
     title: &str,
     data: &[ChartData],
     legend: &LegendPosition,
     doughnut: bool,
-) -> String {
-    let mut svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n",
+) -> fmt::Result {
+    writeln!(svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">",
         SVG_W, SVG_H, SVG_W, SVG_H
-    );
+    )?;
 
-    svg.push_str(&format!(
-        "<text x=\"{}\" y=\"25\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"bold\">{}</text>\n",
+    writeln!(svg,
+        "<text x=\"{}\" y=\"25\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"bold\">{}</text>",
         SVG_W / 2.0,
-        escape_svg_text(title)
-    ));
+        EscapedSvgText(title)
+    )?;
 
     // For pie charts, use first series
     if data.is_empty() || data[0].points.is_empty() {
-        svg.push_str("</svg>");
-        return svg;
+        return svg.write_str("</svg>");
     }
 
     let points = &data[0].points;
     let total: f64 = points.iter().map(|p| p.1).sum();
     if total == 0.0 {
-        svg.push_str("</svg>");
-        return svg;
+        return svg.write_str("</svg>");
     }
 
     let cx = SVG_W / 2.0 - 50.0;
@@ -857,25 +963,24 @@ fn generate_pie_svg(
 
         let large_arc = if sweep_angle > 180.0 { 1 } else { 0 };
 
-        let colors = default_colors();
-        let color = colors[i % colors.len()];
+        let color = DEFAULT_COLORS[i % DEFAULT_COLORS.len()];
 
         if inner_r > 0.0 {
             let ix1 = cx + inner_r * start_rad.cos();
             let iy1 = cy + inner_r * start_rad.sin();
             let ix2 = cx + inner_r * end_rad.cos();
             let iy2 = cy + inner_r * end_rad.sin();
-            svg.push_str(&format!(
-                "<path d=\"M {} {} A {} {} 0 {} 1 {} {} L {} {} A {} {} 0 {} 0 {} {} Z\" fill=\"{}\" stroke=\"#fff\" stroke-width=\"1\"/>\n",
+            writeln!(svg,
+                "<path d=\"M {} {} A {} {} 0 {} 1 {} {} L {} {} A {} {} 0 {} 0 {} {} Z\" fill=\"{}\" stroke=\"#fff\" stroke-width=\"1\"/>",
                 x1, y1, r, r, large_arc, x2, y2,
                 ix2, iy2, inner_r, inner_r, large_arc, ix1, iy1,
                 color
-            ));
+            )?;
         } else {
-            svg.push_str(&format!(
-                "<path d=\"M {} {} A {} {} 0 {} 1 {} {} L {} {} Z\" fill=\"{}\" stroke=\"#fff\" stroke-width=\"1\"/>\n",
+            writeln!(svg,
+                "<path d=\"M {} {} A {} {} 0 {} 1 {} {} L {} {} Z\" fill=\"{}\" stroke=\"#fff\" stroke-width=\"1\"/>",
                 x1, y1, r, r, large_arc, x2, y2, cx, cy, color
-            ));
+            )?;
         }
 
         // Percentage label
@@ -885,10 +990,10 @@ fn generate_pie_svg(
         let lx = cx + label_r * mid_rad.cos();
         let ly = cy + label_r * mid_rad.sin();
         if fraction > 0.05 {
-            svg.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"11\" fill=\"#fff\" font-weight=\"bold\">{:.0}%</text>\n",
+            writeln!(svg,
+                "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"11\" fill=\"#fff\" font-weight=\"bold\">{:.0}%</text>",
                 lx, ly + 4.0, fraction * 100.0
-            ));
+            )?;
         }
 
         start_angle = end_angle;
@@ -900,49 +1005,49 @@ fn generate_pie_svg(
         let legend_y = PAD + 20.0;
         for (i, (label, val)) in points.iter().enumerate() {
             let ly = legend_y + i as f64 * 20.0;
-            let colors = default_colors();
-            let color = colors[i % colors.len()];
-            svg.push_str(&format!(
-                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" fill=\"{}\"/>\n",
+            let color = DEFAULT_COLORS[i % DEFAULT_COLORS.len()];
+            writeln!(
+                svg,
+                "<rect x=\"{}\" y=\"{}\" width=\"12\" height=\"12\" fill=\"{}\"/>",
                 legend_x, ly, color
-            ));
-            svg.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"11\">{} ({:.0})</text>\n",
+            )?;
+            writeln!(
+                svg,
+                "<text x=\"{}\" y=\"{}\" font-size=\"11\">{} ({:.0})</text>",
                 legend_x + 16.0,
                 ly + 10.0,
-                escape_svg_text(label),
+                EscapedSvgText(label),
                 val
-            ));
+            )?;
         }
     }
 
-    svg.push_str("</svg>");
-    svg
+    svg.write_str("</svg>")
 }
 
 fn generate_scatter_svg(
+    svg: &mut SvgOutput,
     title: &str,
     data: &[ChartData],
     x_label: &str,
     y_label: &str,
     legend: &LegendPosition,
-) -> String {
-    let mut svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n",
+) -> fmt::Result {
+    writeln!(svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">",
         SVG_W, SVG_H, SVG_W, SVG_H
-    );
+    )?;
 
-    svg.push_str(&format!(
-        "<text x=\"{}\" y=\"25\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"bold\">{}</text>\n",
+    writeln!(svg,
+        "<text x=\"{}\" y=\"25\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"bold\">{}</text>",
         SVG_W / 2.0,
-        escape_svg_text(title)
-    ));
+        EscapedSvgText(title)
+    )?;
 
-    let all_values: Vec<f64> = data
+    let max_val = data
         .iter()
         .flat_map(|d| d.points.iter().map(|p| p.1))
-        .collect();
-    let max_val = all_values.iter().cloned().fold(0.0f64, f64::max);
+        .fold(0.0f64, f64::max);
     let max_val = if max_val == 0.0 { 1.0 } else { max_val * 1.1 };
 
     let n_points = if !data.is_empty() {
@@ -957,38 +1062,42 @@ fn generate_scatter_svg(
     let chart_y = PAD + 10.0;
 
     // Axes
-    svg.push_str(&format!(
-        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>\n",
+    writeln!(
+        svg,
+        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>",
         chart_x,
         chart_y + chart_h,
         chart_x + chart_w,
         chart_y + chart_h
-    ));
-    svg.push_str(&format!(
-        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>\n",
+    )?;
+    writeln!(
+        svg,
+        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"/>",
         chart_x,
         chart_y,
         chart_x,
         chart_y + chart_h
-    ));
+    )?;
 
     // Grid lines
     for i in 0..=5 {
         let y = chart_y + chart_h - (i as f64 / 5.0) * chart_h;
-        svg.push_str(&format!(
-            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#eee\"/>\n",
+        writeln!(
+            svg,
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#eee\"/>",
             chart_x,
             y,
             chart_x + chart_w,
             y
-        ));
+        )?;
         let val = (i as f64 / 5.0) * max_val;
-        svg.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" font-size=\"10\">{:.0}</text>\n",
+        writeln!(
+            svg,
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" font-size=\"10\">{:.0}</text>",
             chart_x - 5.0,
             y + 3.0,
             val
-        ));
+        )?;
     }
 
     // Scatter points
@@ -996,26 +1105,28 @@ fn generate_scatter_svg(
         for (i, (_, val)) in series.points.iter().enumerate() {
             let x = chart_x + (i as f64 / (n_points - 1).max(1) as f64) * chart_w;
             let y = chart_y + chart_h - (val / max_val) * chart_h;
-            svg.push_str(&format!(
-                "<circle cx=\"{}\" cy=\"{}\" r=\"4\" fill=\"{}\" fill-opacity=\"0.7\"/>\n",
+            writeln!(
+                svg,
+                "<circle cx=\"{}\" cy=\"{}\" r=\"4\" fill=\"{}\" fill-opacity=\"0.7\"/>",
                 x, y, series.color
-            ));
+            )?;
         }
     }
 
     // Axis labels
-    svg.push_str(&format!(
-        "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\">{}</text>\n",
+    writeln!(
+        svg,
+        "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\">{}</text>",
         chart_x + chart_w / 2.0,
         SVG_H - 5.0,
-        escape_svg_text(x_label)
-    ));
-    svg.push_str(&format!(
-        "<text x=\"15\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\" transform=\"rotate(-90 15 {})\" >{}</text>\n",
+        EscapedSvgText(x_label)
+    )?;
+    writeln!(svg,
+        "<text x=\"15\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\" transform=\"rotate(-90 15 {})\" >{}</text>",
         chart_y + chart_h / 2.0,
         chart_y + chart_h / 2.0,
-        escape_svg_text(y_label)
-    ));
+        EscapedSvgText(y_label)
+    )?;
 
     // Legend
     if *legend != LegendPosition::None {
@@ -1023,23 +1134,24 @@ fn generate_scatter_svg(
         let legend_y = chart_y;
         for (si, series) in data.iter().enumerate() {
             let ly = legend_y + si as f64 * 20.0;
-            svg.push_str(&format!(
-                "<circle cx=\"{}\" cy=\"{}\" r=\"5\" fill=\"{}\"/>\n",
+            writeln!(
+                svg,
+                "<circle cx=\"{}\" cy=\"{}\" r=\"5\" fill=\"{}\"/>",
                 legend_x + 6.0,
                 ly + 6.0,
                 series.color
-            ));
-            svg.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"11\">{}</text>\n",
+            )?;
+            writeln!(
+                svg,
+                "<text x=\"{}\" y=\"{}\" font-size=\"11\">{}</text>",
                 legend_x + 16.0,
                 ly + 10.0,
-                escape_svg_text(&series.series_name)
-            ));
+                EscapedSvgText(&series.series_name)
+            )?;
         }
     }
 
-    svg.push_str("</svg>");
-    svg
+    svg.write_str("</svg>")
 }
 
 #[cfg(test)]
@@ -1066,6 +1178,160 @@ mod tests {
         sheet.set_cell_value(3, 2, "90".into());
 
         sheet
+    }
+
+    fn budget_test_config() -> ChartConfig {
+        ChartConfig {
+            title: "Sales & Costs".into(),
+            chart_type: ChartType::Column,
+            series: vec![ChartSeries {
+                name: "Sales".into(),
+                x_column: 0,
+                y_column: 1,
+                color: None,
+            }],
+            header_row: 0,
+            data_start_row: 1,
+            data_end_row: 3,
+            x_axis_label: None,
+            y_axis_label: None,
+            legend_position: LegendPosition::Right,
+        }
+    }
+
+    #[test]
+    fn checks_shape_and_work_before_reading_sparse_data() {
+        let sheet = Sheet::new("Sparse");
+        let mut config = budget_test_config();
+        assert!(matches!(
+            prepare_bounded_chart(
+                &sheet,
+                &config,
+                ChartLimits {
+                    rows: 2,
+                    ..CHART_LIMITS
+                }
+            ),
+            Err(ChartError::RangeLimit)
+        ));
+        assert!(matches!(
+            prepare_bounded_chart(
+                &sheet,
+                &config,
+                ChartLimits {
+                    series: 0,
+                    ..CHART_LIMITS
+                }
+            ),
+            Err(ChartError::RangeLimit)
+        ));
+        assert!(matches!(
+            prepare_bounded_chart(
+                &sheet,
+                &config,
+                ChartLimits {
+                    points: 2,
+                    ..CHART_LIMITS
+                }
+            ),
+            Err(ChartError::PointLimit)
+        ));
+
+        config.series[0].y_column = sheet.max_cols();
+        assert!(matches!(
+            prepare_chart(&sheet, &config),
+            Err(ChartError::InvalidRange)
+        ));
+        config.series[0].y_column = 1;
+        config.data_end_row = sheet.max_rows();
+        assert!(matches!(
+            prepare_chart(&sheet, &config),
+            Err(ChartError::InvalidRange)
+        ));
+        config.data_end_row = 0;
+        assert!(matches!(
+            prepare_chart(&sheet, &config),
+            Err(ChartError::InvalidRange)
+        ));
+    }
+
+    #[test]
+    fn bounds_cumulative_cell_and_config_text_before_extraction() {
+        let sheet = make_test_sheet();
+        let config = budget_test_config();
+        let label_bytes = config.title.len()
+            + 2
+            + config.series[0].name.len()
+            + DEFAULT_COLORS[0].len()
+            + "JanFebMar".len();
+        let limits = ChartLimits {
+            label_bytes,
+            ..CHART_LIMITS
+        };
+        let chart = prepare_bounded_chart(&sheet, &config, limits).unwrap();
+        assert_eq!(chart.data[0].points.len(), 3);
+        assert!(matches!(
+            prepare_bounded_chart(
+                &sheet,
+                &config,
+                ChartLimits {
+                    label_bytes: label_bytes - 1,
+                    ..limits
+                }
+            ),
+            Err(ChartError::LabelLimit)
+        ));
+        assert!(matches!(
+            prepare_bounded_chart(
+                &sheet,
+                &config,
+                ChartLimits {
+                    numeric_bytes: "100150200".len() - 1,
+                    ..limits
+                }
+            ),
+            Err(ChartError::DataLimit)
+        ));
+    }
+
+    #[test]
+    fn svg_budget_counts_escaped_text_and_every_chart_family() {
+        let sheet = make_test_sheet();
+        let mut config = budget_test_config();
+        for chart_type in [
+            ChartType::Bar,
+            ChartType::Column,
+            ChartType::Line,
+            ChartType::Area,
+            ChartType::Pie,
+            ChartType::Doughnut,
+            ChartType::Scatter,
+        ] {
+            config.chart_type = chart_type;
+            let ordinary = build_chart(&sheet, &config).unwrap();
+            assert!(ordinary.svg.contains("Sales &amp; Costs"));
+            assert!(ordinary.svg.ends_with("</svg>"));
+
+            let exact = ChartLimits {
+                svg_bytes: ordinary.svg.len(),
+                ..CHART_LIMITS
+            };
+            let prepared = prepare_bounded_chart(&sheet, &config, exact).unwrap();
+            assert_eq!(prepared.render().unwrap().svg, ordinary.svg);
+
+            // The input title fits this budget when counted before escaping.
+            let smaller = ChartLimits {
+                svg_bytes: exact.svg_bytes - 4,
+                ..exact
+            };
+            let prepared = prepare_bounded_chart(&sheet, &config, smaller).unwrap();
+            assert!(matches!(prepared.render(), Err(ChartError::SvgLimit)));
+
+            let mut plain = config.clone();
+            plain.title = config.title.replace('&', "+");
+            let prepared = prepare_bounded_chart(&sheet, &plain, smaller).unwrap();
+            assert_eq!(prepared.render().unwrap().svg.len(), smaller.svg_bytes);
+        }
     }
 
     #[test]

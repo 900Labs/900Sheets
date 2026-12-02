@@ -565,6 +565,15 @@ fn ensure_regular_file_or_missing(path: &Path, label: &str) -> Result<(), String
     }
 }
 
+fn validate_native_save_path(path: &Path) -> Result<(), String> {
+    import_file::check_path(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => import_file::check_regular_file(&metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn unique_sibling_temporary_path(path: &Path) -> Result<PathBuf, String> {
     let parent = path
         .parent()
@@ -3084,6 +3093,7 @@ fn export_native_file(
 ) -> Result<NativeSaveResult, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["900sheets"])?;
+    validate_native_save_path(&path)?;
     let data = export_native_contents(metadata, state.inner(), comments.inner())?;
     let durability_warning = write_atomic_with_faults(&path, data.as_bytes(), false, false)?;
     // A successful primary save remains successful if backup maintenance fails.
@@ -3505,11 +3515,14 @@ fn create_chart(
     config: ChartConfig,
     state: State<AppState>,
 ) -> Result<ChartResult, String> {
-    let wb = state.workbook.lock().map_err(|e| e.to_string())?;
-    let sheet = wb
-        .sheet(sheet_id as usize)
-        .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
-    sheets_chart::build_chart(sheet, &config).map_err(|e| e.to_string())
+    let prepared = {
+        let workbook = state.workbook.lock().map_err(|error| error.to_string())?;
+        let sheet = workbook
+            .sheet(sheet_id as usize)
+            .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
+        sheets_chart::prepare_chart(sheet, &config).map_err(|error| error.to_string())?
+    };
+    prepared.render().map_err(|error| error.to_string())
 }
 
 // --- Data Validation IPC ---
@@ -5479,7 +5492,9 @@ mod tests {
             std::process::id()
         ));
 
+        validate_native_save_path(&path).unwrap();
         write_atomic(&path, data.as_bytes()).unwrap();
+        validate_native_save_path(&path).unwrap();
         let saved = import_file::read_text(&path, sheets_json::native::MAX_NATIVE_SIZE).unwrap();
         let (reopened, restored_metadata) =
             sheets_json::import_native_workbook_with_metadata(&saved).unwrap();
@@ -5490,6 +5505,51 @@ mod tests {
         );
         assert_eq!(restored_metadata, metadata);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn native_save_rejects_existing_directory() {
+        assert!(validate_native_save_path(&std::env::temp_dir()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_save_rejects_file_symlink_but_accepts_linked_parent() {
+        use std::os::unix::fs::symlink;
+        let root =
+            std::env::temp_dir().join(format!("900sheets-save-links-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let folder = root.join("documents");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("book.900sheets");
+        std::fs::write(&file, b"book").unwrap();
+        let file_link = root.join("book.900sheets");
+        symlink(&file, &file_link).unwrap();
+        let folder_link = root.join("folder");
+        symlink(&folder, &folder_link).unwrap();
+        assert!(validate_native_save_path(&file_link).is_err());
+        assert!(validate_native_save_path(&folder_link.join("book.900sheets")).is_ok());
+        assert!(validate_native_save_path(&folder_link.join("new.900sheets")).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_save_and_open_share_windows_path_policy() {
+        for path in [
+            r"C:\Documents\book.900sheets",
+            r"\\?\C:\Documents\book.900sheets",
+        ] {
+            assert!(import_file::check_path(Path::new(path)).is_ok());
+        }
+        for path in [
+            r"\\server\share\book.900sheets",
+            r"\\.\device\book.900sheets",
+            r"C:\Documents\book:stream.900sheets",
+        ] {
+            assert!(validate_native_save_path(Path::new(path)).is_err());
+            assert!(import_file::check_path(Path::new(path)).is_err());
+        }
     }
 
     #[test]

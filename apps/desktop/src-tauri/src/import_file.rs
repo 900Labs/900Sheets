@@ -4,8 +4,7 @@ use std::path::Path;
 
 pub(super) fn read_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     let file_error = |error: std::io::Error| error.to_string();
-    #[cfg(windows)]
-    check_windows_path(path)?;
+    check_path(path)?;
     // Avoid opening an existing special file at all. The flags and metadata
     // check below also cover a replacement between this check and the open.
     check_regular_file(&std::fs::symlink_metadata(path).map_err(file_error)?)?;
@@ -41,10 +40,18 @@ fn size_error(max_bytes: usize) -> String {
     format!("File exceeds the {max_bytes}-byte import limit")
 }
 
-fn check_regular_file(metadata: &Metadata) -> Result<(), String> {
+pub(super) fn check_regular_file(metadata: &Metadata) -> Result<(), String> {
     if !metadata.is_file() || is_reparse_point(metadata) {
         return Err("File must be a regular file".into());
     }
+    Ok(())
+}
+
+pub(super) fn check_path(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    check_windows_path(path)?;
+    #[cfg(not(windows))]
+    let _ = path;
     Ok(())
 }
 

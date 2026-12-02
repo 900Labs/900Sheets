@@ -18,7 +18,7 @@ const MAX_XML_ENTRY_SIZE: u64 = 25 * 1024 * 1024;
 const MAX_CELLS: usize = 10_000_000;
 const MAX_ROWS: u32 = 1_000_000;
 const MAX_COLS: u32 = 16_384;
-const MAX_FEATURE_RECORDS: usize = 100_000;
+pub(crate) const MAX_FEATURE_RECORDS: usize = 100_000;
 
 // Allow several full-size parts while keeping decompression and owned cell text
 // well below the desktop memory target. Count optional and repeated part lookups
@@ -30,22 +30,26 @@ const MAX_WORKSHEETS: usize = 1_024;
 const MAX_OWNED_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
-struct ImportLimits {
-    entry_bytes: u64,
-    decompressed_bytes: u64,
-    archive_members: usize,
-    part_reads: usize,
-    worksheets: usize,
-    owned_text_bytes: usize,
+pub(crate) struct ImportLimits {
+    pub(crate) file_bytes: u64,
+    pub(crate) entry_bytes: u64,
+    pub(crate) decompressed_bytes: u64,
+    pub(crate) archive_members: usize,
+    pub(crate) part_reads: usize,
+    pub(crate) worksheets: usize,
+    pub(crate) owned_text_bytes: usize,
+    pub(crate) cells: usize,
 }
 
-const LIMITS: ImportLimits = ImportLimits {
+pub(crate) const LIMITS: ImportLimits = ImportLimits {
+    file_bytes: MAX_FILE_SIZE,
     entry_bytes: MAX_XML_ENTRY_SIZE,
     decompressed_bytes: MAX_DECOMPRESSED_BYTES,
     archive_members: MAX_ARCHIVE_MEMBERS,
     part_reads: MAX_PART_READS,
     worksheets: MAX_WORKSHEETS,
     owned_text_bytes: MAX_OWNED_TEXT_BYTES,
+    cells: MAX_CELLS,
 };
 
 fn limit_error(resource: &'static str, max: u64) -> XlsxError {
@@ -128,22 +132,24 @@ impl<R: Read + std::io::Seek> PartReader<R> {
     }
 }
 
-struct OwnedImportBudget {
+pub(crate) struct OwnedImportBudget {
     cells: usize,
+    cell_limit: usize,
     text_remaining: usize,
     text_limit: usize,
 }
 
 impl OwnedImportBudget {
-    fn new(text_limit: usize) -> Self {
+    pub(crate) fn new(limits: ImportLimits) -> Self {
         Self {
             cells: 0,
-            text_remaining: text_limit,
-            text_limit,
+            cell_limit: limits.cells,
+            text_remaining: limits.owned_text_bytes,
+            text_limit: limits.owned_text_bytes,
         }
     }
 
-    fn charge(&mut self, bytes: usize) -> Result<(), XlsxError> {
+    pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), XlsxError> {
         self.text_remaining = self
             .text_remaining
             .checked_sub(bytes)
@@ -151,9 +157,12 @@ impl OwnedImportBudget {
         Ok(())
     }
 
-    fn charge_cell(&mut self) -> Result<(), XlsxError> {
-        if self.cells == MAX_CELLS {
-            return Err(XlsxError::TooManyCells(MAX_CELLS + 1, MAX_CELLS));
+    pub(crate) fn charge_cell(&mut self) -> Result<(), XlsxError> {
+        if self.cells == self.cell_limit {
+            return Err(XlsxError::TooManyCells(
+                self.cell_limit + 1,
+                self.cell_limit,
+            ));
         }
         self.cells += 1;
         Ok(())
@@ -168,12 +177,15 @@ pub fn import_document(data: &[u8]) -> Result<XlsxDocument, XlsxError> {
     import_document_with_limits(data, LIMITS)
 }
 
-fn import_document_with_limits(
+pub(crate) fn import_document_with_limits(
     data: &[u8],
     limits: ImportLimits,
 ) -> Result<XlsxDocument, XlsxError> {
-    if data.len() as u64 > MAX_FILE_SIZE {
-        return Err(XlsxError::FileTooLarge(data.len() as u64, MAX_FILE_SIZE));
+    if data.len() as u64 > limits.file_bytes {
+        return Err(XlsxError::FileTooLarge(
+            data.len() as u64,
+            limits.file_bytes,
+        ));
     }
 
     let cursor = std::io::Cursor::new(data);
@@ -199,7 +211,7 @@ fn import_document_with_limits(
             .map_err(|error| XlsxError::InvalidFormat(error.to_string()))?;
     }
 
-    let mut owned_budget = OwnedImportBudget::new(limits.owned_text_bytes);
+    let mut owned_budget = OwnedImportBudget::new(limits);
     let mut total_features = 0usize;
     let mut sheet_features = Vec::with_capacity(sheets.len());
     for (i, (_, relationship_id)) in sheets.iter().enumerate() {
@@ -920,7 +932,14 @@ fn read_styles<R: Read + std::io::Seek>(
 
     let mut styles = XlsxStyles::default();
 
-    for node in doc.descendants().filter(|node| node.has_tag_name("numFmt")) {
+    // Differential styles have their own number formats, independent of the
+    // workbook-level table used by ordinary cell styles.
+    for node in doc
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("numFmts"))
+        .flat_map(|node| node.children().filter(|child| child.has_tag_name("numFmt")))
+    {
         if let (Some(id), Some(code)) = (
             node.attribute("numFmtId")
                 .and_then(|value| value.parse::<usize>().ok()),
@@ -1848,11 +1867,26 @@ mod tests {
             <row r="2"><c r="D2"><f t="shared" si="0"/></c></row>
         </sheetData></worksheet>"#;
         let text_bytes = 6 + 2 + 8 + 3 + 3;
-        let cells = parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(text_bytes)).unwrap();
+        let cells = parse_sheet_xml(
+            xml,
+            &[],
+            &mut OwnedImportBudget::new(ImportLimits {
+                owned_text_bytes: text_bytes,
+                ..LIMITS
+            }),
+        )
+        .unwrap();
         assert_eq!(cells[0].1.display, "Åb");
         assert_eq!(cells[4].1.raw, "=A2");
         assert!(matches!(
-            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(text_bytes - 1)),
+            parse_sheet_xml(
+                xml,
+                &[],
+                &mut OwnedImportBudget::new(ImportLimits {
+                    owned_text_bytes: text_bytes - 1,
+                    ..LIMITS
+                })
+            ),
             Err(XlsxError::ImportLimit {
                 resource: "owned XLSX text bytes",
                 ..
@@ -1944,13 +1978,13 @@ mod tests {
     fn invalid_and_missing_shared_string_indexes_are_errors() {
         let invalid = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>not-a-number</v></c></row></sheetData></worksheet>"#;
         assert!(matches!(
-            parse_sheet_xml(invalid, &["only".into()], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)),
+            parse_sheet_xml(invalid, &["only".into()], &mut OwnedImportBudget::new(LIMITS)),
             Err(XlsxError::InvalidFormat(message)) if message.contains("invalid index")
         ));
 
         let missing = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>4</v></c></row></sheetData></worksheet>"#;
         assert!(matches!(
-            parse_sheet_xml(missing, &["only".into()], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)),
+            parse_sheet_xml(missing, &["only".into()], &mut OwnedImportBudget::new(LIMITS)),
             Err(XlsxError::InvalidFormat(message)) if message.contains("missing index")
         ));
     }
@@ -1979,8 +2013,7 @@ mod tests {
 </row>
 </sheetData>
 </worksheet>"#;
-        let cells =
-            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)).unwrap();
+        let cells = parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(LIMITS)).unwrap();
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].0, (0, 0));
         assert_eq!(cells[0].1.display, "3");
@@ -1992,8 +2025,7 @@ mod tests {
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <sheetData><row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row></sheetData>
 </worksheet>"#;
-        let cells =
-            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)).unwrap();
+        let cells = parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(LIMITS)).unwrap();
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].1.raw, "=1+1");
         assert!(cells[0].1.is_formula());
@@ -2009,8 +2041,7 @@ mod tests {
   <row r="3"><c r="B3"><f t="shared" si="0"/><v>6</v></c></row>
 </sheetData>
 </worksheet>"#;
-        let cells =
-            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)).unwrap();
+        let cells = parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(LIMITS)).unwrap();
         assert_eq!(cells[0].1.raw, "=A1*$D$1+LOG10(A1)+\"A1\"");
         assert_eq!(cells[1].1.raw, "=A2*$D$1+LOG10(A2)+\"A1\"");
         assert_eq!(cells[2].1.raw, "=A3*$D$1+LOG10(A3)+\"A1\"");
@@ -2020,7 +2051,7 @@ mod tests {
     fn test_shared_formula_follower_without_master_fails() {
         let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="shared" si="4"/><v>1</v></c></row></sheetData></worksheet>"#;
         assert!(matches!(
-            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)),
+            parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(LIMITS)),
             Err(XlsxError::InvalidFormat(message)) if message.contains("no preceding master")
         ));
     }
@@ -2089,7 +2120,7 @@ mod tests {
             "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/><dataValidations count=\"1\"><dataValidation type=\"list\" sqref=\"{sqref}\"><formula1>&quot;Yes,No&quot;</formula1></dataValidation></dataValidations></worksheet>"
         );
         assert!(matches!(
-            parse_sheet_features(&xml, &XlsxStyles::default(), &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES)),
+            parse_sheet_features(&xml, &XlsxStyles::default(), &mut OwnedImportBudget::new(LIMITS)),
             Err(XlsxError::InvalidFormat(message)) if message.contains("range list exceeds")
         ));
     }
@@ -2104,7 +2135,7 @@ mod tests {
         let features = parse_sheet_features(
             xml,
             &XlsxStyles::default(),
-            &mut OwnedImportBudget::new(MAX_OWNED_TEXT_BYTES),
+            &mut OwnedImportBudget::new(LIMITS),
         )
         .unwrap();
         assert_eq!(features.validations.len(), 2);

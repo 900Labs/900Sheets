@@ -4676,7 +4676,7 @@
             {#if chartSvg}
               <div class="chart-preview"><img src={"data:image/svg+xml;charset=utf-8," + encodeURIComponent(chartSvg)} alt="Chart preview" /></div>
             {:else if chartPreviewExists}
-              <p class="panel-note">The saved chart preview is unavailable. Select its source range and create the chart again.</p>
+              <p class="panel-note">The saved chart preview is unavailable. Select its source range and create the chart again. If it exceeds a chart limit, use a smaller range or shorter labels.</p>
             {/if}
           </div>
         {:else if activePanel === 'pivot'}
