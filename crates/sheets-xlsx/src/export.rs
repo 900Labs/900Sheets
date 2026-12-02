@@ -1118,8 +1118,9 @@ fn write_differential_format(xml: &mut String, format: &CellFormat) {
         xml.push_str("</font>");
     }
     if let Some(color) = format.bg_color.as_deref() {
+        // Excel uses bgColor for a solid differential fill.
         xml.push_str(&format!(
-            "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/><bgColor indexed=\"64\"/></patternFill></fill>",
+            "<fill><patternFill><bgColor rgb=\"{}\"/></patternFill></fill>",
             xlsx_color(color)
         ));
     }
@@ -1574,6 +1575,19 @@ mod tests {
         };
 
         let exported = export_document(&document).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&exported)).unwrap();
+        let mut styles_xml = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("xl/styles.xml").unwrap(),
+            &mut styles_xml,
+        )
+        .unwrap();
+        assert!(styles_xml.contains(
+            r#"<dxf><font><color rgb="FF9C0006"/></font><fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf>"#,
+        ));
+        assert!(styles_xml.contains(
+            r#"<patternFill patternType="solid"><fgColor rgb="FFDDEBF7"/><bgColor indexed="64"/></patternFill>"#,
+        ));
         let restored = crate::import_document(&exported).unwrap();
         assert_eq!(restored.workbook.sheet_count(), 2);
         assert_eq!(restored.sheet_features[0].validations.len(), 1);

@@ -135,7 +135,7 @@ Recovery follows dirty session state. Rotating backups are attempted after succe
 ## Data tools and advanced features
 
 - Sort moves values and formats inside the selected range. Empty cells count toward the 200,000-cell limit.
-- Find and Replace searches the active sheet and supports Unicode text in case-insensitive mode. Replacement is undoable.
+- Find and Replace searches the active sheet and supports Unicode text in case-insensitive mode. **Replace All** changes every occurrence in matching cells as one undoable edit. The status shows how many cells changed.
 - Filters hide nonmatching rows and are stored in native metadata.
 - Remove Duplicates operates on the selected range.
 - Named ranges are saved bookmarks. Formula name evaluation is not implemented.

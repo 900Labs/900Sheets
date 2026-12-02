@@ -41,7 +41,7 @@ This matrix ties public compatibility claims to deterministic tests. Existing v0
 | Complex structural reference persistence | Pass locally | `export::tests::structural_edits_preserve_complex_formula_rewrites_through_xlsx` | Supported rewritten absolute, mixed, quoted cross-sheet, and string-literal formula forms survive XLSX export and import. |
 | Desktop XLSX feature identity | Pass locally | `tests::xlsx_features_follow_imported_sheet_stable_ids` | Imported worksheet features remain attached to the relationship-selected sheet's stable identity through desktop metadata mapping. |
 | LibreOffice external round trip | Pass locally; required in CI | `libreoffice_can_open_and_resave_exported_workbook` | A deterministic generated workbook with data, formulas, formatting, validation, and conditional formatting is opened and re-saved by headless LibreOffice, then imported again. CI fails if LibreOffice is unavailable. |
-| Microsoft Excel desktop round trip | Not automated | No v0.5.0 external Excel fixture runner | OOXML structures are tested deterministically, but Excel itself is not run in CI. |
+| Microsoft Excel desktop round trip | Pass on Mac | [Sprint 18 round-trip results](sprints/sprint-18.md#excel-for-mac-round-trip) | The synthetic fixture passed in Excel 16.115 on macOS 27.2 with the Sprint 18 debug build. Excel is not run in CI. |
 | Native v0.3 compatibility | Pass | `native::tests::native_import_remaps_legacy_zero_ids_without_colliding_with_explicit_ids` | Legacy native sheets without current stable IDs receive safe, noncolliding identities. |
 | Native cross-sheet persistence | Pass | `native::tests::native_roundtrip_preserves_cross_sheet_formula_text_and_stable_ids` | Cross-sheet formula text and stable sheet identity survive native save and reopen. |
 | Native feature persistence | Pass | `native::tests::native_roundtrip_preserves_feature_metadata`, `tests::native_metadata_scopes_backend_features_by_stable_sheet_id` | Supported metadata remains scoped to stable sheet identities. |
@@ -118,7 +118,7 @@ npm run test:e2e --prefix apps/desktop
 | Release workflow structure | Static validation passed | `scripts/verify-release-workflow.sh`, `.github/workflows/release.yml` | The configured jobs enforce version-matched annotated tags, source gates, artifact checksums, provenance, and publication prerequisites. |
 | macOS signing and notarization | Hosted release gate pending | `macos-app`, `publish-release` | Publication is configured to require Developer ID signing, accepted notarization, stapling, and verification. The source tree alone does not prove those hosted steps ran. |
 | Windows package smoke | Hosted release gate pending | `windows-installer`, step `Smoke install and uninstall package` | The hosted job is configured to install the NSIS package silently, check its version, and uninstall it before upload. The source tree alone does not prove the hosted run succeeded. |
-| Microsoft Excel desktop | Not automated | [XLSX compatibility check](XLSX_COMPATIBILITY_CHECK.md) | Manual observations use an invented fixture and remain scoped to the recorded Excel version and platform. |
+| Microsoft Excel desktop | Pass on Mac | [XLSX compatibility check](XLSX_COMPATIBILITY_CHECK.md) | Manual observations use an invented fixture and remain scoped to the recorded Excel version and platform. |
 
 ## Historical release-prep totals
 

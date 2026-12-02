@@ -74,5 +74,9 @@ fn libreoffice_can_open_and_resave_exported_workbook() {
     assert_eq!(reopened.sheet_features[0].validations.len(), 1);
     assert_eq!(reopened.sheet_features[0].conditional_formats.len(), 1);
 
+    let format = &reopened.sheet_features[0].conditional_formats[0].format;
+    assert_eq!(format.bg_color.as_deref(), Some("#FFC7CE"));
+    assert_eq!(format.font_color.as_deref(), Some("#9C0006"));
+
     let _ = std::fs::remove_dir_all(root);
 }

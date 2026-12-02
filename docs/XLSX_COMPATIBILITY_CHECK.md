@@ -46,6 +46,8 @@ Use a fresh generated fixture for each check. Never overwrite the source fixture
 
 Record each result as Pass, Fail, or Not checked. A warning, repaired-record message, missing rule, or changed formula is a failure and should include the exact message and affected cell or range. Do not broaden a passing result beyond the tested Excel version and platform.
 
+The synthetic fixture completed the round trip in Microsoft Excel for Mac 16.115 on macOS 27.2. [Sprint 18 records the observed results](sprints/sprint-18.md#excel-for-mac-round-trip).
+
 ## Supported feature records
 
 The typed `XlsxDocument` API carries supported worksheet metadata alongside the workbook. `import_document` and `export_document` currently map:

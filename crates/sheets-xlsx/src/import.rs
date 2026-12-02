@@ -724,6 +724,9 @@ fn usize_attribute(node: roxmltree::Node<'_, '_>, name: &str) -> usize {
 
 fn parse_rgb_color(rgb: Option<&str>) -> Option<String> {
     let rgb = rgb?;
+    if !rgb.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     match rgb.len() {
         8 => Some(format!("#{}", &rgb[2..])),
         6 => Some(format!("#{rgb}")),
@@ -925,11 +928,26 @@ fn parse_differential_format(node: roxmltree::Node<'_, '_>) -> CellFormat {
             }
         }
     }
-    if let Some(fill) = node.children().find(|child| child.has_tag_name("fill")) {
-        format.bg_color = fill
-            .descendants()
-            .find(|child| child.has_tag_name("fgColor"))
-            .and_then(|child| parse_rgb_color(child.attribute("rgb")));
+    if let Some(pattern) = node
+        .children()
+        .find(|child| child.has_tag_name("fill"))
+        .and_then(|fill| {
+            fill.children()
+                .find(|child| child.has_tag_name("patternFill"))
+        })
+    {
+        let rgb = |name| {
+            pattern
+                .children()
+                .find(|child| child.has_tag_name(name))
+                .and_then(|child| parse_rgb_color(child.attribute("rgb")))
+        };
+        // Excel writes a solid differential fill as bgColor. Older 900Sheets
+        // exports use an RGB fgColor and an automatic background.
+        format.bg_color = match pattern.attribute("patternType") {
+            None | Some("solid") => rgb("bgColor").or_else(|| rgb("fgColor")),
+            _ => rgb("fgColor"),
+        };
     }
     if let Some(border) = node.children().find(|child| child.has_tag_name("border")) {
         for child in border.children().filter(|child| child.is_element()) {
@@ -1755,6 +1773,21 @@ mod tests {
         assert_eq!(features.conditional_formats.len(), 2);
         assert_eq!(features.conditional_formats[0].range, (1, 3, 3, 3));
         assert_eq!(features.conditional_formats[1].range, (0, 5, 0, 5));
+    }
+
+    #[test]
+    fn differential_fill_imports_excel_and_legacy_solid_colors() {
+        let patterns = [
+            r#"<patternFill><bgColor rgb="FFFFC7CE"/></patternFill>"#,
+            r#"<patternFill patternType="solid"><fgColor rgb="FF112233"/><bgColor rgb="FFFFC7CE"/></patternFill>"#,
+            r#"<patternFill patternType="solid"><fgColor rgb="FFFFC7CE"/><bgColor indexed="64"/></patternFill>"#,
+        ];
+        for pattern in patterns {
+            let xml = format!("<dxf><fill>{pattern}</fill></dxf>");
+            let document = Document::parse(&xml).unwrap();
+            let format = parse_differential_format(document.root_element());
+            assert_eq!(format.bg_color.as_deref(), Some("#FFC7CE"));
+        }
     }
 
     #[test]

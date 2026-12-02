@@ -7,6 +7,7 @@
 - Clear workbook identity, save state and primary Open/Save controls; selection-aware formatting, direct font size, accessible alignment controls, sheet-tab scrolling and compact-screen zoom controls.
 - Product acceptance criteria, a primary-source comparison of six spreadsheet alternatives, and a dated audit/verification record.
 - Enforced frontend payload budgets in the local quality gate and CI; explicit Windows offline WebView2 installer configuration.
+- Verified the synthetic XLSX round trip in Excel for Mac 16.115 on macOS 27.2. [Sprint 18 records the observed results](docs/sprints/sprint-18.md#excel-for-mac-round-trip).
 
 ### Fixed
 
@@ -15,6 +16,8 @@
 - `IFNA` applies its fallback to individual `#N/A` values while preserving the other entries in a range.
 - Updated the ZIP dependency and refreshed the Rust and frontend lockfiles to address the dependency audit findings.
 - Case-insensitive Find and Replace uses the original UTF-8 character boundaries when case conversion changes a character's byte length.
+- Replace All updates every occurrence in the active sheet as one undoable edit and reports how many cells changed.
+- XLSX exports render solid conditional fills correctly in Microsoft Excel. The importer also reads the older 900Sheets encoding.
 - Sort rejects selections above 200,000 cells before allocating space or changing the workbook.
 - Startup recovery cancellation retains snapshots for later inspection and restore.
 - Successful workbook replacement clears stale Undo/Redo availability in the editor.
@@ -28,7 +31,7 @@
 
 ### Known remaining gates
 
-- Physical older-computer performance, clean offline Windows installation, Linux distribution packaging, native screen-reader verification and a Microsoft Excel manual round trip remain unverified. See [product criteria](docs/PRODUCT_CRITERIA.md).
+- Physical older-computer performance, clean offline Windows installation, Linux distribution packaging, and native screen-reader verification remain unverified. See [product criteria](docs/PRODUCT_CRITERIA.md).
 - Cut in formula-containing workbooks and structural edits with coordinate-bound feature metadata remain explicitly limited pending reference/metadata-aware move support.
 - Upstream Tauri Linux dependency maintenance advisories are tracked in the audit; no unsupported major dependency override is applied.
 
