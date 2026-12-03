@@ -565,7 +565,7 @@ fn ensure_regular_file_or_missing(path: &Path, label: &str) -> Result<(), String
     }
 }
 
-fn validate_native_save_path(path: &Path) -> Result<(), String> {
+fn validate_importable_destination(path: &Path) -> Result<(), String> {
     import_file::check_path(path)?;
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => import_file::check_regular_file(&metadata),
@@ -2714,6 +2714,8 @@ fn export_xlsx_file(
 ) -> Result<(), String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["xlsx"])?;
+    #[cfg(windows)]
+    validate_importable_destination(&path)?;
     let data = export_xlsx(metadata, state)?;
     write_atomic(&path, &data)
 }
@@ -2794,6 +2796,8 @@ fn export_csv_file(
 ) -> Result<(), String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["csv", "tsv", "txt"])?;
+    #[cfg(windows)]
+    validate_importable_destination(&path)?;
     let data = export_csv(sheet_id, delimiter, state)?;
     write_atomic(&path, data.as_bytes())
 }
@@ -2830,6 +2834,8 @@ fn import_json_file(
 fn export_json_file(file_path: String, state: State<AppState>) -> Result<(), String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["json"])?;
+    #[cfg(windows)]
+    validate_importable_destination(&path)?;
     let data = export_json(state)?;
     write_atomic(&path, data.as_bytes())
 }
@@ -3093,7 +3099,7 @@ fn export_native_file(
 ) -> Result<NativeSaveResult, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["900sheets"])?;
-    validate_native_save_path(&path)?;
+    validate_importable_destination(&path)?;
     let data = export_native_contents(metadata, state.inner(), comments.inner())?;
     let durability_warning = write_atomic_with_faults(&path, data.as_bytes(), false, false)?;
     // A successful primary save remains successful if backup maintenance fails.
@@ -5492,9 +5498,9 @@ mod tests {
             std::process::id()
         ));
 
-        validate_native_save_path(&path).unwrap();
+        validate_importable_destination(&path).unwrap();
         write_atomic(&path, data.as_bytes()).unwrap();
-        validate_native_save_path(&path).unwrap();
+        validate_importable_destination(&path).unwrap();
         let saved = import_file::read_text(&path, sheets_json::native::MAX_NATIVE_SIZE).unwrap();
         let (reopened, restored_metadata) =
             sheets_json::import_native_workbook_with_metadata(&saved).unwrap();
@@ -5509,7 +5515,7 @@ mod tests {
 
     #[test]
     fn native_save_rejects_existing_directory() {
-        assert!(validate_native_save_path(&std::env::temp_dir()).is_err());
+        assert!(validate_importable_destination(&std::env::temp_dir()).is_err());
     }
 
     #[cfg(unix)]
@@ -5527,9 +5533,9 @@ mod tests {
         symlink(&file, &file_link).unwrap();
         let folder_link = root.join("folder");
         symlink(&folder, &folder_link).unwrap();
-        assert!(validate_native_save_path(&file_link).is_err());
-        assert!(validate_native_save_path(&folder_link.join("book.900sheets")).is_ok());
-        assert!(validate_native_save_path(&folder_link.join("new.900sheets")).is_ok());
+        assert!(validate_importable_destination(&file_link).is_err());
+        assert!(validate_importable_destination(&folder_link.join("book.900sheets")).is_ok());
+        assert!(validate_importable_destination(&folder_link.join("new.900sheets")).is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5547,9 +5553,28 @@ mod tests {
             r"\\.\device\book.900sheets",
             r"C:\Documents\book:stream.900sheets",
         ] {
-            assert!(validate_native_save_path(Path::new(path)).is_err());
+            assert!(validate_importable_destination(Path::new(path)).is_err());
             assert!(import_file::check_path(Path::new(path)).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paired_export_paths_follow_import_policy() {
+        let root =
+            std::env::temp_dir().join(format!("900sheets-paired-export-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for extension in ["xlsx", "csv", "tsv", "txt", "json"] {
+            let path = root.join(format!("book.{extension}"));
+            assert!(validate_importable_destination(&path).is_ok());
+            std::fs::write(&path, b"sample").unwrap();
+            assert!(validate_importable_destination(&path).is_ok());
+            assert!(import_file::read_bytes(&path, 6).is_ok());
+            let network = format!(r"\\server\share\book.{extension}");
+            assert!(validate_importable_destination(Path::new(&network)).is_err());
+            assert!(import_file::check_path(Path::new(&network)).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

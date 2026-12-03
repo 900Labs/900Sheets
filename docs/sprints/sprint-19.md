@@ -26,4 +26,11 @@ The follow-up passed the local quality gate with 596 Rust tests, including the L
 
 In an isolated macOS 27.2 debug build, the synthetic XLSX opened through the native picker. The app saved and reopened the native workbook, regenerated its chart preview, exported to XLSX, and reopened the exported file. The Windows-specific regression test still needs a Windows run.
 
+## Final review fixes
+
+- XLSX, CSV, TSV, text, and JSON exports check the same Windows paths as their matching imports before writing. Native Save uses the same check.
+- Chart previews replace characters that SVG cannot represent, including pasted form feeds. This affects the preview only.
+
+The local gate passed with 597 Rust tests, including the LibreOffice round trip, 34 frontend unit tests, and 55 Chromium tests. Offline Chromium also decoded the SVG produced by Rust for a label with a form feed. The Windows-specific regression tests await native execution.
+
 See the [user guide](../USER_GUIDE.md#save-open-import-and-export) and the [compatibility limits](../COMPATIBILITY.md#xlsx-compatibility).

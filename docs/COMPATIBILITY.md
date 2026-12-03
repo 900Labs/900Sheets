@@ -16,7 +16,7 @@ This page describes v0.5.0. It records current behavior and limits. It does not 
 
 Desktop imports accept regular files up to 100 MiB for native workbooks, XLSX, CSV, TSV, and text, or 50 MiB for JSON. A file link or an explicit Windows network or device path is rejected. An import that reaches its limit leaves the open workbook intact.
 
-On Windows, native Save applies the same path rules as native Open before it writes the workbook. Choose a regular local file for the native save-and-reopen workflow.
+On Windows, native Save and XLSX, CSV, TSV, text, and JSON exports apply the matching import path rules before writing. Choose a regular file on a drive-letter path for files you intend to reopen.
 
 ## Formula compatibility
 
@@ -133,6 +133,8 @@ CSV, JSON, and print output reject dense areas above 5,000,000 cells. Before exp
 Validation, conditional formatting, named ranges, frozen panes, filters, and chart previews use the 900Sheets feature model. They are saved in native metadata but are not a complete Excel-compatible object model. Sheet protection is an editing deterrent, not encryption.
 
 Chart creation and saved-preview regeneration are limited to 10,000 rows, 32 series, and 20,000 row-and-series combinations. They also cap scanned numeric cell text at 4 MiB, copied labels and settings at 1 MiB, and the rendered SVG at 4 MiB.
+
+Chart previews replace characters that SVG cannot represent. The original workbook cells and chart settings retain their text.
 
 ## Interface language and accessibility
 

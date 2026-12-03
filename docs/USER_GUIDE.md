@@ -104,6 +104,8 @@ The file limit for CSV, TSV, and text imports is 100 MiB.
 
 XLSX, CSV, JSON, and PDF exports create exchange files. Export does not change the current native workbook path or clear undo history. Save a native workbook before exporting if you intend to continue editing.
 
+On Windows, choose a regular file on a drive-letter path when exporting XLSX, CSV, TSV, text, or JSON. Use a regular local file if you usually store workbooks on a network share.
+
 Before the file picker opens, 900Sheets runs an export preflight:
 
 - CSV, JSON, and PDF report how many dense cells the export would process.

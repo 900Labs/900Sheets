@@ -570,14 +570,25 @@ struct EscapedSvgText<'a>(&'a str);
 impl fmt::Display for EscapedSvgText<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut start = 0;
-        for (index, ch) in self.0.match_indices(['&', '<', '>']) {
-            out.write_str(&self.0[start..index])?;
-            out.write_str(match ch {
-                "&" => "&amp;",
-                "<" => "&lt;",
-                _ => "&gt;",
-            })?;
-            start = index + ch.len();
+        for (index, ch) in self.0.char_indices() {
+            let replacement = match ch {
+                '&' => Some("&amp;"),
+                '<' => Some("&lt;"),
+                '>' => Some("&gt;"),
+                // XML 1.0 permits tab, line feed, carriage return and the
+                // remaining scalar values except U+FFFE and U+FFFF.
+                '\u{0}'..='\u{8}'
+                | '\u{b}'..='\u{c}'
+                | '\u{e}'..='\u{1f}'
+                | '\u{fffe}'
+                | '\u{ffff}' => Some("\u{fffd}"),
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                out.write_str(&self.0[start..index])?;
+                out.write_str(replacement)?;
+                start = index + ch.len_utf8();
+            }
         }
         out.write_str(&self.0[start..])
     }
@@ -1292,6 +1303,32 @@ mod tests {
             ),
             Err(ChartError::DataLimit)
         ));
+    }
+
+    #[test]
+    fn svg_text_normalizes_xml_invalid_characters_in_every_chart_family() {
+        let mut sheet = make_test_sheet();
+        let sample = "Å😀\t\n\r &<>\u{c}\u{0}\u{fffe}\u{ffff}";
+        sheet.set_cell_value(1, 0, sample.into());
+        let mut config = budget_test_config();
+        config.title = sample.into();
+        config.series[0].name = sample.into();
+        config.x_axis_label = Some(sample.into());
+        config.y_axis_label = Some(sample.into());
+        for chart_type in [
+            ChartType::Bar,
+            ChartType::Column,
+            ChartType::Line,
+            ChartType::Area,
+            ChartType::Pie,
+            ChartType::Doughnut,
+            ChartType::Scatter,
+        ] {
+            config.chart_type = chart_type;
+            let svg = build_chart(&sheet, &config).unwrap().svg;
+            assert!(svg.contains("Å😀\t\n\r &amp;&lt;&gt;\u{fffd}\u{fffd}\u{fffd}\u{fffd}"));
+            assert!(!svg.contains(['\u{c}', '\u{0}', '\u{fffe}', '\u{ffff}']));
+        }
     }
 
     #[test]

@@ -1604,6 +1604,7 @@ test('native chart definitions restore inert previews and discard legacy markup'
   await expect(page.locator('.toolbar-status')).toContainText('Opened')
   await openChart()
   await expect(page.getByAltText('Chart preview')).toHaveAttribute('src', /^data:image\/svg\+xml/)
+  await expect.poll(() => page.getByAltText('Chart preview').evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0 && image.naturalHeight > 0)).toBe(true)
   await expect(page.locator('.chart-preview svg')).toHaveCount(0)
   await page.getByRole('button', { name: 'Close' }).click()
   await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
