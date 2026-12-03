@@ -1249,7 +1249,7 @@ textarea.panel-input {
   overflow: auto;
 }
 
-.chart-preview svg {
+.chart-preview img {
   max-width: 100%;
   height: auto;
 }

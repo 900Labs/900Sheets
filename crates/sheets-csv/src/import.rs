@@ -1,7 +1,7 @@
 use crate::error::CsvError;
 use sheets_core::sheet::Sheet;
 
-const MAX_CSV_SIZE: usize = 100 * 1024 * 1024;
+pub const MAX_CSV_SIZE: usize = 100 * 1024 * 1024;
 const MAX_CELLS: usize = 10_000_000;
 const MAX_ROWS: usize = 1_000_000;
 const MAX_COLS: usize = 16_384;

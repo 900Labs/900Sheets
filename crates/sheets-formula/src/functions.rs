@@ -3700,7 +3700,7 @@ fn vlookup_fn(
     args: &[Value],
     _: &dyn CellProvider,
     _: &mut HashSet<(u32, u32)>,
-    _: &[&Expr],
+    exprs: &[&Expr],
 ) -> Value {
     if args.len() < 3 {
         return Value::Error(FormulaError::InvalidArguments(
@@ -3711,10 +3711,51 @@ fn vlookup_fn(
         Ok(s) => s,
         Err(e) => return Value::Error(e),
     };
-    let col_index = match args[1].as_number() {
-        Ok(n) => n as usize,
+    let col_index = match args[2].as_number() {
+        Ok(n) if n.is_finite() && n >= 1.0 && n.fract() == 0.0 => n,
+        Ok(_) => {
+            return Value::Error(FormulaError::InvalidArguments(
+                "VLOOKUP: invalid column index".into(),
+            ))
+        }
         Err(e) => return Value::Error(e),
     };
+    let (width, height) = match exprs.get(1) {
+        Some(Expr::RangeRef {
+            start_col,
+            end_col,
+            start_row,
+            end_row,
+            ..
+        }) => {
+            match (
+                end_col
+                    .checked_sub(*start_col)
+                    .and_then(|n| n.checked_add(1)),
+                end_row
+                    .checked_sub(*start_row)
+                    .and_then(|n| n.checked_add(1)),
+            ) {
+                (Some(width), Some(height)) => (width as usize, height as usize),
+                _ => {
+                    return Value::Error(FormulaError::InvalidArguments(
+                        "VLOOKUP: invalid table range".into(),
+                    ))
+                }
+            }
+        }
+        _ => {
+            return Value::Error(FormulaError::InvalidArguments(
+                "VLOOKUP requires a rectangular range".into(),
+            ))
+        }
+    };
+    if col_index > width as f64 {
+        return Value::Error(FormulaError::RefError(
+            "VLOOKUP: column out of range".into(),
+        ));
+    }
+    let col_index = col_index as usize - 1;
     let exact = if args.len() >= 4 {
         match args[3].as_number() {
             Ok(n) => n == 0.0,
@@ -3723,24 +3764,27 @@ fn vlookup_fn(
     } else {
         true
     };
-    if let Value::Array(arr) = &args[1] {
-        // Not a proper table; return error
-        let _ = arr;
-    }
-    // VLOOKUP with array values: args[1] should be a 2D range, but our evaluator passes arrays
-    // For now, search through args[1] as array of rows
     if let Value::Array(table) = &args[1] {
-        for row in table.chunks(col_index) {
+        if width.checked_mul(height) != Some(table.len()) {
+            return Value::Error(FormulaError::InvalidArguments(
+                "VLOOKUP: invalid table shape".into(),
+            ));
+        }
+        for row in table.chunks(width) {
             if let Some(first) = row.first() {
                 if let Ok(val) = first.as_string() {
                     if exact && val == target {
-                        return row.get(col_index - 1).cloned().unwrap_or(Value::Error(
-                            FormulaError::NotAvailable("VLOOKUP: column out of range".into()),
-                        ));
+                        return row[col_index].clone();
                     }
                 }
             }
         }
+    } else if let Value::Error(error) = &args[1] {
+        return Value::Error(error.clone());
+    } else {
+        return Value::Error(FormulaError::InvalidArguments(
+            "VLOOKUP: invalid table shape".into(),
+        ));
     }
     Value::Error(FormulaError::NotAvailable(
         "VLOOKUP: value not found".into(),
@@ -4454,6 +4498,47 @@ mod tests {
         let evaluator = Evaluator::new();
         let expr = Parser::parse_formula(formula).unwrap();
         evaluator.evaluate(&expr, provider)
+    }
+
+    #[test]
+    fn vlookup_uses_range_width_and_validates_return_column() {
+        let mut provider = SimpleProvider::new();
+        provider.set_string(0, 0, "apple");
+        provider.set_number(0, 1, 10.0);
+        provider.set_string(0, 2, "red");
+        provider.set_string(1, 0, "pear");
+        provider.set_number(1, 1, 20.0);
+        assert_eq!(
+            eval("VLOOKUP(\"pear\",A1:C2,2,FALSE)", &provider),
+            Value::Number(20.0)
+        );
+        assert_eq!(
+            eval("VLOOKUP(\"pear\",A1:C2,1,FALSE)", &provider),
+            Value::String("pear".into())
+        );
+        assert_eq!(
+            eval("VLOOKUP(\"pear\",A1:C2,3,FALSE)", &provider),
+            Value::Empty
+        );
+        assert_eq!(
+            eval("VLOOKUP(\"apple\",A1:C2,3)", &provider),
+            Value::String("red".into())
+        );
+        assert!(matches!(
+            eval("VLOOKUP(\"missing\",A1:C2,2,FALSE)", &provider),
+            Value::Error(FormulaError::NotAvailable(_))
+        ));
+        for column in ["0", "-1", "1.5", "4", "\"NaN\""] {
+            let formula = format!("VLOOKUP(\"apple\",A1:C2,{column},FALSE)");
+            assert!(
+                matches!(eval(&formula, &provider), Value::Error(_)),
+                "{formula}"
+            );
+        }
+        assert!(matches!(
+            eval("VLOOKUP(\"apple\",A1,1,FALSE)", &provider),
+            Value::Error(FormulaError::InvalidArguments(_))
+        ));
     }
 
     #[test]

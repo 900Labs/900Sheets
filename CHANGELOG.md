@@ -18,6 +18,9 @@
 - Case-insensitive Find and Replace uses the original UTF-8 character boundaries when case conversion changes a character's byte length.
 - Replace All updates every occurrence in the active sheet as one undoable edit and reports how many cells changed.
 - XLSX exports render solid conditional fills correctly in Microsoft Excel. The importer also reads the older 900Sheets encoding.
+- Native workbooks save chart source ranges and settings. Chart Builder regenerates the preview when opened.
+- Desktop file reads and XLSX imports enforce file and workbook limits before replacing the current workbook.
+- Exact `VLOOKUP` matches use the full table width and validate the requested return column.
 - Sort rejects selections above 200,000 cells before allocating space or changing the workbook.
 - Startup recovery cancellation retains snapshots for later inspection and restore.
 - Successful workbook replacement clears stale Undo/Redo availability in the editor.

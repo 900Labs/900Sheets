@@ -44,6 +44,8 @@ When a range used by an aggregate contains an error, the aggregate shows that er
 
 Percentage is a postfix operator: `=10%` is `0.1` and `=200*10%` is `20`. Use `MOD(number, divisor)` for a remainder. Formulas are also bounded by input size, tokens, expression depth and calculation work; see [Compatibility](COMPATIBILITY.md) for the exact limits.
 
+For an exact `VLOOKUP`, use a rectangular table range and a return column numbered from 1. For example, `=VLOOKUP("Venue",A2:C4,2,FALSE)` looks for Venue in column A and returns the matching value from column B.
+
 ## Start from a template
 
 The first-run guide offers a blank workbook or one of four starter templates:
@@ -79,6 +81,8 @@ Choose **File > Save Workbook** for an editable `.900sheets` file. It stores cel
 
 Native Save and Open share a 100 MiB file limit. If a Save would exceed the limit, the app leaves the existing file intact and keeps the workbook open with unsaved edits.
 
+On Windows, choose a regular file on a drive-letter path for both Save and Open. For a network share or a file link, work from a regular local copy.
+
 ### Open Workbook
 
 Choose **Open Workbook** for a `.900sheets` file. Opening starts a new workbook session and clears the prior undo history. If there are unsaved changes, the app asks before replacing them.
@@ -89,20 +93,25 @@ Choose **Open Workbook** for a `.900sheets` file. Opening starts a new workbook 
 
 XLSX supports multiple sheets, formulas, and direct cell styles, but not every Excel feature. JSON is a data exchange structure and does not carry the complete native feature model.
 
+Open accepts up to 100 MiB for native and XLSX workbooks and 50 MiB for JSON. XLSX also has limits on the expanded workbook. When an import reaches a limit, the current workbook stays open. If the file is a link or on a Windows network share, select a regular local copy.
+
 ### Import CSV
 
 **Import CSV** writes CSV, TSV, or text data into the active sheet. It participates in undo and redo as one transaction. CSV cannot represent multiple sheets, formatting, or executable workbook formulas as a native workbook does.
+The file limit for CSV, TSV, and text imports is 100 MiB.
 
 ### Export
 
 XLSX, CSV, JSON, and PDF exports create exchange files. Export does not change the current native workbook path or clear undo history. Save a native workbook before exporting if you intend to continue editing.
+
+On Windows, choose a regular file on a drive-letter path when exporting XLSX, CSV, TSV, text, or JSON. Use a regular local file if you usually store workbooks on a network share.
 
 Before the file picker opens, 900Sheets runs an export preflight:
 
 - CSV, JSON, and PDF report how many dense cells the export would process.
 - Work at or above 1,000,000 dense cells produces a confirmation warning.
 - A dense area above the 5,000,000-cell safety limit is blocked before export begins.
-- XLSX reports stored cell and format coordinates because it writes sparse workbook data rather than expanding a dense grid.
+- XLSX reports stored cell and format coordinates because it writes sparse workbook data. During export, the app checks that the XLSX can fit within its reopen limits before writing the destination.
 
 If a sparse workbook contains one cell at a very high coordinate, CSV or JSON may still be large because those formats represent the rectangle up to that coordinate. Clear or move the distant cell if preflight blocks the export.
 
@@ -139,7 +148,7 @@ Recovery follows dirty session state. Rotating backups are attempted after succe
 - Filters hide nonmatching rows and are stored in native metadata.
 - Remove Duplicates operates on the selected range.
 - Named ranges are saved bookmarks. Formula name evaluation is not implemented.
-- Charts built in the panel are SVG previews and are not exported as native Excel chart objects. Imported native Excel charts (bar, column, line, area, pie, doughnut) are preserved through XLSX round trips.
+- Opening Chart Builder restores a saved preview from its source range and settings. If an older workbook asks you to rebuild its preview, select the source range and choose **Create Chart**. If the preview exceeds a chart limit, choose a smaller source range or shorten its labels. Imported native Excel charts (bar, column, line, area, pie, doughnut) are preserved through XLSX round trips. Chart Builder previews stay in the native workbook workflow.
 - Pivot output can be created in a generated sheet and is undoable.
 - Validation and conditional formatting use the 900Sheets model, are saved in native metadata, and round-trip through XLSX for the documented subset.
 - Comments, protection, and cell locks are scoped to stable sheet identities.

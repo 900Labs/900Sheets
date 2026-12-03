@@ -54,7 +54,7 @@ test('rejects incomplete quotes rather than silently changing a malformed formul
 test('structure guard identifies every coordinate-bearing feature without changing it', () => {
   const state = {
     validationRules: [{}], conditionalRules: [{}], namedRanges: [{}], tables: [{}], charts: [{}],
-    frozenRowCount: 1, frozenColCount: 1, hiddenRows: { 4: true }, activeFilterLabel: 'Filter', chartSvg: '<svg/>',
+    frozenRowCount: 1, frozenColCount: 1, hiddenRows: { 4: true }, activeFilterLabel: 'Filter', chartPreviewExists: true,
   }
   const before = structuredClone(state)
   assert.deepEqual(structuralMetadataBlockers(state), [
@@ -65,5 +65,5 @@ test('structure guard identifies every coordinate-bearing feature without changi
 
 test('structure guard allows sheets without coordinate-bearing metadata', () => {
   assert.deepEqual(structuralMetadataBlockers({ hiddenRows: { 4: false } }), [])
-  assert.deepEqual(structuralMetadataBlockers({ chartSvg: '<svg/>' }), ['charts'])
+  assert.deepEqual(structuralMetadataBlockers({ chartPreviewExists: true }), ['charts'])
 })

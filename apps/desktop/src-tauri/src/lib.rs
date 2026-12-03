@@ -1,4 +1,5 @@
 mod export_preflight;
+mod import_file;
 
 use export_preflight::{preflight_workbook, ExportKind, ExportPreflight};
 use sheets_advanced::{
@@ -559,6 +560,15 @@ fn ensure_regular_file_or_missing(path: &Path, label: &str) -> Result<(), String
             Err(format!("{label} must be a regular file"))
         }
         Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn validate_importable_destination(path: &Path) -> Result<(), String> {
+    import_file::check_path(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => import_file::check_regular_file(&metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
     }
@@ -2692,7 +2702,7 @@ fn import_xlsx_file(
 ) -> Result<NativeOpenResult, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["xlsx"])?;
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let data = import_file::read_bytes(&path, sheets_xlsx::import::MAX_FILE_SIZE as usize)?;
     import_xlsx(data, state, comments)
 }
 
@@ -2704,6 +2714,8 @@ fn export_xlsx_file(
 ) -> Result<(), String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["xlsx"])?;
+    #[cfg(windows)]
+    validate_importable_destination(&path)?;
     let data = export_xlsx(metadata, state)?;
     write_atomic(&path, &data)
 }
@@ -2771,7 +2783,7 @@ fn import_csv_file(
 ) -> Result<Vec<SheetInfo>, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["csv", "tsv", "txt"])?;
-    let data = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let data = import_file::read_text(&path, sheets_csv::import::MAX_CSV_SIZE)?;
     import_csv_data(data, delimiter, sheet_id, state)
 }
 
@@ -2784,6 +2796,8 @@ fn export_csv_file(
 ) -> Result<(), String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["csv", "tsv", "txt"])?;
+    #[cfg(windows)]
+    validate_importable_destination(&path)?;
     let data = export_csv(sheet_id, delimiter, state)?;
     write_atomic(&path, data.as_bytes())
 }
@@ -2812,7 +2826,7 @@ fn import_json_file(
 ) -> Result<Vec<SheetInfo>, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["json"])?;
-    let data = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let data = import_file::read_text(&path, sheets_json::import::MAX_JSON_SIZE)?;
     import_json_data(data, state, comments)
 }
 
@@ -2820,6 +2834,8 @@ fn import_json_file(
 fn export_json_file(file_path: String, state: State<AppState>) -> Result<(), String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["json"])?;
+    #[cfg(windows)]
+    validate_importable_destination(&path)?;
     let data = export_json(state)?;
     write_atomic(&path, data.as_bytes())
 }
@@ -3069,7 +3085,7 @@ fn import_native_file(
 ) -> Result<NativeOpenResult, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["900sheets"])?;
-    let data = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let data = import_file::read_text(&path, sheets_json::native::MAX_NATIVE_SIZE)?;
     import_native_contents(&data, state.inner(), comments.inner())
 }
 
@@ -3083,6 +3099,7 @@ fn export_native_file(
 ) -> Result<NativeSaveResult, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["900sheets"])?;
+    validate_importable_destination(&path)?;
     let data = export_native_contents(metadata, state.inner(), comments.inner())?;
     let durability_warning = write_atomic_with_faults(&path, data.as_bytes(), false, false)?;
     // A successful primary save remains successful if backup maintenance fails.
@@ -3176,8 +3193,7 @@ fn create_native_backup(
 ) -> Result<NativeBackupWriteResult, String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["900sheets"])?;
-    ensure_regular_file_or_missing(&path, "Native workbook")?;
-    let data = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let data = import_file::read_text(&path, sheets_json::native::MAX_NATIVE_SIZE)?;
     backups.write_for_path(&path, &data)
 }
 
@@ -3505,11 +3521,14 @@ fn create_chart(
     config: ChartConfig,
     state: State<AppState>,
 ) -> Result<ChartResult, String> {
-    let wb = state.workbook.lock().map_err(|e| e.to_string())?;
-    let sheet = wb
-        .sheet(sheet_id as usize)
-        .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
-    sheets_chart::build_chart(sheet, &config).map_err(|e| e.to_string())
+    let prepared = {
+        let workbook = state.workbook.lock().map_err(|error| error.to_string())?;
+        let sheet = workbook
+            .sheet(sheet_id as usize)
+            .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
+        sheets_chart::prepare_chart(sheet, &config).map_err(|error| error.to_string())?
+    };
+    prepared.render().map_err(|error| error.to_string())
 }
 
 // --- Data Validation IPC ---
@@ -5479,8 +5498,10 @@ mod tests {
             std::process::id()
         ));
 
+        validate_importable_destination(&path).unwrap();
         write_atomic(&path, data.as_bytes()).unwrap();
-        let saved = std::fs::read_to_string(&path).unwrap();
+        validate_importable_destination(&path).unwrap();
+        let saved = import_file::read_text(&path, sheets_json::native::MAX_NATIVE_SIZE).unwrap();
         let (reopened, restored_metadata) =
             sheets_json::import_native_workbook_with_metadata(&saved).unwrap();
 
@@ -5490,6 +5511,70 @@ mod tests {
         );
         assert_eq!(restored_metadata, metadata);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn native_save_rejects_existing_directory() {
+        assert!(validate_importable_destination(&std::env::temp_dir()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_save_rejects_file_symlink_but_accepts_linked_parent() {
+        use std::os::unix::fs::symlink;
+        let root =
+            std::env::temp_dir().join(format!("900sheets-save-links-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let folder = root.join("documents");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("book.900sheets");
+        std::fs::write(&file, b"book").unwrap();
+        let file_link = root.join("book.900sheets");
+        symlink(&file, &file_link).unwrap();
+        let folder_link = root.join("folder");
+        symlink(&folder, &folder_link).unwrap();
+        assert!(validate_importable_destination(&file_link).is_err());
+        assert!(validate_importable_destination(&folder_link.join("book.900sheets")).is_ok());
+        assert!(validate_importable_destination(&folder_link.join("new.900sheets")).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_save_and_open_share_windows_path_policy() {
+        for path in [
+            r"C:\Documents\book.900sheets",
+            r"\\?\C:\Documents\book.900sheets",
+        ] {
+            assert!(import_file::check_path(Path::new(path)).is_ok());
+        }
+        for path in [
+            r"\\server\share\book.900sheets",
+            r"\\.\device\book.900sheets",
+            r"C:\Documents\book:stream.900sheets",
+        ] {
+            assert!(validate_importable_destination(Path::new(path)).is_err());
+            assert!(import_file::check_path(Path::new(path)).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paired_export_paths_follow_import_policy() {
+        let root =
+            std::env::temp_dir().join(format!("900sheets-paired-export-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for extension in ["xlsx", "csv", "tsv", "txt", "json"] {
+            let path = root.join(format!("book.{extension}"));
+            assert!(validate_importable_destination(&path).is_ok());
+            std::fs::write(&path, b"sample").unwrap();
+            assert!(validate_importable_destination(&path).is_ok());
+            assert!(import_file::read_bytes(&path, 6).is_ok());
+            let network = format!(r"\\server\share\book.{extension}");
+            assert!(validate_importable_destination(Path::new(&network)).is_err());
+            assert!(import_file::check_path(Path::new(&network)).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

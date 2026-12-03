@@ -140,7 +140,7 @@ Run the complete local gate before opening a pull request:
 ./scripts/verify-local.sh
 ```
 
-The gate includes Rust formatting, clippy and workspace tests, frontend checks/build/unit/browser tests, and enforced frontend asset budgets. Current run evidence is recorded in the [audit](docs/audits/2026-09-07-product-readiness.md). Browser tests exercise the UI through mocked Tauri commands; Rust tests cover backend behavior. CI requires LibreOffice for the external round trip; local systems without `soffice` report a skip. Hosted platform, native application and packaging results remain separate evidence.
+The gate includes Rust formatting, Clippy, workspace tests, frontend checks and builds, unit and browser tests, and frontend asset budgets. Browser tests exercise the UI through mocked Tauri commands, and Rust tests cover backend behavior. CI requires LibreOffice for the external round trip. A local run without `soffice` skips that check. Hosted platform, native app, and packaging checks have separate results. See the [sprint records](docs/sprints) for recent test results and the [September 2026 product-readiness audit](docs/audits/2026-09-07-product-readiness.md) for the baseline.
 
 See the [versioned compatibility matrix](docs/COMPATIBILITY_MATRIX.md) for exact fixture and regression IDs.
 

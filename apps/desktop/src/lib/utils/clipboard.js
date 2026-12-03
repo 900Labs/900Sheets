@@ -87,7 +87,7 @@ export function rebaseCopiedFormula(value, rowDelta, colDelta) {
 }
 
 /**
- * @param {{ validationRules?: unknown[], conditionalRules?: unknown[], namedRanges?: unknown[], tables?: unknown[], charts?: unknown[], frozenRowCount?: number, frozenColCount?: number, hiddenRows?: Record<string, boolean>, activeFilterLabel?: string, chartSvg?: string }} state
+ * @param {{ validationRules?: unknown[], conditionalRules?: unknown[], namedRanges?: unknown[], tables?: unknown[], charts?: unknown[], frozenRowCount?: number, frozenColCount?: number, hiddenRows?: Record<string, boolean>, activeFilterLabel?: string, chartPreviewExists?: boolean }} state
  */
 export function structuralMetadataBlockers(state) {
   const blockers = []
@@ -95,7 +95,7 @@ export function structuralMetadataBlockers(state) {
   if (state.conditionalRules?.length) blockers.push('conditional formatting')
   if (state.namedRanges?.length) blockers.push('named ranges')
   if (state.tables?.length) blockers.push('tables')
-  if (state.charts?.length || state.chartSvg) blockers.push('charts')
+  if (state.charts?.length || state.chartPreviewExists) blockers.push('charts')
   if (state.frozenRowCount || state.frozenColCount) blockers.push('frozen panes')
   if (state.activeFilterLabel || Object.values(state.hiddenRows ?? {}).some(Boolean)) blockers.push('filters')
   return blockers

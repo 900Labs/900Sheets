@@ -14,6 +14,10 @@ This page describes v0.5.0. It records current behavior and limits. It does not 
 
 **Open XLSX** and **Open JSON** are replacement operations. They require confirmation when the current workbook has unsaved changes, clear the prior undo history, and leave the imported workbook dirty so it can be saved as `.900sheets`. **Import CSV** changes only the active sheet and participates in undo and redo.
 
+Desktop imports accept regular files up to 100 MiB for native workbooks, XLSX, CSV, TSV, and text, or 50 MiB for JSON. A file link or an explicit Windows network or device path is rejected. An import that reaches its limit leaves the open workbook intact.
+
+On Windows, native Save and XLSX, CSV, TSV, text, and JSON exports apply the matching import path rules before writing. Choose a regular file on a drive-letter path for files you intend to reopen.
+
 ## Formula compatibility
 
 Cross-sheet cell and range references are supported. Use:
@@ -90,6 +94,10 @@ The filesystem guarantees are covered on Unix and Windows code paths, but power-
 
 ## XLSX compatibility
 
+XLSX import limits each XML part to 25 MiB. The whole workbook is limited to 128 MiB of decompression work, 16,384 archive entries, 32,768 part lookups, 1,024 worksheets, and 64 MiB of imported cell and feature text. Repeated reads count toward the workbook limits.
+
+XLSX export applies the corresponding reopen limits before returning a file. If the export exceeds a limit, 900Sheets leaves the destination and current workbook intact.
+
 The deterministic XLSX tests cover cached formula values, shared formulas, relationship-based worksheet ordering, multiple sheets, cross-sheet formula text, built-in and custom number formats, fonts, fills, alignment, wrapping, borders, formatted blank cells, shared strings, package relationships, supported validation records, supported conditional-formatting rules, and differential formatting. A generated workbook is also opened and re-saved by LibreOffice in CI.
 
 The supported XLSX validation subset includes whole number, decimal, list, date, time, text length, and custom rules; the standard comparison operators; formula fields; allow-blank and dropdown behavior; error styles and messages; prompt text; and multiple worksheet ranges. Literal list values are enforced in 900Sheets. Range-backed and defined-name list sources are preserved for XLSX round trips, but 900Sheets does not resolve those sources for local validation yet and therefore does not report false literal-list errors for them. Custom formula validation rules are also preserved, but their formulas are not evaluated locally yet.
@@ -123,6 +131,10 @@ Operations that must enumerate every coordinate in a selection are limited to 20
 CSV, JSON, and print output reject dense areas above 5,000,000 cells. Before export, preflight reports the estimated dense work and warns when it reaches 1,000,000 cells. This prevents a sparse high-coordinate cell from causing an unexpectedly large export. XLSX stays sparse, so its preflight reports stored cell and format coordinates instead of applying the dense-grid limit.
 
 Validation, conditional formatting, named ranges, frozen panes, filters, and chart previews use the 900Sheets feature model. They are saved in native metadata but are not a complete Excel-compatible object model. Sheet protection is an editing deterrent, not encryption.
+
+Chart creation and saved-preview regeneration are limited to 10,000 rows, 32 series, and 20,000 row-and-series combinations. They also cap scanned numeric cell text at 4 MiB, copied labels and settings at 1 MiB, and the rendered SVG at 4 MiB.
+
+Chart previews replace characters that SVG cannot represent. The original workbook cells and chart settings retain their text.
 
 ## Interface language and accessibility
 
