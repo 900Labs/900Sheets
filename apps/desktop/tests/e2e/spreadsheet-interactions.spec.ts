@@ -712,11 +712,47 @@ test('single-cell keyboard navigation stays responsive with 50,000 populated cel
   const grid = page.getByRole('grid')
   await expect(cell(page, 'A1')).toHaveText('0')
   await grid.focus()
+  await expect(grid).toHaveAttribute('aria-activedescendant', 'grid-cell-0-0')
 
-  const started = Date.now()
+  // Measure each real keyboard event through the Svelte DOM update in Chromium.
+  const timing = await grid.evaluateHandle((element) => {
+    let pressCount = 0
+    let started: number | undefined
+    const moves: Array<{ selection: string | null; duration: number }> = []
+    const onKeydown = (event: Event) => {
+      if (!(event instanceof KeyboardEvent) || !event.isTrusted || event.key !== 'ArrowDown') return
+      pressCount++
+      started = event.timeStamp
+    }
+    const observer = new MutationObserver(() => {
+      if (started === undefined) return
+      moves.push({
+        selection: element.getAttribute('aria-activedescendant'),
+        duration: performance.now() - started,
+      })
+      started = undefined
+    })
+    element.addEventListener('keydown', onKeydown, { capture: true })
+    observer.observe(element, { attributeFilter: ['aria-activedescendant'] })
+    return {
+      finish() {
+        observer.disconnect()
+        element.removeEventListener('keydown', onKeydown, { capture: true })
+        return { pressCount, moves }
+      },
+    }
+  })
+
   for (let step = 0; step < 50; step++) await page.keyboard.press('ArrowDown')
-  expect(Date.now() - started).toBeLessThan(3_000)
   await expect(grid).toHaveAttribute('aria-activedescendant', 'grid-cell-50-0')
+  const { pressCount, moves } = await timing.evaluate((measurement) => measurement.finish())
+  await timing.dispose()
+  expect(pressCount).toBe(50)
+  expect(moves.map(({ selection }) => selection)).toEqual(
+    Array.from({ length: 50 }, (_, step) => `grid-cell-${step + 1}-0`),
+  )
+  expect(moves.reduce((total, { duration }) => total + duration, 0)).toBeLessThan(3_000)
+  await expect(page.locator('#grid-cell-50-0')).toBeVisible()
   expect(await page.locator('button.cell').count()).toBeLessThan(2500)
 })
 

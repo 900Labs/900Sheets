@@ -12,7 +12,7 @@
 | --- | --- |
 | Local quality gate | Passed: 589 Rust tests, including the LibreOffice open-and-resave test, 34 frontend unit tests, and 55 Chromium tests. |
 | Native macOS workflow | An isolated unsigned debug build on macOS 27.2 opened the synthetic XLSX through the native picker, created a chart, and saved and reopened the native workbook. Chart Builder restored the preview from the original range after reopening. The saved workbook contained the chart definition. |
-| Windows file behavior | Windows-specific file checks await a native Windows run. The offline installer and physical two-core, 4 GiB checks are pending. |
+| Windows file behavior | The hosted Windows desktop regression suite passed. The clean offline install and physical two-core, 4 GiB checks are pending. [Windows CI](https://github.com/900Labs/900Sheets/actions/runs/47173760448/job/144493892482) |
 
 ## Review follow-up
 
@@ -24,13 +24,15 @@ The focused XLSX tests cover exact acceptance and one-step-over rejection for al
 
 The follow-up passed the local quality gate with 596 Rust tests, including the LibreOffice open-and-resave test, 34 frontend unit tests, and 55 Chromium tests.
 
-In an isolated macOS 27.2 debug build, the synthetic XLSX opened through the native picker. The app saved and reopened the native workbook, regenerated its chart preview, exported to XLSX, and reopened the exported file. The Windows-specific regression test still needs a Windows run.
+In an isolated macOS 27.2 debug build, the synthetic XLSX opened through the native picker. The app saved and reopened the native workbook, regenerated its chart preview, exported to XLSX, and reopened the exported file.
 
 ## Final review fixes
 
 - XLSX, CSV, TSV, text, and JSON exports check the same Windows paths as their matching imports before writing. Native Save uses the same check.
 - Chart previews replace characters that SVG cannot represent, including pasted form feeds. This affects the preview only.
 
-The local gate passed with 597 Rust tests, including the LibreOffice round trip, 34 frontend unit tests, and 55 Chromium tests. Offline Chromium also decoded the SVG produced by Rust for a label with a form feed. The Windows-specific regression tests await native execution.
+The local gate passed with 597 Rust tests, including the LibreOffice round trip, 34 frontend unit tests, and 55 Chromium tests. Offline Chromium also decoded the SVG produced by Rust for a label with a form feed.
+
+The keyboard navigation check measures each of 50 real keypresses from browser input to the grid selection update. It verifies every resulting row, the final cell's visibility, and the mounted-cell limit within the three-second budget.
 
 See the [user guide](../USER_GUIDE.md#save-open-import-and-export) and the [compatibility limits](../COMPATIBILITY.md#xlsx-compatibility).
