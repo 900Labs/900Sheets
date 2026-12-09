@@ -30,6 +30,7 @@ This matrix ties public compatibility claims to deterministic tests. Existing v0
 | Area | Result | Test or fixture ID | What it proves |
 | --- | --- | --- | --- |
 | XLSX basic import and export | Pass | `export::tests::test_export_import_roundtrip`, `import::tests::test_import_minimal_xlsx` | Supported cells and workbook packages can be exported and reopened. |
+| XLSX cell text escaping | Pass locally | `cell_control_characters_and_literal_escapes_roundtrip`, `inline_runs_decode_independently_and_charge_decoded_bytes`, `invalid_xml_in_formula_is_rejected` | Form feeds and literal escape markers survive export and import. Rich-text runs decode separately, and XML-invalid formula text blocks export. |
 | XLSX formulas with cached values | Pass | `import::tests::test_formula_with_cached_value_preserves_formula` | Formula text is retained when Excel-style cached values are present. |
 | XLSX shared formulas | Pass | `import::tests::test_shared_formula_followers_are_expanded` | Shared-formula followers are expanded from their master record. |
 | XLSX sheet ordering | Pass | `import::tests::test_sheet_relationship_ids_control_worksheet_mapping` | Workbook relationship IDs, not archive order, select worksheet parts. |
@@ -60,6 +61,7 @@ cargo test -p sheets-json
 | Quoted and bounded references | Pass | `ast::tests::test_parse_quoted_and_bounded_refs` | Escaped quotes, `$` markers, last valid row and column, and invalid cross-sheet range endpoints are handled. |
 | Cross-sheet tokenization | Pass | `tokenizer::tests::test_tokenize_cross_sheet_references` | Simple, quoted, escaped, absolute, and invalid references tokenize deterministically. |
 | Cross-sheet evaluation | Pass | `evaluator::tests::test_eval_qualified_cell_and_range_refs` | Qualified ranges provide values to functions. |
+| Rectangular lookups | Pass locally | `rectangular_lookups_honor_mode_and_duplicate_boundaries`, `rectangular_lookups_handle_typed_keys_text_and_blanks`, `rectangular_lookups_reject_invalid_modes_dimensions_and_unsorted_keys` | Both lookup directions handle exact and sorted approximate modes, type distinctions, duplicate keys, and invalid input. |
 | Workbook dependent refresh | Pass | `tests::workbook_provider_evaluates_cross_sheet_chain_and_reflects_source_edits` | Workbook-wide graph validation resolves a dependent chain across worksheets, and a source edit is reflected when those formulas are refreshed. |
 | Cross-sheet cycle safety | Pass | `dependency::tests::cross_sheet_cycle_is_rejected_and_rolled_back`, `tests::dependency_rebuild_rejects_cross_sheet_cycle` | Cycles are rejected without leaving an invalid graph or workbook. |
 | Formula reference budget | Pass | `ast::tests::huge_reference_expansion_returns_explicit_budget_error`, `dependency::tests::huge_range_dependency_is_rejected_without_materialization`, `evaluator::tests::test_huge_range_is_rejected_before_materialization` | Ranges above 100,000 expanded references fail before materialization in reference collection, graph construction, and evaluation. |
