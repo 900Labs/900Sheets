@@ -272,6 +272,7 @@ fn read_shared_strings<R: Read + std::io::Seek>(
             .descendants()
             .filter(|n| n.has_tag_name("t"))
             .filter_map(|n| n.text())
+            .map(crate::xstring::decode)
             .collect::<String>();
         strings.push(text);
     }
@@ -1513,11 +1514,12 @@ fn parse_sheet_xml(
                                 .descendants()
                                 .filter(|node| node.has_tag_name("t"))
                                 .filter_map(|node| node.text());
-                            let len = runs.clone().map(str::len).sum::<usize>();
-                            budget.charge(len * 2)?;
-                            CellValue::text(runs.collect::<String>())
+                            let text: String = runs.map(crate::xstring::decode).collect();
+                            budget.charge(text.len() * 2)?;
+                            CellValue::text(text)
                         } else {
                             let text = value_node.and_then(|n| n.text()).unwrap_or("");
+                            let text = crate::xstring::decode(text);
                             budget.charge(text.len() * 2)?;
                             CellValue::text(text)
                         }
@@ -1853,6 +1855,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn inline_runs_decode_independently_and_charge_decoded_bytes() {
+        let xml = r#"<worksheet><sheetData><row r="1">
+            <c r="A1" t="inlineStr"><is><r><t>_x00</t></r><r><t>0C_</t></r></is></c>
+            <c r="B1" t="inlineStr"><is><t>_x000C_</t></is></c>
+        </row></sheetData></worksheet>"#;
+        let limits = ImportLimits {
+            owned_text_bytes: 16,
+            ..LIMITS
+        };
+        let cells = parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(limits)).unwrap();
+        assert_eq!(cells[0].1.raw, "_x000C_");
+        assert_eq!(cells[1].1.raw, "\u{c}");
+        assert!(parse_sheet_xml(
+            xml,
+            &[],
+            &mut OwnedImportBudget::new(ImportLimits {
+                owned_text_bytes: 15,
+                ..LIMITS
+            })
+        )
+        .is_err());
     }
 
     #[test]

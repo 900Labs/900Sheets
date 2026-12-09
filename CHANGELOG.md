@@ -20,7 +20,8 @@
 - XLSX exports render solid conditional fills correctly in Microsoft Excel. The importer also reads the older 900Sheets encoding.
 - Native workbooks save chart source ranges and settings. Chart Builder regenerates the preview when opened.
 - Desktop file reads and XLSX imports enforce file and workbook limits before replacing the current workbook.
-- Exact `VLOOKUP` matches use the full table width and validate the requested return column.
+- `VLOOKUP` and `HLOOKUP` support exact and sorted approximate matches and validate the requested return column or row. An omitted match argument selects approximate matching.
+- XLSX exports preserve pasted control characters in cell text and reject content that would produce invalid XML before writing a file.
 - Sort rejects selections above 200,000 cells before allocating space or changing the workbook.
 - Startup recovery cancellation retains snapshots for later inspection and restore.
 - Successful workbook replacement clears stale Undo/Redo availability in the editor.

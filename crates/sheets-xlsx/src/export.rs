@@ -87,6 +87,11 @@ impl<'a> PackageWriter<'a> {
         if xml.exceeded {
             return Err(export_limit(resource, limit));
         }
+        if xml.content.chars().any(|c| !crate::xstring::xml_char(c)) {
+            return Err(XlsxError::InvalidFormat(format!(
+                "XLSX export contains an XML-invalid character in {name}"
+            )));
+        }
         let bytes = xml.content.as_bytes();
         self.bytes_remaining -= bytes.len() as u64 * import_reads;
         self.zip
@@ -400,12 +405,24 @@ fn generate_workbook_rels_xml(xml: &mut XmlBuffer, workbook: &Workbook, has_styl
     xml.push_str("</Relationships>");
 }
 
+fn text_space(text: &str) -> &'static str {
+    if text.starts_with([' ', '\t', '\n', '\r']) || text.ends_with([' ', '\t', '\n', '\r']) {
+        " xml:space=\"preserve\""
+    } else {
+        ""
+    }
+}
+
 fn generate_shared_strings_xml(xml: &mut XmlBuffer, strings: &[&str]) {
     xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n",
     );
     for s in strings {
-        xml.push_fmt(format_args!("<si><t>{}</t></si>\n", escape_xml(s)));
+        xml.push_fmt(format_args!(
+            "<si><t{}>{}</t></si>\n",
+            text_space(s),
+            crate::xstring::Encoded(s)
+        ));
     }
     xml.push_str("</sst>");
 }
@@ -471,10 +488,11 @@ fn generate_sheet_xml(
                         ));
                     } else {
                         xml.push_fmt(format_args!(
-                            "<c r=\"{}\"{} t=\"inlineStr\"><is><t>{}</t></is></c>\n",
+                            "<c r=\"{}\"{} t=\"inlineStr\"><is><t{}>{}</t></is></c>\n",
                             ref_str,
                             s_attr,
-                            escape_xml(&cell.raw)
+                            text_space(&cell.raw),
+                            crate::xstring::Encoded(&cell.raw)
                         ));
                     }
                 }
@@ -2453,6 +2471,35 @@ mod tests {
             restored.sheet(1).unwrap().cell_value(0, 0),
             Some("=SUM('Annual Budget'!$B$3:B5)+LOG10(A1)".into())
         );
+    }
+
+    #[test]
+    fn cell_control_characters_and_literal_escapes_roundtrip() {
+        let mut workbook = Workbook::new();
+        let value = "before\u{c}after\r\n\t _x000C_ _x005F_ Å 😀 &";
+        workbook
+            .sheet_mut(0)
+            .unwrap()
+            .set_cell_value(0, 0, value.into());
+        let bytes = export_workbook(&workbook).unwrap();
+        let restored = crate::import::import_workbook(&bytes).unwrap();
+        assert_eq!(
+            restored.sheet(0).unwrap().cell_value(0, 0).as_deref(),
+            Some(value)
+        );
+    }
+
+    #[test]
+    fn invalid_xml_in_formula_is_rejected() {
+        let mut workbook = Workbook::new();
+        workbook
+            .sheet_mut(0)
+            .unwrap()
+            .set_cell_value(0, 0, "=A1\u{c}".into());
+        assert!(matches!(
+            export_workbook(&workbook),
+            Err(XlsxError::InvalidFormat(_))
+        ));
     }
 
     #[test]

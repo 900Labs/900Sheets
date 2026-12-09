@@ -39,6 +39,8 @@ Cross-sheet dependencies use stable sheet identities. After a source edit, the d
 
 Aggregates and other formula operations propagate the first underlying error in argument and range order. `IFERROR` can supply a fallback. `IFNA` replaces typed `#N/A` errors and preserves other entries in a range.
 
+`VLOOKUP` searches the first column of a rectangular range and `HLOOKUP` searches the first row. Both return a value at a one-based column or row index. `FALSE` or `0` selects the first exact match. `TRUE`, `1`, or an omitted match argument selects the greatest eligible key at or below the target, with ties going to the last match. Approximate matching skips blanks and reports `#VALUE!` if comparable keys descend. Numbers, text, and logical values are compared within their own types. Text comparisons are literal and use locale-independent Unicode lowercase ordering.
+
 Derived function text and `&` concatenation are limited to 1,048,576 UTF-8 bytes, with expanding operations checked before output allocation. Combinatorial iteration and DDB periods are limited to 10,000 work iterations, FACT inputs to 170, FACTDOUBLE to 300 and FIXED decimal places to 1,000. Normalized dates are limited to years 1900–9999 and serial values `0 <= n < 2,958,465` in the existing Gregorian model; Excel's fictitious 1900 leap day is not emulated. Invalid, non-finite and overflowing integer inputs return errors. `PERMUTATIONA(n,k)` returns `n^k` for the supported nonnegative truncated inputs; the historical `PERMUTA` name is retained as an alias.
 
 Named ranges remain interface bookmarks and are not formula identifiers. Imported functions outside the supported set may return a formula error. Structural row and column edits rewrite supported direct A1 references, including absolute markers; check complex imported formulas after a structural change.
@@ -97,6 +99,10 @@ The filesystem guarantees are covered on Unix and Windows code paths, but power-
 XLSX import limits each XML part to 25 MiB. The whole workbook is limited to 128 MiB of decompression work, 16,384 archive entries, 32,768 part lookups, 1,024 worksheets, and 64 MiB of imported cell and feature text. Repeated reads count toward the workbook limits.
 
 XLSX export applies the corresponding reopen limits before returning a file. If the export exceeds a limit, 900Sheets leaves the destination and current workbook intact.
+
+XLSX uses SpreadsheetML escapes to preserve cell text containing form feeds, carriage returns, or literal escape-looking text. If other workbook content contains a character that cannot be written in XML, export reports the error before changing the destination.
+
+Earlier 900Sheets XLSX exports could store text such as `_x000C_` as a bare escape. Import interprets bare escapes according to SpreadsheetML. To preserve the literal text in this case, export again from the original native workbook.
 
 The deterministic XLSX tests cover cached formula values, shared formulas, relationship-based worksheet ordering, multiple sheets, cross-sheet formula text, built-in and custom number formats, fonts, fills, alignment, wrapping, borders, formatted blank cells, shared strings, package relationships, supported validation records, supported conditional-formatting rules, and differential formatting. A generated workbook is also opened and re-saved by LibreOffice in CI.
 

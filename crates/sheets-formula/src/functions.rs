@@ -1,6 +1,7 @@
-use crate::ast::Expr;
+use crate::ast::{Expr, MAX_EXPANDED_REFERENCES};
 use crate::error::FormulaError;
 use crate::evaluator::{CellProvider, SimpleProvider, Value};
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 // Per-function bounds keep a small formula from exhausting a low-memory computer.
@@ -3702,109 +3703,157 @@ fn vlookup_fn(
     _: &mut HashSet<(u32, u32)>,
     exprs: &[&Expr],
 ) -> Value {
-    if args.len() < 3 {
-        return Value::Error(FormulaError::InvalidArguments(
-            "VLOOKUP requires 3 arguments".into(),
-        ));
-    }
-    let target = match args[0].as_string() {
-        Ok(s) => s,
-        Err(e) => return Value::Error(e),
-    };
-    let col_index = match args[2].as_number() {
-        Ok(n) if n.is_finite() && n >= 1.0 && n.fract() == 0.0 => n,
-        Ok(_) => {
-            return Value::Error(FormulaError::InvalidArguments(
-                "VLOOKUP: invalid column index".into(),
-            ))
-        }
-        Err(e) => return Value::Error(e),
-    };
-    let (width, height) = match exprs.get(1) {
-        Some(Expr::RangeRef {
-            start_col,
-            end_col,
-            start_row,
-            end_row,
-            ..
-        }) => {
-            match (
-                end_col
-                    .checked_sub(*start_col)
-                    .and_then(|n| n.checked_add(1)),
-                end_row
-                    .checked_sub(*start_row)
-                    .and_then(|n| n.checked_add(1)),
-            ) {
-                (Some(width), Some(height)) => (width as usize, height as usize),
-                _ => {
-                    return Value::Error(FormulaError::InvalidArguments(
-                        "VLOOKUP: invalid table range".into(),
-                    ))
-                }
-            }
-        }
-        _ => {
-            return Value::Error(FormulaError::InvalidArguments(
-                "VLOOKUP requires a rectangular range".into(),
-            ))
-        }
-    };
-    if col_index > width as f64 {
-        return Value::Error(FormulaError::RefError(
-            "VLOOKUP: column out of range".into(),
-        ));
-    }
-    let col_index = col_index as usize - 1;
-    let exact = if args.len() >= 4 {
-        match args[3].as_number() {
-            Ok(n) => n == 0.0,
-            Err(_) => false,
-        }
-    } else {
-        true
-    };
-    if let Value::Array(table) = &args[1] {
-        if width.checked_mul(height) != Some(table.len()) {
-            return Value::Error(FormulaError::InvalidArguments(
-                "VLOOKUP: invalid table shape".into(),
-            ));
-        }
-        for row in table.chunks(width) {
-            if let Some(first) = row.first() {
-                if let Ok(val) = first.as_string() {
-                    if exact && val == target {
-                        return row[col_index].clone();
-                    }
-                }
-            }
-        }
-    } else if let Value::Error(error) = &args[1] {
-        return Value::Error(error.clone());
-    } else {
-        return Value::Error(FormulaError::InvalidArguments(
-            "VLOOKUP: invalid table shape".into(),
-        ));
-    }
-    Value::Error(FormulaError::NotAvailable(
-        "VLOOKUP: value not found".into(),
-    ))
+    rectangular_lookup(args, exprs, false)
 }
 
 fn hlookup_fn(
     args: &[Value],
     _: &dyn CellProvider,
     _: &mut HashSet<(u32, u32)>,
-    _: &[&Expr],
+    exprs: &[&Expr],
 ) -> Value {
-    if args.len() < 3 {
-        return Value::Error(FormulaError::InvalidArguments(
-            "HLOOKUP requires 3 arguments".into(),
-        ));
+    rectangular_lookup(args, exprs, true)
+}
+
+fn rectangular_lookup(args: &[Value], exprs: &[&Expr], horizontal: bool) -> Value {
+    let (name, return_axis) = if horizontal {
+        ("HLOOKUP", "row")
+    } else {
+        ("VLOOKUP", "column")
+    };
+    let (target, table, index, mode) = match args {
+        [target, table, index] => (target, table, index, None),
+        [target, table, index, mode] => (target, table, index, Some(mode)),
+        _ => {
+            return Value::Error(FormulaError::InvalidArguments(format!(
+                "{name} requires 3 or 4 arguments"
+            )))
+        }
+    };
+    if let Some(error) = args.iter().find_map(|value| match value {
+        Value::Error(error) => Some(error),
+        _ => None,
+    }) {
+        return Value::Error(error.clone());
     }
-    Value::Error(FormulaError::NotAvailable(
-        "HLOOKUP: requires range reference".into(),
-    ))
+    let approximate = match mode {
+        None | Some(Value::Boolean(true) | Value::Number(1.0)) => true,
+        Some(Value::Boolean(false) | Value::Number(0.0)) => false,
+        Some(_) => {
+            return Value::Error(FormulaError::InvalidArguments(format!(
+                "{name}: match mode must be TRUE, FALSE, 1, or 0"
+            )))
+        }
+    };
+    if matches!(target, Value::Array(_)) || matches!(index, Value::Array(_)) {
+        return Value::Error(FormulaError::InvalidArguments(format!(
+            "{name}: lookup key and return index must be scalar"
+        )));
+    }
+    if matches!(target, Value::Number(n) if !n.is_finite()) {
+        return Value::Error(FormulaError::NumError("non-finite lookup key".into()));
+    }
+    let index = function_try!(index.as_number());
+    if !index.is_finite() || index < 1.0 || index.fract() != 0.0 {
+        return Value::Error(FormulaError::InvalidArguments(format!(
+            "{name}: invalid {return_axis} index"
+        )));
+    }
+
+    let (
+        Some(Expr::RangeRef {
+            start_col,
+            end_col,
+            start_row,
+            end_row,
+            ..
+        }),
+        Value::Array(table),
+    ) = (exprs.get(1), table)
+    else {
+        return Value::Error(FormulaError::InvalidArguments(format!(
+            "{name} requires a rectangular range"
+        )));
+    };
+    let width = end_col
+        .checked_sub(*start_col)
+        .and_then(|n| n.checked_add(1));
+    let height = end_row
+        .checked_sub(*start_row)
+        .and_then(|n| n.checked_add(1));
+    let (Some(width), Some(height)) = (width, height) else {
+        return Value::Error(FormulaError::InvalidArguments(format!(
+            "{name}: invalid table shape"
+        )));
+    };
+    let (width, height) = (width as usize, height as usize);
+    if table.len() > MAX_EXPANDED_REFERENCES || width.checked_mul(height) != Some(table.len()) {
+        return Value::Error(FormulaError::InvalidArguments(format!(
+            "{name}: invalid table shape"
+        )));
+    }
+    // The evaluator flattens ranges in row-major order.
+    let (key_count, key_stride, return_count, return_stride) = if horizontal {
+        (width, 1, height, width)
+    } else {
+        (height, width, width, 1)
+    };
+    if index > return_count as f64 {
+        return Value::Error(FormulaError::RefError(format!(
+            "{name}: {return_axis} out of range"
+        )));
+    }
+    let return_offset = (index as usize - 1) * return_stride;
+
+    let mut previous_key = None;
+    let mut best_index = None;
+    for key_index in (0..key_count * key_stride).step_by(key_stride) {
+        let key = &table[key_index];
+        let Some(order) = lookup_key_order(key, target) else {
+            continue;
+        };
+        if !approximate {
+            if order == Ordering::Equal {
+                return table[key_index + return_offset].clone();
+            }
+            continue;
+        }
+        if matches!(key, Value::Empty) {
+            continue;
+        }
+        if previous_key.and_then(|previous| lookup_key_order(previous, key))
+            == Some(Ordering::Greater)
+        {
+            return Value::Error(FormulaError::ValueError(format!(
+                "{name}: approximate lookup keys must be sorted in ascending order"
+            )));
+        }
+        // Keep the last eligible key so that approximate matches use the upper duplicate boundary.
+        previous_key = Some(key);
+        if order != Ordering::Greater {
+            best_index = Some(key_index);
+        }
+    }
+    match best_index {
+        Some(key_index) => table[key_index + return_offset].clone(),
+        None => Value::Error(FormulaError::NotAvailable(format!(
+            "{name}: value not found"
+        ))),
+    }
+}
+
+fn lookup_key_order(left: &Value, right: &Value) -> Option<Ordering> {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) if a.is_finite() && b.is_finite() => a.partial_cmp(b),
+        (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
+        (Value::String(a), Value::String(b)) => Some(
+            a.chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b.chars().flat_map(char::to_lowercase)),
+        ),
+        (Value::Empty, Value::Empty) => Some(Ordering::Equal),
+        _ => None,
+    }
 }
 
 fn index_fn(
@@ -4539,6 +4588,128 @@ mod tests {
             eval("VLOOKUP(\"apple\",A1,1,FALSE)", &provider),
             Value::Error(FormulaError::InvalidArguments(_))
         ));
+    }
+
+    #[test]
+    fn rectangular_lookups_honor_mode_and_duplicate_boundaries() {
+        let mut provider = SimpleProvider::new();
+        let keys = [2.0, 4.0, 4.0, 8.0];
+        for (i, key) in keys.into_iter().enumerate() {
+            let i = i as u32;
+            provider.set_number(i, 0, key);
+            provider.set_number(i, 1, (i + 1) as f64);
+            provider.set_on_sheet("Stock List", 1, i + 2, Value::Number(key));
+            provider.set_on_sheet("Stock List", 3, i + 2, Value::Number((i + 1) as f64));
+        }
+        let cases = [
+            ("VLOOKUP(4,A1:B4,2,FALSE)", 2.0),
+            ("VLOOKUP(4,A1:B4,2,TRUE)", 3.0),
+            ("VLOOKUP(7,A1:B4,2,1)", 3.0),
+            ("VLOOKUP(9,A1:B4,2)", 4.0),
+            ("HLOOKUP(4,'Stock List'!C2:F4,3,0)", 2.0),
+            ("HLOOKUP(4,'Stock List'!C2:F4,3,1)", 3.0),
+            ("HLOOKUP(7,'Stock List'!C2:F4,3)", 3.0),
+            ("HLOOKUP(9,'Stock List'!C2:F4,3,TRUE)", 4.0),
+            ("HLOOKUP(4,'Stock List'!C2:F4,1,FALSE)", 4.0),
+        ];
+        for (formula, expected) in cases {
+            assert_eq!(
+                eval(formula, &provider),
+                Value::Number(expected),
+                "{formula}"
+            );
+        }
+        for formula in [
+            "VLOOKUP(1,A1:B4,2)",
+            "HLOOKUP(1,'Stock List'!C2:F4,3)",
+            "HLOOKUP(3,'Stock List'!C2:F4,3,FALSE)",
+        ] {
+            assert!(
+                matches!(
+                    eval(formula, &provider),
+                    Value::Error(FormulaError::NotAvailable(_))
+                ),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn rectangular_lookups_handle_typed_keys_text_and_blanks() {
+        let mut provider = SimpleProvider::new();
+        provider.set_number(0, 0, 1.0);
+        provider.set_string(0, 1, "1");
+        provider.set(0, 2, Value::Boolean(true));
+        provider.set_string(0, 4, "Éclair");
+        provider.set_string(0, 5, "Lime");
+        provider.set_string(1, 0, "number");
+        provider.set_string(1, 1, "text");
+        provider.set_string(1, 2, "logical");
+        provider.set_string(1, 3, "blank");
+        provider.set_string(1, 4, "accented");
+        for (formula, expected) in [
+            ("HLOOKUP(1,A1:F2,2,0)", "number"),
+            (r#"HLOOKUP("1",A1:F2,2,0)"#, "text"),
+            ("HLOOKUP(TRUE,A1:F2,2,TRUE)", "logical"),
+            ("HLOOKUP(G1,A1:F2,2,0)", "blank"),
+            (r#"HLOOKUP("éCLAIR",A1:F2,2,0)"#, "accented"),
+        ] {
+            assert_eq!(eval(formula, &provider), Value::String(expected.into()));
+        }
+        assert_eq!(
+            eval(r#"HLOOKUP("LIME",A1:F2,2,0)"#, &provider),
+            Value::Empty
+        );
+        for formula in ["HLOOKUP(G1,A1:F2,2)", r#"HLOOKUP("É*",A1:F2,2,0)"#] {
+            assert!(matches!(
+                eval(formula, &provider),
+                Value::Error(FormulaError::NotAvailable(_))
+            ));
+        }
+        provider.set_string(0, 4, "Kiwi");
+        provider.set_string(1, 4, "fruit");
+        assert_eq!(
+            eval(r#"HLOOKUP("LiChEe",F2:D1,2)"#, &provider),
+            Value::String("fruit".into())
+        );
+    }
+
+    #[test]
+    fn rectangular_lookups_reject_invalid_modes_dimensions_and_unsorted_keys() {
+        let mut provider = SimpleProvider::new();
+        for (i, key) in [2.0, 8.0, 4.0].into_iter().enumerate() {
+            provider.set_number(0, i as u32, key);
+            provider.set_number(i as u32, 0, key);
+        }
+        for name in ["HLOOKUP", "VLOOKUP"] {
+            for (arguments, error) in [
+                ("2,A1:C3,1", "#VALUE!"),
+                ("2,A1:C3,0,FALSE", "#VALUE!"),
+                ("2,A1:C3,1.5,FALSE", "#VALUE!"),
+                (r#"2,A1:C3,"inf",FALSE"#, "#VALUE!"),
+                ("2,A1:C3,4,FALSE", "#REF!"),
+                ("2,A1,1,FALSE", "#VALUE!"),
+                ("2,A1:C3,1,2", "#VALUE!"),
+                (r#"2,A1:C3,1,"TRUE""#, "#VALUE!"),
+                ("2,A1:C3,1,FALSE,TRUE", "#VALUE!"),
+                ("2,A1:A100001,1,FALSE", "#REF!"),
+                ("2,Missing!A1:C3,1,FALSE", "#REF!"),
+                ("2,A1:C3,1,1/0", "#DIV/0!"),
+            ] {
+                let formula = format!("{name}({arguments})");
+                let result = eval(&formula, &provider).to_display();
+                assert!(result.starts_with(error), "{formula}: {result}");
+            }
+            assert_eq!(
+                eval(&format!("{name}(4,A1:C3,1,FALSE)"), &provider),
+                Value::Number(4.0)
+            );
+        }
+        provider.set(1, 1, Value::Error(FormulaError::DivisionByZero));
+        assert_eq!(
+            eval("HLOOKUP(2,A1:C3,1,FALSE)", &provider),
+            Value::Error(FormulaError::DivisionByZero)
+        );
     }
 
     #[test]
