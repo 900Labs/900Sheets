@@ -15,14 +15,18 @@ fn escape_at(bytes: &[u8]) -> Option<u16> {
     u16::from_str_radix(digits, 16).ok()
 }
 
-/// A literal `_xHHHH` prefix must be escaped even without a trailing `_`:
-/// if the next character is itself encoded as `_xHHHH_`, its leading `_`
-/// would otherwise complete an escape across the literal/encoded boundary.
-fn escape_prefix_at(bytes: &[u8]) -> bool {
-    bytes.len() >= 6
+/// An underscore can complete an escape in the source text or be introduced
+/// by encoding the next character.
+fn literal_prefix_would_be_escape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 7
         && bytes[0] == b'_'
         && bytes[1] == b'x'
         && bytes[2..6].iter().all(|b| b.is_ascii_hexdigit())
+        && text[6..]
+            .chars()
+            .next()
+            .is_some_and(|next| next == '_' || next == '\r' || !xml_char(next))
 }
 
 pub(crate) struct Encoded<'a>(pub &'a str);
@@ -33,7 +37,7 @@ impl std::fmt::Display for Encoded<'_> {
         let mut start = 0;
         for (i, c) in text.char_indices() {
             let entity = match c {
-                '_' if escape_prefix_at(&text.as_bytes()[i..]) => Some("_x005F_"),
+                '_' if literal_prefix_would_be_escape(&text[i..]) => Some("_x005F_"),
                 '&' => Some("&amp;"),
                 '<' => Some("&lt;"),
                 '>' => Some("&gt;"),
@@ -56,10 +60,25 @@ impl std::fmt::Display for Encoded<'_> {
 }
 
 pub(crate) fn decode(text: &str) -> String {
+    decode_with_calc_recovery(text, || false)
+}
+
+/// Calc can introduce an overlap when it escapes an XML-invalid character
+/// immediately after a literal `_xHHHH` prefix. Only consider that overlap
+/// when the first token could not have been emitted as a Calc escape.
+pub(crate) fn decode_with_calc_recovery(text: &str, mut is_calc: impl FnMut() -> bool) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < text.len() {
         if let Some(value) = escape_at(&text.as_bytes()[i..]) {
+            if let Some(control) = calc_overlapping_control(value, &text.as_bytes()[i + 6..]) {
+                if is_calc() {
+                    out.push_str(&text[i..i + 6]);
+                    out.push(control);
+                    i += 13;
+                    continue;
+                }
+            }
             if (0xD800..=0xDBFF).contains(&value) {
                 if let Some(low) = escape_at(&text.as_bytes()[i + 7..]) {
                     if (0xDC00..=0xDFFF).contains(&low) {
@@ -81,6 +100,20 @@ pub(crate) fn decode(text: &str) -> String {
         i += c.len_utf8();
     }
     out
+}
+
+fn calc_overlapping_control(first: u16, overlap: &[u8]) -> Option<char> {
+    // Restrict recovery to graphic ASCII, excluding underscore. Calc treats
+    // _x0020_ specially and also uses _x005F_ to protect literal escapes.
+    if !matches!(first, 0x21..=0x5E | 0x60..=0x7E) {
+        return None;
+    }
+    let control = char::from_u32(u32::from(escape_at(overlap)?))?;
+    // Its serializer uses lowercase hexadecimal for XML-invalid characters.
+    if xml_char(control) || overlap[2..6].iter().any(u8::is_ascii_uppercase) {
+        return None;
+    }
+    Some(control)
 }
 
 #[cfg(test)]
@@ -108,6 +141,40 @@ mod tests {
                 decode(&Encoded(value).to_string()),
                 value,
                 "value {value:?}"
+            );
+        }
+        for value in ["_x0041", "_x0041 north", "_x0041Å"] {
+            assert_eq!(Encoded(value).to_string(), value);
+        }
+    }
+
+    #[test]
+    fn calc_recovery_only_decodes_the_emitted_invalid_character_in_a_known_overlap() {
+        for (encoded, expected) in [
+            ("_x0041_x000c_", "_x0041\u{c}"),
+            ("_x0042_x0000_", "_x0042\0"),
+            ("_x007e_xffff_", "_x007e\u{ffff}"),
+            ("_x0041_x000c__x0042_x001f_", "_x0041\u{c}_x0042\u{1f}"),
+        ] {
+            assert_eq!(decode_with_calc_recovery(encoded, || true), expected);
+        }
+        for encoded in [
+            "_x0041_",             // ordinary escape
+            "_x0041_x000C_",       // non-Calc hexadecimal
+            "_x0041_x000d_",       // Calc emits CR as an XML reference
+            "_x0041__x000c_",      // two non-overlapping escapes
+            "_x005F_x0041_x000c_", // explicit literal underscore escape
+            "_x005F_x000c_",       // ambiguous protection / literal prefix
+            "_x0008_x000c_",       // ambiguous invalid control / literal prefix
+            "_x0020_x000c_",       // Calc treats space as a special case
+            "_xD83D__xDE00_",      // valid surrogate pair
+            "_xD800_x000c_",       // malformed high surrogate
+            "_xDC00_x000c_",       // malformed low surrogate
+        ] {
+            assert_eq!(
+                decode_with_calc_recovery(encoded, || true),
+                decode(encoded),
+                "{encoded}"
             );
         }
     }

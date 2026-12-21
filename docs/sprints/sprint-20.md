@@ -7,7 +7,8 @@ Keep XLSX exports readable after users paste text with control characters, then 
 ## Delivered
 
 - [x] Preserve form feeds, carriage returns, and literal escape markers in XLSX cell text using SpreadsheetML escaping.
-- [x] Escape literal `_xHHHH` prefixes so an immediately following encoded character cannot complete a new SpreadsheetML escape.
+- [x] Escape literal `_xHHHH` prefixes when the next character would complete a new SpreadsheetML escape.
+- [x] Recover identifiable overlaps introduced when LibreOffice Calc re-saves plain shared strings.
 - [x] Reject XML-invalid workbook content outside the supported cell text encoding before replacing the export destination.
 - [x] Support exact and sorted approximate matching in `HLOOKUP` and `VLOOKUP`, with one-based return indices and clear errors for invalid inputs.
 - [x] Update the formula picker, user guide, and compatibility documentation.
@@ -28,7 +29,10 @@ Focused checks passed all 57 XLSX unit tests, the LibreOffice integration test, 
 
 The full local gate passed with 604 Rust tests, 34 frontend unit tests, and 55 Chromium tests.
 
-Follow-up verification on 2026-12-09 added `literal_escape_prefix_adjacent_to_encoded_characters_roundtrips`, which asserts the exact cell string after public export and reopen for carriage return, form feed, NUL, and adjacent literal escape-shaped text. `cargo test --locked -p sheets-xlsx` passed 59 unit tests. The LibreOffice integration fixture now includes `_x0041\u{c} _x0041\r _x000C_`, but `soffice` was not installed on the verification host, so the external LibreOffice and Excel checks were not re-run locally and remain for CI or manual verification.
+Follow-up tests verify the exact cell text after export and reopen for carriage returns, form feeds, NUL, and adjacent escape-looking strings. The external fixture covers text that LibreOffice imports correctly and then re-encodes with overlapping escapes when it saves the file. The importer recovers the identifiable form in plain shared strings with LibreOffice producer metadata. Standard decoding continues to apply where the saved string could represent more than one original value. [LibreOffice serializer](https://github.com/LibreOffice/core/blob/2c87e51eeaa2b413ff4ae097b2705eea1995d8e5/sax/source/tools/fastserializer.cxx#L215-L272)
+
+On 2026-12-21, LibreOfficeDev 26.8.0.0.alpha0 opened and re-saved the updated fixture on macOS, and 900Sheets recovered the exact cell text on reimport.
+The full quality gate passed with 61 XLSX unit tests, the LibreOffice integration test, 34 frontend unit tests, and 55 Chromium tests.
 
 ## Carry-over
 
