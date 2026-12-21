@@ -2490,6 +2490,34 @@ mod tests {
     }
 
     #[test]
+    fn literal_escape_prefix_adjacent_to_encoded_characters_roundtrips() {
+        let cases = [
+            "_x0041\u{c}",
+            "_x0041\r",
+            "_x0041\0",
+            "_x0041\u{c}_x000C_",
+            "_x0041\r_x0041",
+            "prefix _x005F\u{c} suffix",
+            "_x000C_ _x005F_",
+            "before\u{c}after\r\n\t _x000C_ _x005F_ Å 😀 &",
+        ];
+        for value in cases {
+            let mut workbook = Workbook::new();
+            workbook
+                .sheet_mut(0)
+                .unwrap()
+                .set_cell_value(0, 0, value.into());
+            let bytes = export_workbook(&workbook).unwrap();
+            let restored = crate::import::import_workbook(&bytes).unwrap();
+            assert_eq!(
+                restored.sheet(0).unwrap().cell_value(0, 0).as_deref(),
+                Some(value),
+                "case {value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_xml_in_formula_is_rejected() {
         let mut workbook = Workbook::new();
         workbook

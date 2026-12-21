@@ -30,7 +30,7 @@ This matrix ties public compatibility claims to deterministic tests. Existing v0
 | Area | Result | Test or fixture ID | What it proves |
 | --- | --- | --- | --- |
 | XLSX basic import and export | Pass | `export::tests::test_export_import_roundtrip`, `import::tests::test_import_minimal_xlsx` | Supported cells and workbook packages can be exported and reopened. |
-| XLSX cell text escaping | Pass locally | `cell_control_characters_and_literal_escapes_roundtrip`, `inline_runs_decode_independently_and_charge_decoded_bytes`, `invalid_xml_in_formula_is_rejected` | Form feeds and literal escape markers survive export and import. Rich-text runs decode separately, and XML-invalid formula text blocks export. |
+| XLSX cell text escaping | Pass locally | `cell_control_characters_and_literal_escapes_roundtrip`, `literal_escape_prefix_adjacent_to_encoded_characters_roundtrips`, `inline_runs_decode_independently_and_charge_decoded_bytes`, `invalid_xml_in_formula_is_rejected` | Form feeds, carriage returns, NUL, literal escape markers, and `_xHHHH` prefixes adjacent to encoded characters survive export and import. Rich-text runs decode separately, and XML-invalid formula text blocks export. |
 | XLSX formulas with cached values | Pass | `import::tests::test_formula_with_cached_value_preserves_formula` | Formula text is retained when Excel-style cached values are present. |
 | XLSX shared formulas | Pass | `import::tests::test_shared_formula_followers_are_expanded` | Shared-formula followers are expanded from their master record. |
 | XLSX sheet ordering | Pass | `import::tests::test_sheet_relationship_ids_control_worksheet_mapping` | Workbook relationship IDs, not archive order, select worksheet parts. |

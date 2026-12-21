@@ -15,6 +15,16 @@ fn escape_at(bytes: &[u8]) -> Option<u16> {
     u16::from_str_radix(digits, 16).ok()
 }
 
+/// A literal `_xHHHH` prefix must be escaped even without a trailing `_`:
+/// if the next character is itself encoded as `_xHHHH_`, its leading `_`
+/// would otherwise complete an escape across the literal/encoded boundary.
+fn escape_prefix_at(bytes: &[u8]) -> bool {
+    bytes.len() >= 6
+        && bytes[0] == b'_'
+        && bytes[1] == b'x'
+        && bytes[2..6].iter().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) struct Encoded<'a>(pub &'a str);
 
 impl std::fmt::Display for Encoded<'_> {
@@ -23,7 +33,7 @@ impl std::fmt::Display for Encoded<'_> {
         let mut start = 0;
         for (i, c) in text.char_indices() {
             let entity = match c {
-                '_' if escape_at(&text.as_bytes()[i..]).is_some() => Some("_x005F_"),
+                '_' if escape_prefix_at(&text.as_bytes()[i..]) => Some("_x005F_"),
                 '&' => Some("&amp;"),
                 '<' => Some("&lt;"),
                 '>' => Some("&gt;"),
@@ -82,5 +92,23 @@ mod tests {
         assert_eq!(decode(&Encoded(s).to_string()), s);
         assert_eq!(decode("_xD83D__xDE00_"), "😀");
         assert_eq!(decode("_xD800_"), "_xD800_");
+    }
+
+    #[test]
+    fn literal_escape_prefix_before_encoded_character_round_trips() {
+        for value in [
+            "_x0041\u{c}",
+            "_x0041\r",
+            "_x0041\0",
+            "_x0041\u{c}_x000C_",
+            "_x0041\r_x0041",
+            "_x005F\u{c}",
+        ] {
+            assert_eq!(
+                decode(&Encoded(value).to_string()),
+                value,
+                "value {value:?}"
+            );
+        }
     }
 }

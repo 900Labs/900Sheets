@@ -7,6 +7,7 @@ Keep XLSX exports readable after users paste text with control characters, then 
 ## Delivered
 
 - [x] Preserve form feeds, carriage returns, and literal escape markers in XLSX cell text using SpreadsheetML escaping.
+- [x] Escape literal `_xHHHH` prefixes so an immediately following encoded character cannot complete a new SpreadsheetML escape.
 - [x] Reject XML-invalid workbook content outside the supported cell text encoding before replacing the export destination.
 - [x] Support exact and sorted approximate matching in `HLOOKUP` and `VLOOKUP`, with one-based return indices and clear errors for invalid inputs.
 - [x] Update the formula picker, user guide, and compatibility documentation.
@@ -26,6 +27,8 @@ LibreOffice also produced the expected results for six synthetic `HLOOKUP` and `
 Focused checks passed all 57 XLSX unit tests, the LibreOffice integration test, and all 137 formula tests.
 
 The full local gate passed with 604 Rust tests, 34 frontend unit tests, and 55 Chromium tests.
+
+Follow-up verification on 2026-12-09 added `literal_escape_prefix_adjacent_to_encoded_characters_roundtrips`, which asserts the exact cell string after public export and reopen for carriage return, form feed, NUL, and adjacent literal escape-shaped text. `cargo test --locked -p sheets-xlsx` passed 59 unit tests. The LibreOffice integration fixture now includes `_x0041\u{c} _x0041\r _x000C_`, but `soffice` was not installed on the verification host, so the external LibreOffice and Excel checks were not re-run locally and remain for CI or manual verification.
 
 ## Carry-over
 

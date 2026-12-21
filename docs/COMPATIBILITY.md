@@ -100,7 +100,7 @@ XLSX import limits each XML part to 25 MiB. The whole workbook is limited to 128
 
 XLSX export applies the corresponding reopen limits before returning a file. If the export exceeds a limit, 900Sheets leaves the destination and current workbook intact.
 
-XLSX uses SpreadsheetML escapes to preserve cell text containing form feeds, carriage returns, or literal escape-looking text. If other workbook content contains a character that cannot be written in XML, export reports the error before changing the destination.
+XLSX uses SpreadsheetML escapes to preserve cell text containing form feeds, carriage returns, NUL and other control characters, and literal escape-looking text, including literal `_xHHHH` prefixes immediately followed by encoded characters. If other workbook content contains a character that cannot be written in XML, export reports the error before changing the destination.
 
 Earlier 900Sheets XLSX exports could store text such as `_x000C_` as a bare escape. Import interprets bare escapes according to SpreadsheetML. To preserve the literal text in this case, export again from the original native workbook.
 
