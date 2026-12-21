@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sheets_core::sheet::Sheet;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,6 +102,8 @@ pub enum PivotError {
     TooManyFields(usize, usize),
     #[error("Pivot computation would scan {0} value cells; maximum is {1}")]
     ComputationTooLarge(u64, u64),
+    #[error("Pivot filter work is {0}; maximum is {1}")]
+    FilterTooLarge(u64, u64),
     #[error("Pivot result would contain {0} cells; maximum is {1}")]
     OutputTooLarge(u64, u64),
 }
@@ -122,20 +124,18 @@ fn extract_cell_number(sheet: &Sheet, row: u32, col: u32) -> Option<f64> {
     sheet.cell(row, col).and_then(|c| c.as_number())
 }
 
-fn passes_filter(
-    sheet: &Sheet,
-    row: u32,
-    filter: &Option<PivotField>,
-    filter_values: &[String],
-) -> bool {
-    if let Some(f) = filter {
-        if filter_values.is_empty() {
-            return true;
-        }
-        let val = extract_cell_text(sheet, row, f.column);
-        return filter_values.iter().any(|fv| fv == &val);
+fn filter_cell_text(sheet: &Sheet, row: u32, column: u32) -> &str {
+    sheet
+        .cell(row, column)
+        .filter(|cell| !cell.is_empty())
+        .map_or("", |cell| cell.raw.as_str())
+}
+
+fn passes_filter(sheet: &Sheet, row: u32, filter: Option<(u32, &HashSet<&str>)>) -> bool {
+    match filter {
+        Some((column, values)) => values.contains(filter_cell_text(sheet, row, column)),
+        None => true,
     }
-    true
 }
 
 fn aggregate(values: &[f64], agg: &Aggregation) -> f64 {
@@ -235,6 +235,32 @@ pub fn validate_pivot_config(sheet: &Sheet, config: &PivotConfig) -> Result<(), 
             MAX_PIVOT_COMPUTATION_VALUES,
         ));
     }
+    if let Some(field) = config
+        .filter_field
+        .as_ref()
+        .filter(|_| !config.filter_values.is_empty())
+    {
+        // Include entry count, setup bytes, row lookups, and source bytes hashed.
+        let mut work = data_rows;
+        for value in &config.filter_values {
+            work = work.saturating_add(1).saturating_add(value.len() as u64);
+            if work > MAX_PIVOT_COMPUTATION_VALUES {
+                return Err(PivotError::FilterTooLarge(
+                    work,
+                    MAX_PIVOT_COMPUTATION_VALUES,
+                ));
+            }
+        }
+        for row in (config.header_row + 1)..=end_row {
+            work = work.saturating_add(filter_cell_text(sheet, row, field.column).len() as u64);
+            if work > MAX_PIVOT_COMPUTATION_VALUES {
+                return Err(PivotError::FilterTooLarge(
+                    work,
+                    MAX_PIVOT_COMPUTATION_VALUES,
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -270,6 +296,17 @@ pub fn build_pivot(sheet: &Sheet, config: &PivotConfig) -> Result<PivotResult, P
         .checked_add(1)
         .ok_or_else(|| PivotError::InvalidRange("header row overflowed".into()))?;
 
+    let filter_values: HashSet<&str> = if config.filter_field.is_some() {
+        config.filter_values.iter().map(String::as_str).collect()
+    } else {
+        HashSet::new()
+    };
+    let filter = config
+        .filter_field
+        .as_ref()
+        .filter(|_| !filter_values.is_empty())
+        .map(|field| (field.column, &filter_values));
+
     let mut row_keys: Vec<RowData> = Vec::new();
     let mut row_key_index: HashMap<RowData, usize> = HashMap::new();
     let mut col_keys: Vec<RowData> = Vec::new();
@@ -278,7 +315,7 @@ pub fn build_pivot(sheet: &Sheet, config: &PivotConfig) -> Result<PivotResult, P
     let mut buckets: HashMap<(usize, usize), Vec<Vec<f64>>> = HashMap::new();
 
     for row in data_start_row..=end_row {
-        if !passes_filter(sheet, row, &config.filter_field, &config.filter_values) {
+        if !passes_filter(sheet, row, filter) {
             continue;
         }
 
@@ -675,7 +712,7 @@ mod tests {
                 column: 1,
                 label: "Product".into(),
             }),
-            filter_values: vec!["Widget".into()],
+            filter_values: vec!["Widget".into(), "Widget".into(), "gadget".into()],
         };
 
         let result = build_pivot(&sheet, &config).unwrap();
@@ -869,6 +906,42 @@ mod tests {
                 1_199_994,
                 MAX_PIVOT_COMPUTATION_VALUES
             ))
+        ));
+    }
+
+    #[test]
+    fn active_filter_setup_obeys_work_budget() {
+        let sheet = Sheet::new("Sales");
+        let mut config = base_config();
+        config.filter_field = Some(PivotField {
+            column: 0,
+            label: "Region".into(),
+        });
+        config.filter_values = vec!["x".repeat(MAX_PIVOT_COMPUTATION_VALUES as usize)];
+        assert!(matches!(
+            build_pivot(&sheet, &config),
+            Err(PivotError::FilterTooLarge(_, MAX_PIVOT_COMPUTATION_VALUES))
+        ));
+        config.filter_field = None;
+        assert!(!matches!(
+            build_pivot(&sheet, &config),
+            Err(PivotError::FilterTooLarge(_, _))
+        ));
+    }
+
+    #[test]
+    fn active_filter_source_bytes_obey_work_budget() {
+        let mut sheet = Sheet::new("Sales");
+        sheet.set_cell_value(1, 0, "x".repeat(MAX_PIVOT_COMPUTATION_VALUES as usize));
+        let mut config = base_config();
+        config.filter_field = Some(PivotField {
+            column: 0,
+            label: "Region".into(),
+        });
+        config.filter_values = vec!["x".into()];
+        assert!(matches!(
+            build_pivot(&sheet, &config),
+            Err(PivotError::FilterTooLarge(_, MAX_PIVOT_COMPUTATION_VALUES))
         ));
     }
 

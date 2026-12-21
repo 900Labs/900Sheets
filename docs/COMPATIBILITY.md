@@ -136,7 +136,7 @@ Chart creation and saved-preview regeneration are limited to 10,000 rows, 32 ser
 
 Chart previews replace characters that SVG cannot represent. The original workbook cells and chart settings retain their text.
 
-Pivot creation validates the selected range, header row, and field columns before scanning data. A pivot configuration is limited to 64 fields and 1,000,000 value lookups, and projected pivot results above 200,000 sheet cells, including headers and totals, are rejected before allocation or pivot-sheet creation.
+Pivot creation validates the selected range, header row, and field columns before scanning data. A pivot configuration is limited to 64 fields and 1,000,000 value lookups. Active filters have a separate limit of 1,000,000 units of work, counting filter entries, row lookups, and UTF-8 bytes in the filter values and selected filter column. Pivot results above 200,000 sheet cells, including headers and totals, are rejected before allocation or pivot-sheet creation.
 
 ## Interface language and accessibility
 
