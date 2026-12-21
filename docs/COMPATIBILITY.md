@@ -126,7 +126,7 @@ There is no automated Microsoft Excel desktop runner in v0.5.0. Deterministic OO
 
 The workbook engine and virtualized desktop grid accept 1,000,000 rows and 16,384 columns, from `A1` through `XFD1000000`. Only a bounded viewport window is rendered at once. **Go To** accepts one cell or one normalized range inside those bounds. Frozen panes are limited to the first 20 rows and first 20 columns.
 
-Operations that must enumerate every coordinate in a selection are limited to 200,000 cells. This applies to range formatting, copy or cut, paste, sort, chart and pivot input, filters, duplicate removal, validation, conditional formatting, and range locks. Sort checks the selection area, including blanks, before the backend allocates sort rows and cells. Sparse deletion is limited to 200,000 populated cells.
+Operations that must enumerate every coordinate in a selection are limited to 200,000 cells. This applies to range formatting, copy or cut, paste, sort, chart and pivot input, filters, duplicate removal, validation, conditional formatting, and range locks. The Rust lock and unlock commands enforce the same grid bounds, ordering, and 200,000-cell limit as the UI. Sort checks the selection area, including blanks, before the backend allocates sort rows and cells. Sparse deletion is limited to 200,000 populated cells.
 
 CSV, JSON, and print output reject dense areas above 5,000,000 cells. Before export, preflight reports the estimated dense work and warns when it reaches 1,000,000 cells. This prevents a sparse high-coordinate cell from causing an unexpectedly large export. XLSX stays sparse, so its preflight reports stored cell and format coordinates instead of applying the dense-grid limit.
 

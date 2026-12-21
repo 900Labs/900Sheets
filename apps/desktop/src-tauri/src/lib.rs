@@ -4111,10 +4111,38 @@ fn lock_cell_range(
     locked: bool,
     state: State<AppState>,
 ) -> Result<(), String> {
-    with_pending_mutation(state.inner(), |pending| {
+    lock_cell_range_inner(
+        state.inner(),
+        sheet_id,
+        start_row,
+        start_col,
+        end_row,
+        end_col,
+        locked,
+    )
+}
+
+fn lock_cell_range_inner(
+    state: &AppState,
+    sheet_id: u32,
+    start_row: u32,
+    start_col: u32,
+    end_row: u32,
+    end_col: u32,
+    locked: bool,
+) -> Result<(), String> {
+    with_pending_mutation(state, |pending| {
         let sheet_count = pending.workbook.sheet_count();
         if sheet_id as usize >= sheet_count {
             return Err(format!("Sheet {} not found", sheet_id));
+        }
+        let operation = if locked { "Lock range" } else { "Unlock range" };
+        {
+            let sheet = pending
+                .workbook
+                .sheet(sheet_id as usize)
+                .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
+            bounded_range_cells(sheet, (start_row, start_col, end_row, end_col), operation)?;
         }
         while pending.cell_locks.len() < sheet_count {
             pending.cell_locks.push(CellLockManager::new());
@@ -6732,6 +6760,88 @@ mod tests {
         assert!(write_atomic(&store.path(id).unwrap(), b"replacement").is_err());
         assert_eq!(std::fs::read_to_string(outside).unwrap(), "outside");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn lock_range_rejects_invalid_and_oversized_selections_and_preserves_overrides() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        lock_cell_range_inner(&state, 0, 0, 0, 0, 0, false).unwrap();
+        let overrides = |state: &AppState| {
+            with_pending_mutation(state, |pending| {
+                Ok(pending
+                    .cell_locks
+                    .first()
+                    .map(|manager| {
+                        let mut entries: Vec<_> = manager.iter_overrides().collect();
+                        entries.sort_unstable_by_key(|(coordinate, _)| *coordinate);
+                        entries
+                    })
+                    .unwrap_or_default())
+            })
+            .unwrap()
+        };
+        let before = overrides(&state);
+        assert_eq!(before, vec![((0, 0), false)]);
+
+        for locked in [true, false] {
+            let label = if locked { "Lock range" } else { "Unlock range" };
+            for (start_row, start_col, end_row, end_col) in [
+                (1, 0, 0, 0),
+                (0, 1, 0, 0),
+                (0, 0, 1_000_000, 0),
+                (0, 0, 0, 16_384),
+                (0, 0, u32::MAX, u32::MAX),
+                (0, 0, 400, 499),
+            ] {
+                let error = lock_cell_range_inner(
+                    &state, 0, start_row, start_col, end_row, end_col, locked,
+                )
+                .unwrap_err();
+                assert!(error.contains(label), "{error}");
+            }
+        }
+        assert_eq!(overrides(&state), before);
+
+        lock_cell_range_inner(&state, 0, 0, 0, 399, 499, false).unwrap();
+        let count = with_pending_mutation(&state, |pending| {
+            Ok(pending
+                .cell_locks
+                .first()
+                .map(|manager| manager.iter_overrides().count())
+                .unwrap_or(0))
+        })
+        .unwrap();
+        assert_eq!(count, 200_000);
+        abort_transaction(&state).unwrap();
+    }
+
+    #[test]
+    fn lock_range_success_persists_through_transaction_and_undo() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        lock_cell_range_inner(&state, 0, 0, 0, 1, 1, false).unwrap();
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(!state.cell_locks.lock().unwrap()[0].is_locked(0, 0));
+        assert!(!state.cell_locks.lock().unwrap()[0].is_locked(1, 1));
+        assert_eq!(state.history.lock().unwrap().undo.len(), 1);
+
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        lock_cell_range_inner(&state, 0, 0, 0, 0, 0, true).unwrap();
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(state.cell_locks.lock().unwrap()[0].is_locked(0, 0));
+        assert_eq!(state.history.lock().unwrap().undo.len(), 2);
+
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(lock_cell_range_inner(&state, 0, 0, 0, 400, 499, true).is_err());
+        abort_transaction(&state).unwrap();
+        assert!(state.cell_locks.lock().unwrap()[0].is_locked(0, 0));
+
+        restore_history_transaction(&state, &comments, false).unwrap();
+        assert!(!state.cell_locks.lock().unwrap()[0].is_locked(0, 0));
+        assert!(!state.cell_locks.lock().unwrap()[0].is_locked(1, 1));
     }
 
     #[test]
