@@ -3463,12 +3463,20 @@ fn create_pivot(
     config: PivotConfig,
     state: State<AppState>,
 ) -> Result<PivotResult, String> {
-    ensure_can_perform_live(state.inner(), sheet_id, ProtectionAction::UsePivot)?;
+    create_pivot_inner(state.inner(), sheet_id, &config)
+}
+
+fn create_pivot_inner(
+    state: &AppState,
+    sheet_id: u32,
+    config: &PivotConfig,
+) -> Result<PivotResult, String> {
+    ensure_can_perform_live(state, sheet_id, ProtectionAction::UsePivot)?;
     let wb = state.workbook.lock().map_err(|e| e.to_string())?;
     let sheet = wb
         .sheet(sheet_id as usize)
         .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
-    sheets_pivot::build_pivot(sheet, &config).map_err(|e| e.to_string())
+    sheets_pivot::build_pivot(sheet, config).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3477,8 +3485,16 @@ fn create_pivot_sheet(
     config: PivotConfig,
     state: State<AppState>,
 ) -> Result<Vec<SheetInfo>, String> {
-    ensure_can_perform_protected_action(state.inner(), sheet_id, ProtectionAction::UsePivot)?;
-    with_pending_mutation(state.inner(), |pending| {
+    create_pivot_sheet_inner(state.inner(), sheet_id, config)
+}
+
+fn create_pivot_sheet_inner(
+    state: &AppState,
+    sheet_id: u32,
+    config: PivotConfig,
+) -> Result<Vec<SheetInfo>, String> {
+    ensure_can_perform_protected_action(state, sheet_id, ProtectionAction::UsePivot)?;
+    with_pending_mutation(state, |pending| {
         let mut candidate = pending.workbook.clone();
         let result = sheets_pivot::build_pivot(
             candidate
@@ -3499,20 +3515,21 @@ fn add_pivot_result_sheet(
     source_sheet: usize,
     result: &PivotResult,
 ) -> Result<usize, String> {
-    let preferred_pivot_name = format!(
-        "Pivot ({})",
-        workbook
-            .sheet(source_sheet)
-            .map(|sheet| sheet.name())
-            .ok_or_else(|| format!("Sheet {source_sheet} not found"))?
-    );
+    let source = workbook
+        .sheet(source_sheet)
+        .ok_or_else(|| format!("Sheet {source_sheet} not found"))?;
+    let preferred_pivot_name = format!("Pivot ({})", source.name());
+    sheets_pivot::validate_pivot_output(result, source.max_rows(), source.max_cols(), 0, 0)
+        .map_err(|error| error.to_string())?;
     let pivot_name = workbook.next_available_sheet_name(&preferred_pivot_name);
     let index = workbook
         .add_sheet(pivot_name)
         .map_err(|error| error.to_string())?;
-    if let Some(pivot_sheet) = workbook.sheet_mut(index) {
-        sheets_pivot::write_pivot_to_sheet(pivot_sheet, result, 0, 0);
-    }
+    let pivot_sheet = workbook
+        .sheet_mut(index)
+        .ok_or_else(|| format!("Sheet {index} not found"))?;
+    sheets_pivot::write_pivot_to_sheet(pivot_sheet, result, 0, 0)
+        .map_err(|error| error.to_string())?;
     Ok(index)
 }
 
@@ -3528,6 +3545,11 @@ fn get_pivot_columns(
     let sheet = wb
         .sheet(sheet_id as usize)
         .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
+    bounded_range_cells(
+        sheet,
+        (header_row, start_col, header_row, end_col),
+        "Pivot columns",
+    )?;
     Ok(
         sheets_pivot::auto_detect_columns(sheet, header_row, start_col, end_col)
             .into_iter()
@@ -5587,6 +5609,133 @@ mod tests {
 
         assert_eq!(workbook.sheet(1).unwrap().name(), "Pivot (Data)");
         assert_eq!(workbook.sheet(2).unwrap().name(), "Pivot (Data) 2");
+    }
+
+    fn pivot_config(
+        data_range: (u32, u32, u32, u32),
+        row_column: u32,
+        column_column: Option<u32>,
+        value_column: u32,
+    ) -> PivotConfig {
+        PivotConfig {
+            source_sheet: 0,
+            data_range,
+            header_row: data_range.0,
+            row_fields: vec![sheets_pivot::PivotField {
+                column: row_column,
+                label: "Row".into(),
+            }],
+            column_fields: column_column
+                .map(|column| {
+                    vec![sheets_pivot::PivotField {
+                        column,
+                        label: "Column".into(),
+                    }]
+                })
+                .unwrap_or_default(),
+            value_fields: vec![sheets_pivot::PivotValueField {
+                column: value_column,
+                label: "Amount".into(),
+                aggregation: sheets_pivot::Aggregation::Sum,
+            }],
+            filter_field: None,
+            filter_values: Vec::new(),
+        }
+    }
+
+    fn seed_pivot_sheet(state: &AppState) {
+        let mut workbook = state.workbook.lock().unwrap();
+        let sheet = workbook.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "Row".into());
+        sheet.set_cell_value(0, 1, "Column".into());
+        sheet.set_cell_value(0, 2, "Amount".into());
+        for row in 1..=1_000u32 {
+            sheet.set_cell_value(row, 0, format!("r{row}"));
+            sheet.set_cell_value(row, 1, format!("c{row}"));
+            sheet.set_cell_value(row, 2, row.to_string());
+        }
+    }
+
+    #[test]
+    fn pivot_sheet_rejects_output_above_limit_without_creating_a_partial_sheet() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        seed_pivot_sheet(&state);
+        let config = pivot_config((0, 0, 1_000, 2), 0, Some(1), 2);
+
+        assert!(create_pivot_inner(&state, 0, &config)
+            .unwrap_err()
+            .contains("Pivot result would contain"));
+
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        let error = match create_pivot_sheet_inner(&state, 0, config) {
+            Err(error) => error,
+            Ok(_) => panic!("expected pivot output limit error"),
+        };
+        assert!(error.contains("Pivot result would contain"), "{error}");
+        assert_eq!(state.workbook.lock().unwrap().sheet_count(), 1);
+        with_pending_mutation(&state, |pending| {
+            assert_eq!(pending.workbook.sheet_count(), 1);
+            Ok(())
+        })
+        .unwrap();
+        abort_transaction(&state).unwrap();
+        assert_eq!(state.workbook.lock().unwrap().sheet_count(), 1);
+    }
+
+    #[test]
+    fn pivot_sheet_rejects_invalid_selection_without_creating_a_partial_sheet() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        seed_pivot_sheet(&state);
+        for config in [
+            pivot_config((0, 0, 1_000_000, 2), 0, Some(1), 2),
+            pivot_config((0, 0, 1_000, 2), 9, Some(1), 2),
+        ] {
+            begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+            assert!(create_pivot_sheet_inner(&state, 0, config).is_err());
+            with_pending_mutation(&state, |pending| {
+                assert_eq!(pending.workbook.sheet_count(), 1);
+                Ok(())
+            })
+            .unwrap();
+            abort_transaction(&state).unwrap();
+        }
+        assert_eq!(state.workbook.lock().unwrap().sheet_count(), 1);
+    }
+
+    #[test]
+    fn pivot_sheet_creation_still_commits_expected_result() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            let sheet = workbook.sheet_mut(0).unwrap();
+            sheet.set_cell_value(0, 0, "Region".into());
+            sheet.set_cell_value(0, 1, "Product".into());
+            sheet.set_cell_value(0, 2, "Amount".into());
+            sheet.set_cell_value(1, 0, "North".into());
+            sheet.set_cell_value(1, 1, "Widget".into());
+            sheet.set_cell_value(1, 2, "100".into());
+            sheet.set_cell_value(2, 0, "South".into());
+            sheet.set_cell_value(2, 1, "Widget".into());
+            sheet.set_cell_value(2, 2, "200".into());
+        }
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        create_pivot_sheet_inner(&state, 0, pivot_config((0, 0, 2, 2), 0, Some(1), 2)).unwrap();
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        let workbook = state.workbook.lock().unwrap();
+        assert_eq!(workbook.sheet_count(), 2);
+        let pivot = workbook.sheet(1).unwrap();
+        assert_eq!(pivot.name(), "Pivot (Sheet1)");
+        assert_eq!(
+            pivot.cell_value(0, 1),
+            Some("Sum of Amount (Widget)".into())
+        );
+        assert_eq!(pivot.cell_value(1, 0), Some("North".into()));
+        assert_eq!(pivot.cell_value(1, 1), Some("100".into()));
+        assert_eq!(pivot.cell_value(3, 0), Some("Grand Total".into()));
+        assert_eq!(pivot.cell_value(3, 1), Some("300".into()));
     }
 
     #[test]

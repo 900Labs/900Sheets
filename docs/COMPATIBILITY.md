@@ -136,6 +136,8 @@ Chart creation and saved-preview regeneration are limited to 10,000 rows, 32 ser
 
 Chart previews replace characters that SVG cannot represent. The original workbook cells and chart settings retain their text.
 
+Pivot creation validates the selected range, header row, and field columns before scanning data. A pivot configuration is limited to 64 fields and 1,000,000 value lookups, and projected pivot results above 200,000 sheet cells, including headers and totals, are rejected before allocation or pivot-sheet creation.
+
 ## Interface language and accessibility
 
 The locale setting persists English, Swedish, or Spanish labels for grid navigation and core accessibility text. It does not translate workbook content or the complete application interface. The grid exposes row and column counts, indexed headers and cells, active-cell ownership, selection state, and localized cell labels. Dialogs trap keyboard focus and restore focus when closed. These behaviors improve access but do not constitute certification against every assistive-technology combination.
