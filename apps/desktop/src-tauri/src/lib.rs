@@ -92,6 +92,9 @@ struct PendingTransaction {
     protections: Vec<SheetProtection>,
     cell_locks: Vec<CellLockManager>,
     comments: SheetComments,
+    // Available while all writes preserve the validated formula graph and
+    // record every touched coordinate for comparison against the live workbook.
+    value_edit_keys: Option<HashSet<CellKey>>,
 }
 
 #[derive(Default)]
@@ -103,6 +106,7 @@ struct TransactionHistory {
 
 const MAX_TRANSACTION_HISTORY: usize = 100;
 const MAX_TRANSACTION_CELLS: usize = 200_000;
+const MAX_TRACKED_VALUE_EDITS: usize = 4_096;
 const MAX_TRANSACTION_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -124,6 +128,8 @@ struct NativeBackupStore {
     fail_before_replace: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     fail_rotation_cleanup: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    decoded_ids: Arc<Mutex<Vec<String>>>,
 }
 
 static PRIVATE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -1012,6 +1018,8 @@ impl NativeBackupStore {
             fail_before_replace: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             fail_rotation_cleanup: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            decoded_ids: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1074,6 +1082,8 @@ impl NativeBackupStore {
 
     fn read_envelope_unlocked(&self, id: &str) -> Result<NativeBackupEnvelope, String> {
         use std::io::Read;
+        #[cfg(test)]
+        self.decoded_ids.lock().unwrap().push(id.to_string());
         let path = self.path(id)?;
         ensure_regular_file_or_missing(&path, "Backup")?;
         let mut options = std::fs::OpenOptions::new();
@@ -1098,26 +1108,33 @@ impl NativeBackupStore {
         Ok(envelope)
     }
 
-    fn list_unlocked(&self) -> Result<Vec<NativeBackupEntry>, String> {
+    fn list_unlocked(&self, document_id: Option<&str>) -> Result<Vec<NativeBackupEntry>, String> {
+        let prefix = document_id.map(|id| format!("{id}_"));
         let mut result = Vec::new();
         for entry in std::fs::read_dir(&self.root).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             let path = entry.path();
-            let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                continue;
-            }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
             let Some(id) = name.strip_suffix(".900sheets.backup") else {
                 continue;
             };
-            if Self::validate_id(id).is_err() {
+            if Self::validate_id(id).is_err()
+                || prefix
+                    .as_ref()
+                    .is_some_and(|prefix| !id.starts_with(prefix))
+            {
+                continue;
+            }
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
                 continue;
             }
             if let Ok(envelope) = self.read_envelope_unlocked(id) {
-                result.push(envelope.entry);
+                if document_id.is_none_or(|id| envelope.entry.document_id == id) {
+                    result.push(envelope.entry);
+                }
             }
         }
         result.sort_by(|left, right| {
@@ -1129,10 +1146,10 @@ impl NativeBackupStore {
         Ok(result)
     }
 
-    fn list(&self) -> Result<Vec<NativeBackupEntry>, String> {
+    fn list(&self, document_id: Option<&str>) -> Result<Vec<NativeBackupEntry>, String> {
         let _guard = self.io_lock.lock().map_err(|error| error.to_string())?;
         self.ensure_root()?;
-        self.list_unlocked()
+        self.list_unlocked(document_id)
     }
 
     fn read(&self, id: &str) -> Result<NativeBackupEnvelope, String> {
@@ -1191,17 +1208,7 @@ impl NativeBackupStore {
         write_atomic_with_interruption(&destination, &encoded, interrupt)?;
 
         let mut rotation_warning = None;
-        let mut document_backups: Vec<_> = self
-            .list_unlocked()?
-            .into_iter()
-            .filter(|candidate| candidate.document_id == document_id)
-            .collect();
-        document_backups.sort_by(|left, right| {
-            right
-                .created_millis
-                .cmp(&left.created_millis)
-                .then_with(|| right.id.cmp(&left.id))
-        });
+        let document_backups = self.list_unlocked(Some(&document_id))?;
         if document_backups.len() > MAX_NATIVE_BACKUPS_PER_DOCUMENT {
             #[cfg(test)]
             let inject_cleanup_failure = self.fail_rotation_cleanup.swap(false, Ordering::SeqCst);
@@ -1380,7 +1387,6 @@ fn dependency_graph_for_sheet(
     let mut graph = DependencyGraph::new();
     for ((row, col), cell) in sheet.iter_cells() {
         if cell.is_formula() {
-            Parser::parse_formula(&cell.raw).map_err(|error| error.to_string())?;
             graph.set_formula_on_sheet(sheet.stable_id(), row, col, &cell.raw, |_| None)?;
         }
     }
@@ -1392,7 +1398,6 @@ fn dependency_graphs_for_workbook(workbook: &Workbook) -> Result<DependencyGraph
     for sheet in workbook.sheets() {
         for ((row, col), cell) in sheet.iter_cells() {
             if cell.is_formula() {
-                Parser::parse_formula(&cell.raw).map_err(|error| error.to_string())?;
                 graph.set_formula_on_sheet(sheet.stable_id(), row, col, &cell.raw, |name| {
                     workbook
                         .sheet_index_by_name(name)
@@ -1458,6 +1463,7 @@ fn begin_transaction(
         protections,
         cell_locks,
         comments,
+        value_edit_keys: Some(HashSet::new()),
     });
     Ok(transaction_status(&history))
 }
@@ -1480,7 +1486,9 @@ fn commit_transaction(
     let Some(pending) = history.pending.as_mut() else {
         return Err("No workbook transaction is active".into());
     };
-    pending.dep_graph = dependency_graphs_for_workbook(&pending.workbook)?;
+    if pending.value_edit_keys.is_none() {
+        pending.dep_graph = dependency_graphs_for_workbook(&pending.workbook)?;
+    }
 
     let mut workbook = state.workbook.lock().map_err(|error| error.to_string())?;
     let mut dep_graph = state.dep_graphs.lock().map_err(|error| error.to_string())?;
@@ -1490,7 +1498,10 @@ fn commit_transaction(
         .map_err(|error| error.to_string())?;
     let mut cell_locks = state.cell_locks.lock().map_err(|error| error.to_string())?;
     let mut live_comments = comments.lock().map_err(|error| error.to_string())?;
-    let operations = workbook_deltas_between(&workbook, &pending.workbook);
+    let operations = match &pending.value_edit_keys {
+        Some(keys) => tracked_value_deltas(&workbook, &pending.workbook, keys),
+        None => workbook_deltas_between(&workbook, &pending.workbook),
+    };
     let backend_state_before = metadata_with_backend_sheet_states(
         &workbook,
         serde_json::json!({}),
@@ -1569,21 +1580,55 @@ fn cell_deltas_between_workbooks(before: &Workbook, after: &Workbook) -> Vec<Cel
             .map(|(key, _)| key)
             .chain(after_sheet.iter_cells().map(|(key, _)| key))
             .collect();
-        for (row, col) in keys {
-            let before_value = before_sheet.cell(row, col).cloned();
-            let after_value = after_sheet.cell(row, col).cloned();
-            if before_value != after_value {
-                deltas.push(CellDelta {
-                    sheet_stable_id: before_sheet.stable_id(),
-                    row,
-                    col,
-                    before: before_value,
-                    after: after_value,
-                });
-            }
-        }
+        deltas.extend(keys.into_iter().filter_map(|(row, col)| {
+            cell_delta_between_sheets(before_sheet, after_sheet, row, col)
+        }));
     }
     deltas
+}
+
+fn cell_delta_between_sheets(
+    before: &Sheet,
+    after: &Sheet,
+    row: u32,
+    col: u32,
+) -> Option<CellDelta> {
+    let before_value = before.cell(row, col);
+    let after_value = after.cell(row, col);
+    (before_value != after_value).then(|| CellDelta {
+        sheet_stable_id: before.stable_id(),
+        row,
+        col,
+        before: before_value.cloned(),
+        after: after_value.cloned(),
+    })
+}
+
+fn tracked_value_deltas(
+    before: &Workbook,
+    after: &Workbook,
+    keys: &HashSet<CellKey>,
+) -> Vec<WorkbookDelta> {
+    let mut cells = Vec::new();
+    for key in keys {
+        let (Some(before_sheet), Some(after_sheet)) = (
+            before.sheet_by_stable_id(key.sheet_id),
+            after.sheet_by_stable_id(key.sheet_id),
+        ) else {
+            return workbook_deltas_between(before, after);
+        };
+        cells.extend(cell_delta_between_sheets(
+            before_sheet,
+            after_sheet,
+            key.row,
+            key.col,
+        ));
+    }
+    if cells.is_empty() {
+        Vec::new()
+    } else {
+        vec![WorkbookDelta::Cells(cells)]
+    }
 }
 
 fn format_deltas_between_sheets(before: &Sheet, after: &Sheet) -> Vec<FormatDelta> {
@@ -1594,14 +1639,14 @@ fn format_deltas_between_sheets(before: &Sheet, after: &Sheet) -> Vec<FormatDelt
         .collect();
     keys.into_iter()
         .filter_map(|(row, col)| {
-            let before_value = before.get_format(row, col).cloned();
-            let after_value = after.get_format(row, col).cloned();
-            (before_value != after_value).then_some(FormatDelta {
+            let before_value = before.get_format(row, col);
+            let after_value = after.get_format(row, col);
+            (before_value != after_value).then(|| FormatDelta {
                 sheet_stable_id: before.stable_id(),
                 row,
                 col,
-                before: before_value,
-                after: after_value,
+                before: before_value.cloned(),
+                after: after_value.cloned(),
             })
         })
         .collect()
@@ -1769,6 +1814,8 @@ fn with_pending_mutation<T>(
         .pending
         .as_mut()
         .ok_or_else(|| "Mutating command requires an active workbook transaction".to_string())?;
+    // Generic commands may change values, formulas, or sheet structure.
+    pending.value_edit_keys = None;
     operation(pending)
 }
 
@@ -1999,9 +2046,20 @@ fn batch_set_cells(
     changes: Vec<CellChange>,
     state: State<AppState>,
 ) -> Result<(), String> {
-    with_pending_mutation(state.inner(), |pending| {
-        apply_cell_changes(pending, sheet_id, &changes)
-    })
+    batch_set_cells_in_workbook(state.inner(), sheet_id, &changes)
+}
+
+fn batch_set_cells_in_workbook(
+    state: &AppState,
+    sheet_id: u32,
+    changes: &[CellChange],
+) -> Result<(), String> {
+    let mut history = state.history.lock().map_err(|error| error.to_string())?;
+    let pending = history
+        .pending
+        .as_mut()
+        .ok_or_else(|| "Mutating command requires an active workbook transaction".to_string())?;
+    apply_cell_changes(pending, sheet_id, changes)
 }
 
 fn apply_cell_changes(
@@ -2024,20 +2082,46 @@ fn apply_cell_changes(
         }
         ensure_pending_cell_edit(pending, sheet_id, change.row, change.col)?;
     }
+    let stable_id = sheet.stable_id();
+    if let Some(keys) = &mut pending.value_edit_keys {
+        if keys.len() + changes.len() <= MAX_TRACKED_VALUE_EDITS
+            && changes.iter().all(|change| {
+                !change.value.starts_with('=')
+                    && !sheet
+                        .cell(change.row, change.col)
+                        .is_some_and(CellValue::is_formula)
+            })
+        {
+            // All validation that can fail has run. The set of formulas and
+            // their references are identical in both workbooks.
+            let sheet = pending
+                .workbook
+                .sheet_mut(sheet_id as usize)
+                .expect("validated sheet");
+            write_cell_changes(sheet, changes);
+            keys.extend(
+                changes
+                    .iter()
+                    .map(|change| CellKey::new(stable_id, change.row, change.col)),
+            );
+            return Ok(());
+        }
+    }
     let mut candidate = pending.workbook.clone();
     let sheet = candidate
         .sheet_mut(sheet_id as usize)
         .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
-    for change in changes {
-        if change.value.is_empty() {
-            sheet.clear_value(change.row, change.col);
-        } else {
-            sheet.set_cell_value(change.row, change.col, change.value.clone());
-        }
-    }
+    write_cell_changes(sheet, changes);
     pending.dep_graph = dependency_graphs_for_workbook(&candidate)?;
     pending.workbook = candidate;
+    pending.value_edit_keys = None;
     Ok(())
+}
+
+fn write_cell_changes(sheet: &mut Sheet, changes: &[CellChange]) {
+    for change in changes {
+        sheet.set_cell_value(change.row, change.col, change.value.clone());
+    }
 }
 
 #[tauri::command]
@@ -3229,14 +3313,14 @@ fn list_native_backups(
     file_path: Option<String>,
     backups: State<NativeBackupStore>,
 ) -> Result<Vec<NativeBackupEntry>, String> {
-    let mut entries = backups.list()?;
-    if let Some(file_path) = file_path {
+    let document_id = if let Some(file_path) = file_path {
         let path = checked_absolute_path(&file_path)?;
         ensure_allowed_extension(&path, &["900sheets"])?;
-        let document_id = NativeBackupStore::document_id(&path);
-        entries.retain(|entry| entry.document_id == document_id);
-    }
-    Ok(entries)
+        Some(NativeBackupStore::document_id(&path))
+    } else {
+        None
+    };
+    backups.list(document_id.as_deref())
 }
 
 #[tauri::command]
@@ -4299,6 +4383,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod workloads;
 
     fn test_state() -> AppState {
         AppState {
@@ -5880,6 +5966,223 @@ mod tests {
     }
 
     #[test]
+    fn tracked_batch_matches_full_validation_and_history_across_sheets() {
+        for use_tracking in [true, false] {
+            let state = test_state();
+            let comments = Mutex::new(SheetComments::default());
+            let (data_id, report_id) = {
+                let mut workbook = state.workbook.lock().unwrap();
+                workbook.rename_sheet(0, "Data").unwrap();
+                workbook.add_sheet("Report").unwrap();
+                let data = workbook.sheet_mut(0).unwrap();
+                data.set_cell_value(0, 0, "10".into());
+                let data_id = data.stable_id();
+                let report = workbook.sheet_mut(1).unwrap();
+                report.set_cell_value(0, 0, "=Data!A1+B1".into());
+                report.set_cell_value(0, 1, "1".into());
+                let report_id = report.stable_id();
+                *state.dep_graphs.lock().unwrap() =
+                    dependency_graphs_for_workbook(&workbook).unwrap();
+                (data_id, report_id)
+            };
+            let before = serde_json::json!({"selection": "A1"});
+            let after = serde_json::json!({"selection": "B1"});
+            begin_transaction(before.clone(), &state, &comments).unwrap();
+            if !use_tracking {
+                with_pending_mutation(&state, |_| Ok(())).unwrap();
+            }
+            batch_set_cells_in_workbook(
+                &state,
+                0,
+                &[
+                    CellChange {
+                        row: 0,
+                        col: 0,
+                        value: "20".into(),
+                    },
+                    CellChange {
+                        row: 0,
+                        col: 0,
+                        value: "30".into(),
+                    },
+                    CellChange {
+                        row: 1,
+                        col: 0,
+                        value: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+            batch_set_cells_in_workbook(
+                &state,
+                1,
+                &[CellChange {
+                    row: 0,
+                    col: 1,
+                    value: "2".into(),
+                }],
+            )
+            .unwrap();
+            assert_eq!(
+                state
+                    .history
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .as_ref()
+                    .unwrap()
+                    .value_edit_keys
+                    .is_some(),
+                use_tracking
+            );
+            commit_transaction(after.clone(), &state, &comments).unwrap();
+            {
+                let history = state.history.lock().unwrap();
+                let [WorkbookDelta::Cells(cells)] = history.undo[0].operations.as_slice() else {
+                    panic!("expected only cell deltas");
+                };
+                assert_eq!(cells.len(), 2);
+                assert!(cells.iter().any(|cell| {
+                    cell.sheet_stable_id == data_id
+                        && cell.before.as_ref() == Some(&CellValue::number(10.0))
+                        && cell.after.as_ref() == Some(&CellValue::number(30.0))
+                }));
+            }
+            let report_display = || {
+                sheet_data(&state.workbook.lock().unwrap(), 1).unwrap()[0]
+                    .display
+                    .clone()
+            };
+            assert_eq!(report_display(), "32");
+            let report_key = CellKey::new(report_id, 0, 0);
+            assert!(state
+                .dep_graphs
+                .lock()
+                .unwrap()
+                .get_dependencies_key(report_key)
+                .unwrap()
+                .contains(&CellKey::new(data_id, 0, 0)));
+            assert_eq!(
+                restore_history_transaction(&state, &comments, false)
+                    .unwrap()
+                    .metadata,
+                before
+            );
+            assert_eq!(report_display(), "11");
+            assert_eq!(
+                restore_history_transaction(&state, &comments, true)
+                    .unwrap()
+                    .metadata,
+                after
+            );
+            assert_eq!(report_display(), "32");
+        }
+    }
+
+    #[test]
+    fn tracked_batch_rejects_late_failure_without_partial_writes_or_history() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        let mut protection = SheetProtection::default();
+        protection.protect("secret");
+        state.protections.lock().unwrap().push(protection);
+        let mut locks = CellLockManager::new();
+        locks.set_locked(0, 0, false);
+        state.cell_locks.lock().unwrap().push(locks);
+        let metadata = serde_json::json!({});
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        for (row, value) in [(1, "locked"), (u32::MAX, "out of bounds"), (0, "=A1")] {
+            assert!(batch_set_cells_in_workbook(
+                &state,
+                0,
+                &[
+                    CellChange {
+                        row: 0,
+                        col: 0,
+                        value: "first".into()
+                    },
+                    CellChange {
+                        row,
+                        col: 0,
+                        value: value.into()
+                    },
+                ],
+            )
+            .is_err());
+            let history = state.history.lock().unwrap();
+            let pending = history.pending.as_ref().unwrap();
+            assert!(pending.value_edit_keys.as_ref().unwrap().is_empty());
+            assert!(pending.workbook.sheet(0).unwrap().cell(0, 0).is_none());
+        }
+        batch_set_cells_in_workbook(
+            &state,
+            0,
+            &[
+                CellChange {
+                    row: 0,
+                    col: 0,
+                    value: "temporary".into(),
+                },
+                CellChange {
+                    row: 0,
+                    col: 0,
+                    value: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+        let status = commit_transaction(metadata, &state, &comments).unwrap();
+        assert!(!status.can_undo);
+    }
+
+    #[test]
+    fn oversized_batch_and_formula_clear_fall_back_to_full_transaction() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        let metadata = serde_json::json!({});
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        set_cell_value_in_workbook(&state, 0, 0, 0, "=A2".into()).unwrap();
+        commit_transaction(metadata.clone(), &state, &comments).unwrap();
+        for changes in [
+            vec![CellChange {
+                row: 0,
+                col: 0,
+                value: String::new(),
+            }],
+            (1..=MAX_TRACKED_VALUE_EDITS as u32 + 1)
+                .map(|row| CellChange {
+                    row,
+                    col: 0,
+                    value: "value".into(),
+                })
+                .collect(),
+        ] {
+            begin_transaction(metadata.clone(), &state, &comments).unwrap();
+            batch_set_cells_in_workbook(&state, 0, &changes).unwrap();
+            assert!(state
+                .history
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .value_edit_keys
+                .is_none());
+            commit_transaction(metadata.clone(), &state, &comments).unwrap();
+        }
+        let workbook = state.workbook.lock().unwrap();
+        let sheet = workbook.sheet(0).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
+        assert_eq!(sheet.cell_count(), MAX_TRACKED_VALUE_EDITS + 1);
+        assert!(state
+            .dep_graphs
+            .lock()
+            .unwrap()
+            .get_dependencies_key(CellKey::new(sheet.stable_id(), 0, 0))
+            .is_none());
+    }
+
+    #[test]
     fn dependency_rebuild_rejects_cycle_created_by_formula_move() {
         let mut sheet = sheets_core::sheet::Sheet::new("Data");
         sheet.set_cell_value(0, 0, "=A2".into());
@@ -6048,7 +6351,16 @@ mod tests {
             &comments,
         )
         .unwrap();
-        set_cell_value_in_workbook(&state, 0, 0, 0, "42".into()).unwrap();
+        batch_set_cells_in_workbook(
+            &state,
+            0,
+            &[CellChange {
+                row: 0,
+                col: 0,
+                value: "42".into(),
+            }],
+        )
+        .unwrap();
         let format = CellFormat {
             bold: Some(true),
             ..CellFormat::default()
@@ -6224,7 +6536,16 @@ mod tests {
         let state = test_state();
         let comments = Mutex::new(SheetComments::default());
         begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        set_cell_value_in_workbook(&state, 0, 0, 0, "x".repeat(MAX_TRANSACTION_BYTES + 1)).unwrap();
+        batch_set_cells_in_workbook(
+            &state,
+            0,
+            &[CellChange {
+                row: 0,
+                col: 0,
+                value: "x".repeat(MAX_TRANSACTION_BYTES + 1),
+            }],
+        )
+        .unwrap();
 
         assert!(commit_transaction(serde_json::json!({}), &state, &comments).is_err());
         assert_eq!(
@@ -6738,7 +7059,7 @@ mod tests {
                 .write_for_path(&source, &native_test_data(&index.to_string()))
                 .unwrap();
         }
-        let entries = store.list().unwrap();
+        let entries = store.list(None).unwrap();
         assert_eq!(entries.len(), MAX_NATIVE_BACKUPS_PER_DOCUMENT);
         assert!(entries
             .iter()
@@ -6765,9 +7086,57 @@ mod tests {
         }
         store.delete(&entries[0].id).unwrap();
         assert_eq!(
-            store.list().unwrap().len(),
+            store.list(None).unwrap().len(),
             MAX_NATIVE_BACKUPS_PER_DOCUMENT - 1
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scoped_backups_skip_unrelated_decoding_and_preserve_invalid_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "900sheets-native-backup-scope-test-{}-{}",
+            std::process::id(),
+            PRIVATE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = NativeBackupStore::new(root.clone());
+        let source = std::env::temp_dir().join("Scoped.900sheets");
+        let other = std::env::temp_dir().join("Other.900sheets");
+        let other_entry = store
+            .write_for_path(&other, &native_test_data("other"))
+            .unwrap()
+            .entry;
+        let doc_id = NativeBackupStore::document_id(&source);
+        let invalid_id = format!("{doc_id}_invalid");
+        std::fs::write(store.path(&invalid_id).unwrap(), "invalid").unwrap();
+        let mismatch_id = format!("{doc_id}_mismatch");
+        let mut mismatch = store.read(&other_entry.id).unwrap();
+        mismatch.entry.id = mismatch_id.clone();
+        std::fs::write(
+            store.path(&mismatch_id).unwrap(),
+            serde_json::to_vec(&mismatch).unwrap(),
+        )
+        .unwrap();
+        store.decoded_ids.lock().unwrap().clear();
+        for index in 0..7 {
+            store
+                .write_for_path(&source, &native_test_data(&index.to_string()))
+                .unwrap();
+        }
+        let scoped = store.list(Some(&doc_id)).unwrap();
+        assert_eq!(scoped.len(), MAX_NATIVE_BACKUPS_PER_DOCUMENT);
+        assert!(scoped.iter().all(|entry| entry.document_id == doc_id));
+        {
+            let decoded = store.decoded_ids.lock().unwrap();
+            assert!(decoded.contains(&scoped[0].id));
+            assert!(!decoded.contains(&other_entry.id));
+        }
+        assert!(store.path(&invalid_id).unwrap().exists());
+        assert!(store.path(&mismatch_id).unwrap().exists());
+        assert!(store.read(&other_entry.id).is_ok());
+        let all = store.list(None).unwrap();
+        assert!(all.iter().any(|entry| entry.id == other_entry.id));
+        assert!(all.iter().any(|entry| entry.id == mismatch_id));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6787,8 +7156,8 @@ mod tests {
         assert!(store
             .write_for_path(&source, &native_test_data("interrupted"))
             .is_err());
-        assert_eq!(store.list().unwrap().len(), 1);
-        assert_eq!(store.list().unwrap()[0].id, first.entry.id);
+        assert_eq!(store.list(None).unwrap().len(), 1);
+        assert_eq!(store.list(None).unwrap()[0].id, first.entry.id);
 
         for index in 0..MAX_NATIVE_BACKUPS_PER_DOCUMENT {
             store
@@ -6800,7 +7169,7 @@ mod tests {
             .write_for_path(&source, &native_test_data("newest survives"))
             .unwrap();
         assert!(result.rotation_warning.is_some());
-        assert!(store.list().unwrap().len() > MAX_NATIVE_BACKUPS_PER_DOCUMENT);
+        assert!(store.list(None).unwrap().len() > MAX_NATIVE_BACKUPS_PER_DOCUMENT);
         assert!(store.read(&result.entry.id).is_ok());
         let _ = std::fs::remove_dir_all(root);
     }

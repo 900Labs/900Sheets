@@ -121,6 +121,8 @@ If a sparse workbook contains one cell at a very high coordinate, CSV or JSON ma
 
 Undo and redo cover cell edits, clear and paste, formatting, sheet changes, structural edits, CSV import, sort, replace, pivot output, comments, protection, locks, and sheet-scoped feature metadata.
 
+If an edit fails, later edits can still go through. If Save reports a failed edit, check the affected cell, re-enter the value if needed, and save again. A later successful edit does not erase the earlier error.
+
 History keeps at most 100 transactions and 64 MiB. One transaction may use at most 32 MiB and touch at most 200,000 coordinates. When aggregate limits are reached, the oldest entries are removed. Opening or creating a workbook starts fresh history.
 
 ## Recovery and rotating backups
@@ -139,7 +141,7 @@ The **Recovery and Backups** panel remains available after startup. It shows eac
 
 Restoring one recovery leaves every unrelated recovery untouched. A corrupt recovery is quarantined and will not keep reappearing. If cleanup fails after Save or a workbook replacement, the app shows an error and asks you to use Save Workbook to retry under the same recovery identity.
 
-Rotating backups protect previously saved native versions. After a `.900sheets` save succeeds, the app attempts to create a private backup and keeps the newest five versions for that saved document. The **Saved-workbook backups** section shows the workbook name, time, and size. Select its record to inspect sheet names, choose **Restore copy** to open it as an unsaved replacement, or delete it explicitly. Restoring does not delete the backup. If backup creation or rotation fails after the primary save, the app reports a warning without claiming that the already-written workbook failed to save.
+Rotating backups protect previously saved native versions. After a `.900sheets` save succeeds, the app attempts to create a private backup and keeps the newest five versions for that saved document. It checks only that document's backup files during rotation. The **Saved-workbook backups** section shows the workbook name, time, and size. Select its record to inspect sheet names, choose **Restore copy** to open it as an unsaved replacement, or delete it explicitly. Restoring does not delete the backup. If backup creation or rotation fails after the primary save, the app reports a warning without claiming that the already-written workbook failed to save.
 
 Recovery follows dirty session state. Rotating backups are attempted after successful native saves, with any failure reported separately from the completed save. They are separate local safeguards, and neither replaces external backups for important files.
 

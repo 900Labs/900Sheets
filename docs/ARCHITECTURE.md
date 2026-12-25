@@ -33,7 +33,7 @@ The workbook and desktop grid share the same zero-based bounds: 1,000,000 rows a
 
 `sheets-formula` tokenizes and parses A1 references with optional sheet qualifiers. The workbook provider resolves a sheet name to a stable identity and evaluates local or cross-sheet values. The dependency graph uses `(stable_sheet_id, row, column)` keys, so a source change can find dependents across the workbook.
 
-Graph construction, formula replacement, transaction commit, and workbook replacement reject circular dependencies. Reference expansion is bounded to 100,000 cells per formula in reference collection, dependency construction, and evaluation.
+Graph construction, formula replacement, transaction commit, and workbook replacement reject circular dependencies. The dependency graph parses each formula once per rebuild. Reference expansion is bounded to 100,000 cells per formula in reference collection, dependency construction, and evaluation.
 
 Dependency cycle detection walks iteratively with a visited set, so shared branches are not repeatedly traversed and long graphs do not consume the call stack. Formula parsing also bounds bytes, tokens and expression depth. Desktop reads use a fresh evaluation session with memoized formula values, active-reference detection and depth/work budgets. The cache is local to one read, so it does not retain results across workbook edits.
 
@@ -43,10 +43,12 @@ Sheet projection includes populated cells and independently stored formatted bla
 
 Every user mutation begins a workbook transaction. The backend clones the current workbook, dependency graph, protection state, cell locks, and comments into a pending candidate. Mutating commands operate only on that candidate.
 
-Commit follows this order:
+For small `batch_set_cells` requests, the backend validates every coordinate and protection rule before writing any value. When neither the incoming values nor the cells they replace are formulas, it can update the pending copy directly. It records touched coordinates by stable sheet identity. To bound tracking, it switches to the full path if the number of tracked keys plus the next batch length exceeds 4,096. A formula change or a generic mutation also switches the transaction to the full path. The limit affects the optimization only.
 
-1. Rebuild the candidate workbook dependency graph.
-2. Derive compact workbook deltas between live and candidate state.
+At commit the backend takes the following steps.
+
+1. Reuse the validated dependency graph for tracked value edits. Rebuild it for the full path.
+2. Compare tracked cells against the live workbook, omitting unchanged values and combining repeated edits. The full path compares the complete workbook, including formats and sheet structure.
 3. Serialize and validate backend sheet state.
 4. Check the 200,000-coordinate and 32 MiB per-transaction budgets.
 5. Swap the complete candidate state into the live application.
@@ -60,7 +62,9 @@ Opening a new native, XLSX, or JSON workbook is a session replacement rather tha
 
 ## Recovery and backup design
 
-The frontend marks a workbook dirty only after a successful transaction. `RecoveryAutosave` uses a configurable debounce interval, serializes writes, flushes the mutation queue and transaction tail, then invokes the recovery command with the same native metadata used by Save Workbook. Changing the interval invalidates and reschedules a pending timer without allowing a stale write to pass an in-flight flush.
+The frontend marks queued cell edits dirty when it schedules them. The mutation queue records each original edit error before calling the error handler. If that handler throws or rejects, the queue continues in order. A flush waits for the edits queued when it started and reports the oldest outstanding failure within that boundary. Save and recovery cannot proceed past a failed flush.
+
+`RecoveryAutosave` uses a configurable debounce interval, serializes writes, flushes the mutation queue and transaction tail, then invokes the recovery command with the same native metadata used by Save Workbook. Changing the interval invalidates and reschedules a pending timer without allowing a stale write to pass an in-flight flush.
 
 The backend stores recoveries under the Tauri per-user app data directory:
 
@@ -77,6 +81,8 @@ Startup discovery returns only current recovery files, newest first. Restoring v
 The close handler prevents normal close, flushes pending edits, writes a final recovery for dirty state, and destroys the window only after success. A failed final write requires an explicit user decision.
 
 Rotating native backups serve a different purpose. After a primary `.900sheets` save succeeds, the backend writes a private backup envelope under the per-user app data directory. The envelope stores the native workbook, a generated backup identity, the saved document's filename, an opaque document grouping key, creation time, and size. It does not persist the source path. The store keeps the newest five backups for each document.
+
+Rotation and requests for one document filter filenames by the document key and its separator before opening any candidate. Each candidate must still pass regular-file checks, envelope and native workbook validation, and an exact document-key comparison. The all-document view continues to inspect backups across the directory.
 
 Backup writes use the same private-directory, regular-file, no-follow, synchronization, and atomic-replacement rules as other durable writes. A backup or rotation failure does not turn an already successful primary save into a failure. The UI reports it as a separate warning. Backup restore validates the complete native candidate before replacing live state. The **Recovery and Backups** panel can inspect, restore, or delete one version explicitly.
 
