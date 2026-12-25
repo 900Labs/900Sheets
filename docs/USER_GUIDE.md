@@ -151,7 +151,8 @@ Recovery follows dirty session state. Rotating backups are attempted after succe
 - Remove Duplicates operates on the selected range.
 - Named ranges are saved bookmarks. Formula name evaluation is not implemented.
 - Opening Chart Builder restores a saved preview from its source range and settings. If an older workbook asks you to rebuild its preview, select the source range and choose **Create Chart**. If the preview exceeds a chart limit, choose a smaller source range or shorten its labels. Imported native Excel charts (bar, column, line, area, pie, doughnut) are preserved through XLSX round trips. Chart Builder previews stay in the native workbook workflow.
-- Pivot output can be created in a generated sheet and is undoable.
+- **Create Pivot Sheet** writes the results to a new sheet. You can undo this step. **Grand Total** uses the source values that pass the pivot filter. For example, if group A contains 10 and 20 and group B contains 30, the overall **Average** is 20.
+- Pivot sheets store a snapshot. To correct an older sheet's Average, Min, Max or Product total, select the original data including its headers, open **Pivot Table**, choose the same fields and filters, and select **Create Pivot Sheet**.
 - Validation and conditional formatting use the 900Sheets model, are saved in native metadata, and round-trip through XLSX for the documented subset.
 - Comments, protection, and cell locks are scoped to stable sheet identities.
 - Sheet protection is an editing deterrent, not encryption.

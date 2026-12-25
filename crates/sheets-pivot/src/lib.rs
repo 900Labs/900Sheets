@@ -106,6 +106,8 @@ pub enum PivotError {
     FilterTooLarge(u64, u64),
     #[error("Pivot result would contain {0} cells; maximum is {1}")]
     OutputTooLarge(u64, u64),
+    #[error("Pivot {0} result is outside the finite numeric range")]
+    NonFiniteAggregate(String),
 }
 
 type RowData = Vec<String>;
@@ -121,7 +123,10 @@ fn extract_cell_text(sheet: &Sheet, row: u32, col: u32) -> String {
 }
 
 fn extract_cell_number(sheet: &Sheet, row: u32, col: u32) -> Option<f64> {
-    sheet.cell(row, col).and_then(|c| c.as_number())
+    sheet
+        .cell(row, col)
+        .and_then(|c| c.as_number())
+        .filter(|n| n.is_finite())
 }
 
 fn filter_cell_text(sheet: &Sheet, row: u32, column: u32) -> &str {
@@ -138,22 +143,43 @@ fn passes_filter(sheet: &Sheet, row: u32, filter: Option<(u32, &HashSet<&str>)>)
     }
 }
 
-fn aggregate(values: &[f64], agg: &Aggregation) -> f64 {
-    match agg {
-        Aggregation::Sum => values.iter().sum(),
-        Aggregation::Count => values.len() as f64,
-        Aggregation::CountNumbers => values.len() as f64,
-        Aggregation::CountNonEmpty => values.len() as f64,
-        Aggregation::Average => {
-            if values.is_empty() {
-                0.0
-            } else {
-                values.iter().sum::<f64>() / values.len() as f64
+#[derive(Clone, Default)]
+struct Accumulator {
+    value: f64,
+    count: usize,
+}
+
+impl Accumulator {
+    fn add(&mut self, value: f64, aggregation: &Aggregation) {
+        self.value = match aggregation {
+            Aggregation::Sum | Aggregation::Average => self.value + value,
+            Aggregation::Count | Aggregation::CountNumbers | Aggregation::CountNonEmpty => {
+                self.value
             }
+            Aggregation::Min if self.count > 0 => self.value.min(value),
+            Aggregation::Max if self.count > 0 => self.value.max(value),
+            Aggregation::Min | Aggregation::Max => value,
+            Aggregation::Product if self.count == 0 => value,
+            // A zero factor still determines the product after an intermediate overflow.
+            Aggregation::Product if value == 0.0 || self.value == 0.0 => 0.0,
+            Aggregation::Product => self.value * value,
+        };
+        self.count += 1;
+    }
+
+    fn result(&self, aggregation: &Aggregation) -> Result<f64, PivotError> {
+        let result = match aggregation {
+            Aggregation::Count | Aggregation::CountNumbers | Aggregation::CountNonEmpty => {
+                self.count as f64
+            }
+            Aggregation::Average if self.count > 0 => self.value / self.count as f64,
+            _ => self.value,
+        };
+        if result.is_finite() {
+            Ok(result)
+        } else {
+            Err(PivotError::NonFiniteAggregate(aggregation.label().into()))
         }
-        Aggregation::Min => values.iter().cloned().fold(f64::INFINITY, f64::min),
-        Aggregation::Max => values.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-        Aggregation::Product => values.iter().product(),
     }
 }
 
@@ -312,7 +338,9 @@ pub fn build_pivot(sheet: &Sheet, config: &PivotConfig) -> Result<PivotResult, P
     let mut col_keys: Vec<RowData> = Vec::new();
     let mut col_key_index: HashMap<RowData, usize> = HashMap::new();
 
-    let mut buckets: HashMap<(usize, usize), Vec<Vec<f64>>> = HashMap::new();
+    let mut buckets: HashMap<(usize, usize), Vec<Accumulator>> = HashMap::new();
+    let mut row_totals: Vec<Vec<Accumulator>> = Vec::new();
+    let mut overall_totals = vec![Accumulator::default(); config.value_fields.len()];
 
     for row in data_start_row..=end_row {
         if !passes_filter(sheet, row, filter) {
@@ -342,6 +370,7 @@ pub fn build_pivot(sheet: &Sheet, config: &PivotConfig) -> Result<PivotResult, P
             let idx = row_keys.len();
             row_key_index.insert(row_key.clone(), idx);
             row_keys.push(row_key);
+            row_totals.push(vec![Accumulator::default(); config.value_fields.len()]);
             idx
         };
 
@@ -361,11 +390,13 @@ pub fn build_pivot(sheet: &Sheet, config: &PivotConfig) -> Result<PivotResult, P
 
         let entry = buckets
             .entry((row_idx, col_idx))
-            .or_insert_with(|| vec![Vec::new(); config.value_fields.len()]);
+            .or_insert_with(|| vec![Accumulator::default(); config.value_fields.len()]);
 
         for (vi, vf) in config.value_fields.iter().enumerate() {
             if let Some(n) = extract_cell_number(sheet, row, vf.column) {
-                entry[vi].push(n);
+                entry[vi].add(n, &vf.aggregation);
+                row_totals[row_idx][vi].add(n, &vf.aggregation);
+                overall_totals[vi].add(n, &vf.aggregation);
             }
         }
     }
@@ -386,38 +417,23 @@ pub fn build_pivot(sheet: &Sheet, config: &PivotConfig) -> Result<PivotResult, P
     let mut data = vec![vec![vec![0.0; num_values]; num_cols]; num_rows];
 
     for ((ri, ci), values) in &buckets {
-        for vi in 0..num_values {
-            if vi < values.len() {
-                data[*ri][*ci][vi] = aggregate(&values[vi], &config.value_fields[vi].aggregation);
-            }
+        for (vi, value) in values.iter().enumerate() {
+            data[*ri][*ci][vi] = value.result(&config.value_fields[vi].aggregation)?;
         }
     }
 
-    let mut grand_totals_row = vec![0.0; num_values];
-    let mut grand_totals_col = vec![vec![0.0; num_values]; num_rows];
-
-    for (ri, row_data) in data.iter().enumerate() {
-        for col_data in row_data.iter() {
-            for (vi, &val) in col_data.iter().enumerate() {
-                grand_totals_row[vi] += val;
-                grand_totals_col[ri][vi] += val;
-            }
-        }
-    }
-
-    if config.value_fields.len() == 1
-        && matches!(config.value_fields[0].aggregation, Aggregation::Average)
-    {
-        for (vi, total) in grand_totals_row.iter_mut().enumerate() {
-            let total_count: usize = buckets
-                .values()
-                .map(|v| v.get(vi).map(|s| s.len()).unwrap_or(0))
-                .sum();
-            if total_count > 0 {
-                *total /= total_count as f64;
-            }
-        }
-    }
+    let finish_totals = |totals: &[Accumulator]| {
+        totals
+            .iter()
+            .zip(&config.value_fields)
+            .map(|(value, field)| value.result(&field.aggregation))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let grand_totals_row = finish_totals(&overall_totals)?;
+    let grand_totals_col = row_totals
+        .iter()
+        .map(|row| finish_totals(row))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let row_headers: Vec<String> = row_keys
         .iter()
@@ -595,6 +611,14 @@ mod tests {
     use super::*;
     use sheets_core::workbook::Workbook;
 
+    fn aggregate(values: &[f64], agg: &Aggregation) -> f64 {
+        let mut accumulator = Accumulator::default();
+        for &value in values {
+            accumulator.add(value, agg);
+        }
+        accumulator.result(agg).unwrap()
+    }
+
     fn make_test_sheet() -> Sheet {
         let mut sheet = Sheet::new("Sales");
         // Headers
@@ -657,6 +681,149 @@ mod tests {
     fn test_aggregate_product() {
         let vals = vec![2.0, 3.0, 4.0];
         assert_eq!(aggregate(&vals, &Aggregation::Product), 24.0);
+    }
+
+    #[test]
+    fn product_zero_after_overflow_and_non_finite_results() {
+        let mut sheet = Sheet::new("Products");
+        for (row, group, value) in [(1, "A", "1e200"), (2, "B", "1e200"), (3, "C", "0")] {
+            sheet.set_cell_value(row, 0, group.into());
+            sheet.set_cell_value(row, 2, value.into());
+        }
+        let mut config = base_config();
+        config.data_range = (0, 0, 3, 3);
+        config.column_fields.clear();
+        config.value_fields[0].aggregation = Aggregation::Product;
+        assert_eq!(
+            build_pivot(&sheet, &config).unwrap().grand_totals_row,
+            vec![0.0]
+        );
+
+        config.data_range.2 = 2;
+        assert!(matches!(
+            build_pivot(&sheet, &config),
+            Err(PivotError::NonFiniteAggregate(_))
+        ));
+        sheet.set_cell_value(2, 0, "A".into());
+        assert!(matches!(
+            build_pivot(&sheet, &config),
+            Err(PivotError::NonFiniteAggregate(_))
+        ));
+
+        // Distinct column groups keep the buckets finite while their row total overflows.
+        sheet.set_cell_value(1, 1, "X".into());
+        sheet.set_cell_value(2, 1, "Y".into());
+        config.column_fields = base_config().column_fields;
+        config.data_range.2 = 3; // The zero makes the overall total finite, but A still overflows.
+        assert!(matches!(
+            build_pivot(&sheet, &config),
+            Err(PivotError::NonFiniteAggregate(_))
+        ));
+    }
+
+    #[test]
+    fn pivot_totals_use_source_values_for_unequal_groups() {
+        let mut sheet = Sheet::new("Totals");
+        for (row, group, value) in [(1, "A", "10"), (2, "A", "20"), (3, "B", "30")] {
+            sheet.set_cell_value(row, 0, group.into());
+            sheet.set_cell_value(row, 2, value.into());
+        }
+        sheet.set_cell_value(1, 3, "4".into());
+        sheet.set_cell_value(3, 3, "8".into());
+        let mut config = base_config();
+        config.data_range = (0, 0, 3, 3);
+        config.column_fields.clear();
+        config.value_fields = [
+            Aggregation::Average,
+            Aggregation::Min,
+            Aggregation::Max,
+            Aggregation::Product,
+        ]
+        .into_iter()
+        .map(|aggregation| PivotValueField {
+            column: 2,
+            label: "Amount".into(),
+            aggregation,
+        })
+        .collect();
+        config.value_fields.push(PivotValueField {
+            column: 3,
+            label: "Quantity".into(),
+            aggregation: Aggregation::Average,
+        });
+        let result = build_pivot(&sheet, &config).unwrap();
+        assert_eq!(result.grand_totals_row, vec![20.0, 10.0, 30.0, 6000.0, 6.0]);
+        assert_eq!(
+            result.grand_totals_col,
+            vec![
+                vec![15.0, 10.0, 20.0, 200.0, 4.0],
+                vec![30.0, 30.0, 30.0, 30.0, 8.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn pivot_totals_respect_filters_sparse_cells_zero_and_negatives() {
+        let mut sheet = Sheet::new("Totals");
+        for (row, group, column, value, filter) in [
+            (1, "A", "X", Some("-2"), "keep"),
+            (2, "A", "Y", Some("0"), "keep"),
+            (3, "A", "Y", Some("6"), "keep"),
+            (4, "B", "X", Some("text"), "keep"),
+            (5, "B", "Y", None, "keep"),
+            (6, "B", "X", Some("100"), "exclude"),
+            (7, "B", "X", Some("NaN"), "keep"),
+            (8, "B", "Y", Some("inf"), "keep"),
+        ] {
+            sheet.set_cell_value(row, 0, group.into());
+            sheet.set_cell_value(row, 1, column.into());
+            if let Some(value) = value {
+                sheet.set_cell_value(row, 2, value.into());
+            }
+            sheet.set_cell_value(row, 3, filter.into());
+        }
+        let mut config = base_config();
+        config.data_range = (0, 0, 8, 3);
+        config.filter_field = Some(PivotField {
+            column: 3,
+            label: "Filter".into(),
+        });
+        config.filter_values = vec!["keep".into()];
+        config.value_fields = [
+            Aggregation::Sum,
+            Aggregation::Count,
+            Aggregation::CountNumbers,
+            Aggregation::CountNonEmpty,
+            Aggregation::Average,
+            Aggregation::Min,
+            Aggregation::Max,
+            Aggregation::Product,
+        ]
+        .into_iter()
+        .map(|aggregation| PivotValueField {
+            column: 2,
+            label: "Amount".into(),
+            aggregation,
+        })
+        .collect();
+        let result = build_pivot(&sheet, &config).unwrap();
+        assert_eq!(result.row_headers, vec!["A", "B"]);
+        assert_eq!(
+            result.grand_totals_row,
+            vec![4.0, 3.0, 3.0, 3.0, 4.0 / 3.0, -2.0, 6.0, 0.0]
+        );
+        assert_eq!(result.grand_totals_col[0], result.grand_totals_row);
+        assert_eq!(result.grand_totals_col[1], vec![0.0; 8]);
+        assert_eq!(
+            result.data[0][0],
+            vec![-2.0, 1.0, 1.0, 1.0, -2.0, -2.0, -2.0, -2.0]
+        );
+        assert_eq!(
+            result.data[0][1],
+            vec![6.0, 2.0, 2.0, 2.0, 3.0, 0.0, 6.0, 0.0]
+        );
+        assert_eq!(result.data[1][0], vec![0.0; 8]);
+        assert_eq!(result.data[1][1], vec![0.0; 8]);
     }
 
     #[test]

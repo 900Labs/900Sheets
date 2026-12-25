@@ -146,6 +146,8 @@ Chart previews replace characters that SVG cannot represent. The original workbo
 
 Pivot creation validates the selected range, header row, and field columns before scanning data. A pivot configuration is limited to 64 fields and 1,000,000 value lookups. Active filters have a separate limit of 1,000,000 units of work, counting filter entries, row lookups, and UTF-8 bytes in the filter values and selected filter column. Pivot results above 200,000 sheet cells, including headers and totals, are rejected before allocation or pivot-sheet creation.
 
+Each pivot value field has one overall total. Group results and totals use the same aggregation on the finite numeric values that pass the pivot filter. Each source value carries equal weight in an average. Empty groups display zero and contribute no values to the total. If a calculation returns a nonfinite result, pivot creation reports an error before adding a sheet. Generated sheets contain static values.
+
 ## Interface language and accessibility
 
 The locale setting persists English, Swedish, or Spanish labels for grid navigation and core accessibility text. It does not translate workbook content or the complete application interface. The grid exposes row and column counts, indexed headers and cells, active-cell ownership, selection state, and localized cell labels. Dialogs trap keyboard focus and restore focus when closed. These behaviors improve access but do not constitute certification against every assistive-technology combination.
