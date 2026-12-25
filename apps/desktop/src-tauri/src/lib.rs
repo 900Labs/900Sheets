@@ -2159,10 +2159,19 @@ fn edit_sheet_structure(
     operation: String,
     index: u32,
     state: State<AppState>,
-    comments: State<'_, Mutex<SheetComments>>,
+    _comments: State<'_, Mutex<SheetComments>>,
+) -> Result<(), String> {
+    edit_sheet_structure_inner(state.inner(), sheet_id, &operation, index)
+}
+
+fn edit_sheet_structure_inner(
+    state: &AppState,
+    sheet_id: u32,
+    operation: &str,
+    index: u32,
 ) -> Result<(), String> {
     use sheets_core::sheet::StructureEdit;
-    let edit = match operation.as_str() {
+    let edit = match operation {
         "insert_row" => StructureEdit::InsertRow(index),
         "delete_row" => StructureEdit::DeleteRow(index),
         "insert_column" => StructureEdit::InsertColumn(index),
@@ -2175,22 +2184,40 @@ fn edit_sheet_structure(
         StructureEdit::InsertColumn(_) => ProtectionAction::InsertCols,
         StructureEdit::DeleteColumn(_) => ProtectionAction::DeleteCols,
     };
-    ensure_can_perform_protected_action(state.inner(), sheet_id, action)?;
-    let _ = comments;
-    with_pending_mutation(state.inner(), |pending| {
+    ensure_can_perform_protected_action(state, sheet_id, action)?;
+    with_pending_mutation(state, |pending| {
+        if sheet_id as usize >= pending.workbook.sheet_count() {
+            return Err(format!("Sheet {sheet_id} not found"));
+        }
+        let has_comments = pending
+            .comments
+            .comments
+            .keys()
+            .any(|(candidate, _, _)| *candidate == sheet_id);
+        let has_lock_overrides = pending
+            .cell_locks
+            .get(sheet_id as usize)
+            .map(|manager| manager.iter_overrides().next().is_some())
+            .unwrap_or(false);
+        if has_comments || has_lock_overrides {
+            let mut unsupported = Vec::new();
+            if has_comments {
+                unsupported.push("comments");
+            }
+            if has_lock_overrides {
+                unsupported.push("cell lock settings");
+            }
+            return Err(format!(
+                "This sheet has {} that row and column edits cannot preserve yet. Remove them first, or work in a separate sheet.",
+                unsupported.join(" and ")
+            ));
+        }
         let mut candidate = pending.workbook.clone();
         if !candidate.apply_sheet_structure_edit(sheet_id as usize, edit) {
             return Err(format!("Sheet {sheet_id} not found"));
         }
         pending.dep_graph = dependency_graphs_for_workbook(&candidate)?;
         pending.workbook = candidate;
-        if let Some(manager) = pending.cell_locks.get_mut(sheet_id as usize) {
-            manager.clear();
-        }
-        pending
-            .comments
-            .comments
-            .retain(|(candidate, _, _), _| *candidate != sheet_id);
         Ok(())
     })
 }
@@ -3436,12 +3463,20 @@ fn create_pivot(
     config: PivotConfig,
     state: State<AppState>,
 ) -> Result<PivotResult, String> {
-    ensure_can_perform_live(state.inner(), sheet_id, ProtectionAction::UsePivot)?;
+    create_pivot_inner(state.inner(), sheet_id, &config)
+}
+
+fn create_pivot_inner(
+    state: &AppState,
+    sheet_id: u32,
+    config: &PivotConfig,
+) -> Result<PivotResult, String> {
+    ensure_can_perform_live(state, sheet_id, ProtectionAction::UsePivot)?;
     let wb = state.workbook.lock().map_err(|e| e.to_string())?;
     let sheet = wb
         .sheet(sheet_id as usize)
         .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
-    sheets_pivot::build_pivot(sheet, &config).map_err(|e| e.to_string())
+    sheets_pivot::build_pivot(sheet, config).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3450,8 +3485,16 @@ fn create_pivot_sheet(
     config: PivotConfig,
     state: State<AppState>,
 ) -> Result<Vec<SheetInfo>, String> {
-    ensure_can_perform_protected_action(state.inner(), sheet_id, ProtectionAction::UsePivot)?;
-    with_pending_mutation(state.inner(), |pending| {
+    create_pivot_sheet_inner(state.inner(), sheet_id, config)
+}
+
+fn create_pivot_sheet_inner(
+    state: &AppState,
+    sheet_id: u32,
+    config: PivotConfig,
+) -> Result<Vec<SheetInfo>, String> {
+    ensure_can_perform_protected_action(state, sheet_id, ProtectionAction::UsePivot)?;
+    with_pending_mutation(state, |pending| {
         let mut candidate = pending.workbook.clone();
         let result = sheets_pivot::build_pivot(
             candidate
@@ -3472,20 +3515,21 @@ fn add_pivot_result_sheet(
     source_sheet: usize,
     result: &PivotResult,
 ) -> Result<usize, String> {
-    let preferred_pivot_name = format!(
-        "Pivot ({})",
-        workbook
-            .sheet(source_sheet)
-            .map(|sheet| sheet.name())
-            .ok_or_else(|| format!("Sheet {source_sheet} not found"))?
-    );
+    let source = workbook
+        .sheet(source_sheet)
+        .ok_or_else(|| format!("Sheet {source_sheet} not found"))?;
+    let preferred_pivot_name = format!("Pivot ({})", source.name());
+    sheets_pivot::validate_pivot_output(result, source.max_rows(), source.max_cols(), 0, 0)
+        .map_err(|error| error.to_string())?;
     let pivot_name = workbook.next_available_sheet_name(&preferred_pivot_name);
     let index = workbook
         .add_sheet(pivot_name)
         .map_err(|error| error.to_string())?;
-    if let Some(pivot_sheet) = workbook.sheet_mut(index) {
-        sheets_pivot::write_pivot_to_sheet(pivot_sheet, result, 0, 0);
-    }
+    let pivot_sheet = workbook
+        .sheet_mut(index)
+        .ok_or_else(|| format!("Sheet {index} not found"))?;
+    sheets_pivot::write_pivot_to_sheet(pivot_sheet, result, 0, 0)
+        .map_err(|error| error.to_string())?;
     Ok(index)
 }
 
@@ -3501,6 +3545,11 @@ fn get_pivot_columns(
     let sheet = wb
         .sheet(sheet_id as usize)
         .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
+    bounded_range_cells(
+        sheet,
+        (header_row, start_col, header_row, end_col),
+        "Pivot columns",
+    )?;
     Ok(
         sheets_pivot::auto_detect_columns(sheet, header_row, start_col, end_col)
             .into_iter()
@@ -4062,10 +4111,38 @@ fn lock_cell_range(
     locked: bool,
     state: State<AppState>,
 ) -> Result<(), String> {
-    with_pending_mutation(state.inner(), |pending| {
+    lock_cell_range_inner(
+        state.inner(),
+        sheet_id,
+        start_row,
+        start_col,
+        end_row,
+        end_col,
+        locked,
+    )
+}
+
+fn lock_cell_range_inner(
+    state: &AppState,
+    sheet_id: u32,
+    start_row: u32,
+    start_col: u32,
+    end_row: u32,
+    end_col: u32,
+    locked: bool,
+) -> Result<(), String> {
+    with_pending_mutation(state, |pending| {
         let sheet_count = pending.workbook.sheet_count();
         if sheet_id as usize >= sheet_count {
             return Err(format!("Sheet {} not found", sheet_id));
+        }
+        let operation = if locked { "Lock range" } else { "Unlock range" };
+        {
+            let sheet = pending
+                .workbook
+                .sheet(sheet_id as usize)
+                .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
+            bounded_range_cells(sheet, (start_row, start_col, end_row, end_col), operation)?;
         }
         while pending.cell_locks.len() < sheet_count {
             pending.cell_locks.push(CellLockManager::new());
@@ -4887,6 +4964,163 @@ mod tests {
         assert_eq!(comments.comments.get(&(1, 0, 0)).unwrap().text, "sheet 2");
     }
 
+    fn seed_structural_metadata(
+        state: &AppState,
+        comments: &Mutex<SheetComments>,
+        sheet_id: u32,
+        with_comments: bool,
+        with_locks: bool,
+    ) {
+        if with_comments {
+            comments.lock().unwrap().comments.insert(
+                (sheet_id, 0, 0),
+                CellComment {
+                    row: 0,
+                    col: 0,
+                    text: "keep".into(),
+                    author: "tester".into(),
+                    visible: false,
+                },
+            );
+        }
+        if with_locks {
+            let mut locks = state.cell_locks.lock().unwrap();
+            while locks.len() <= sheet_id as usize {
+                locks.push(CellLockManager::new());
+            }
+            locks[sheet_id as usize].set_locked(1, 1, false);
+        }
+    }
+
+    #[test]
+    fn structural_edits_reject_sheets_with_comments_or_lock_overrides() {
+        for (with_comments, with_locks, expected) in [
+            (true, false, "comments"),
+            (false, true, "cell lock settings"),
+            (true, true, "comments and cell lock settings"),
+        ] {
+            for operation in ["insert_row", "delete_row", "insert_column", "delete_column"] {
+                let state = test_state();
+                let comments = Mutex::new(SheetComments::default());
+                state.workbook.lock().unwrap().add_sheet("Other").unwrap();
+                {
+                    let mut workbook = state.workbook.lock().unwrap();
+                    workbook
+                        .sheet_mut(0)
+                        .unwrap()
+                        .set_cell_value(0, 0, "keep".into());
+                    workbook
+                        .sheet_mut(1)
+                        .unwrap()
+                        .set_cell_value(0, 0, "other".into());
+                }
+                seed_structural_metadata(&state, &comments, 0, with_comments, with_locks);
+
+                begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+                set_cell_value_in_workbook(&state, 0, 2, 2, "before".into()).unwrap();
+                commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+                let undo_before = state.history.lock().unwrap().undo.len();
+                assert_eq!(undo_before, 1);
+
+                begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+                let error = edit_sheet_structure_inner(&state, 0, operation, 0).unwrap_err();
+                assert!(
+                    error.contains("cannot preserve yet"),
+                    "{operation}: {error}"
+                );
+                assert!(error.contains(expected), "{operation}: {error}");
+                {
+                    let history = state.history.lock().unwrap();
+                    assert_eq!(history.undo.len(), undo_before);
+                    let pending = history.pending.as_ref().unwrap();
+                    let sheet = pending.workbook.sheet(0).unwrap();
+                    assert_eq!(sheet.cell_value(0, 0), Some("keep".into()));
+                    assert_eq!(sheet.cell_value(2, 2), Some("before".into()));
+                    assert_eq!(pending.comments.comments.len(), usize::from(with_comments));
+                    let lock_count = pending
+                        .cell_locks
+                        .first()
+                        .map(|manager| manager.iter_overrides().count())
+                        .unwrap_or(0);
+                    assert_eq!(lock_count, usize::from(with_locks));
+                }
+                abort_transaction(&state).unwrap();
+
+                assert_eq!(state.history.lock().unwrap().undo.len(), undo_before);
+                let workbook = state.workbook.lock().unwrap();
+                assert_eq!(
+                    workbook.sheet(0).unwrap().cell_value(0, 0),
+                    Some("keep".into())
+                );
+                assert_eq!(
+                    workbook.sheet(1).unwrap().cell_value(0, 0),
+                    Some("other".into())
+                );
+                drop(workbook);
+                assert_eq!(
+                    comments.lock().unwrap().comments.len(),
+                    usize::from(with_comments)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_structural_edits_work_when_another_sheet_has_comments_and_locks() {
+        for operation in ["insert_row", "delete_row", "insert_column", "delete_column"] {
+            let state = test_state();
+            let comments = Mutex::new(SheetComments::default());
+            state.workbook.lock().unwrap().add_sheet("Other").unwrap();
+            {
+                let mut workbook = state.workbook.lock().unwrap();
+                workbook
+                    .sheet_mut(0)
+                    .unwrap()
+                    .set_cell_value(2, 2, "first".into());
+                workbook
+                    .sheet_mut(1)
+                    .unwrap()
+                    .set_cell_value(0, 0, "other".into());
+            }
+            seed_structural_metadata(&state, &comments, 1, true, true);
+
+            begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+            edit_sheet_structure_inner(&state, 0, operation, 0).unwrap();
+            commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+
+            {
+                let workbook = state.workbook.lock().unwrap();
+                let sheet = workbook.sheet(0).unwrap();
+                assert!(sheet.iter_cells().any(|(_, cell)| cell.raw == "first"));
+                assert_eq!(
+                    workbook.sheet(1).unwrap().cell_value(0, 0),
+                    Some("other".into())
+                );
+            }
+            assert_eq!(comments.lock().unwrap().comments.len(), 1);
+            assert!(state
+                .cell_locks
+                .lock()
+                .unwrap()
+                .get(1)
+                .map(|manager| !manager.is_locked(1, 1))
+                .unwrap_or(false));
+
+            restore_history_transaction(&state, &comments, false).unwrap();
+            assert_eq!(
+                state
+                    .workbook
+                    .lock()
+                    .unwrap()
+                    .sheet(0)
+                    .unwrap()
+                    .cell_value(2, 2),
+                Some("first".into())
+            );
+            assert_eq!(comments.lock().unwrap().comments.len(), 1);
+        }
+    }
+
     #[test]
     fn imported_workbook_dependency_rebuild_rejects_existing_cycle() {
         let mut workbook = Workbook::new();
@@ -5403,6 +5637,133 @@ mod tests {
 
         assert_eq!(workbook.sheet(1).unwrap().name(), "Pivot (Data)");
         assert_eq!(workbook.sheet(2).unwrap().name(), "Pivot (Data) 2");
+    }
+
+    fn pivot_config(
+        data_range: (u32, u32, u32, u32),
+        row_column: u32,
+        column_column: Option<u32>,
+        value_column: u32,
+    ) -> PivotConfig {
+        PivotConfig {
+            source_sheet: 0,
+            data_range,
+            header_row: data_range.0,
+            row_fields: vec![sheets_pivot::PivotField {
+                column: row_column,
+                label: "Row".into(),
+            }],
+            column_fields: column_column
+                .map(|column| {
+                    vec![sheets_pivot::PivotField {
+                        column,
+                        label: "Column".into(),
+                    }]
+                })
+                .unwrap_or_default(),
+            value_fields: vec![sheets_pivot::PivotValueField {
+                column: value_column,
+                label: "Amount".into(),
+                aggregation: sheets_pivot::Aggregation::Sum,
+            }],
+            filter_field: None,
+            filter_values: Vec::new(),
+        }
+    }
+
+    fn seed_pivot_sheet(state: &AppState) {
+        let mut workbook = state.workbook.lock().unwrap();
+        let sheet = workbook.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "Row".into());
+        sheet.set_cell_value(0, 1, "Column".into());
+        sheet.set_cell_value(0, 2, "Amount".into());
+        for row in 1..=1_000u32 {
+            sheet.set_cell_value(row, 0, format!("r{row}"));
+            sheet.set_cell_value(row, 1, format!("c{row}"));
+            sheet.set_cell_value(row, 2, row.to_string());
+        }
+    }
+
+    #[test]
+    fn pivot_sheet_rejects_output_above_limit_without_creating_a_partial_sheet() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        seed_pivot_sheet(&state);
+        let config = pivot_config((0, 0, 1_000, 2), 0, Some(1), 2);
+
+        assert!(create_pivot_inner(&state, 0, &config)
+            .unwrap_err()
+            .contains("Pivot result would contain"));
+
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        let error = match create_pivot_sheet_inner(&state, 0, config) {
+            Err(error) => error,
+            Ok(_) => panic!("expected pivot output limit error"),
+        };
+        assert!(error.contains("Pivot result would contain"), "{error}");
+        assert_eq!(state.workbook.lock().unwrap().sheet_count(), 1);
+        with_pending_mutation(&state, |pending| {
+            assert_eq!(pending.workbook.sheet_count(), 1);
+            Ok(())
+        })
+        .unwrap();
+        abort_transaction(&state).unwrap();
+        assert_eq!(state.workbook.lock().unwrap().sheet_count(), 1);
+    }
+
+    #[test]
+    fn pivot_sheet_rejects_invalid_selection_without_creating_a_partial_sheet() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        seed_pivot_sheet(&state);
+        for config in [
+            pivot_config((0, 0, 1_000_000, 2), 0, Some(1), 2),
+            pivot_config((0, 0, 1_000, 2), 9, Some(1), 2),
+        ] {
+            begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+            assert!(create_pivot_sheet_inner(&state, 0, config).is_err());
+            with_pending_mutation(&state, |pending| {
+                assert_eq!(pending.workbook.sheet_count(), 1);
+                Ok(())
+            })
+            .unwrap();
+            abort_transaction(&state).unwrap();
+        }
+        assert_eq!(state.workbook.lock().unwrap().sheet_count(), 1);
+    }
+
+    #[test]
+    fn pivot_sheet_creation_still_commits_expected_result() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            let sheet = workbook.sheet_mut(0).unwrap();
+            sheet.set_cell_value(0, 0, "Region".into());
+            sheet.set_cell_value(0, 1, "Product".into());
+            sheet.set_cell_value(0, 2, "Amount".into());
+            sheet.set_cell_value(1, 0, "North".into());
+            sheet.set_cell_value(1, 1, "Widget".into());
+            sheet.set_cell_value(1, 2, "100".into());
+            sheet.set_cell_value(2, 0, "South".into());
+            sheet.set_cell_value(2, 1, "Widget".into());
+            sheet.set_cell_value(2, 2, "200".into());
+        }
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        create_pivot_sheet_inner(&state, 0, pivot_config((0, 0, 2, 2), 0, Some(1), 2)).unwrap();
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        let workbook = state.workbook.lock().unwrap();
+        assert_eq!(workbook.sheet_count(), 2);
+        let pivot = workbook.sheet(1).unwrap();
+        assert_eq!(pivot.name(), "Pivot (Sheet1)");
+        assert_eq!(
+            pivot.cell_value(0, 1),
+            Some("Sum of Amount (Widget)".into())
+        );
+        assert_eq!(pivot.cell_value(1, 0), Some("North".into()));
+        assert_eq!(pivot.cell_value(1, 1), Some("100".into()));
+        assert_eq!(pivot.cell_value(3, 0), Some("Grand Total".into()));
+        assert_eq!(pivot.cell_value(3, 1), Some("300".into()));
     }
 
     #[test]
@@ -6399,6 +6760,88 @@ mod tests {
         assert!(write_atomic(&store.path(id).unwrap(), b"replacement").is_err());
         assert_eq!(std::fs::read_to_string(outside).unwrap(), "outside");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn lock_range_rejects_invalid_and_oversized_selections_and_preserves_overrides() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        lock_cell_range_inner(&state, 0, 0, 0, 0, 0, false).unwrap();
+        let overrides = |state: &AppState| {
+            with_pending_mutation(state, |pending| {
+                Ok(pending
+                    .cell_locks
+                    .first()
+                    .map(|manager| {
+                        let mut entries: Vec<_> = manager.iter_overrides().collect();
+                        entries.sort_unstable_by_key(|(coordinate, _)| *coordinate);
+                        entries
+                    })
+                    .unwrap_or_default())
+            })
+            .unwrap()
+        };
+        let before = overrides(&state);
+        assert_eq!(before, vec![((0, 0), false)]);
+
+        for locked in [true, false] {
+            let label = if locked { "Lock range" } else { "Unlock range" };
+            for (start_row, start_col, end_row, end_col) in [
+                (1, 0, 0, 0),
+                (0, 1, 0, 0),
+                (0, 0, 1_000_000, 0),
+                (0, 0, 0, 16_384),
+                (0, 0, u32::MAX, u32::MAX),
+                (0, 0, 400, 499),
+            ] {
+                let error = lock_cell_range_inner(
+                    &state, 0, start_row, start_col, end_row, end_col, locked,
+                )
+                .unwrap_err();
+                assert!(error.contains(label), "{error}");
+            }
+        }
+        assert_eq!(overrides(&state), before);
+
+        lock_cell_range_inner(&state, 0, 0, 0, 399, 499, false).unwrap();
+        let count = with_pending_mutation(&state, |pending| {
+            Ok(pending
+                .cell_locks
+                .first()
+                .map(|manager| manager.iter_overrides().count())
+                .unwrap_or(0))
+        })
+        .unwrap();
+        assert_eq!(count, 200_000);
+        abort_transaction(&state).unwrap();
+    }
+
+    #[test]
+    fn lock_range_success_persists_through_transaction_and_undo() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        lock_cell_range_inner(&state, 0, 0, 0, 1, 1, false).unwrap();
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(!state.cell_locks.lock().unwrap()[0].is_locked(0, 0));
+        assert!(!state.cell_locks.lock().unwrap()[0].is_locked(1, 1));
+        assert_eq!(state.history.lock().unwrap().undo.len(), 1);
+
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        lock_cell_range_inner(&state, 0, 0, 0, 0, 0, true).unwrap();
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(state.cell_locks.lock().unwrap()[0].is_locked(0, 0));
+        assert_eq!(state.history.lock().unwrap().undo.len(), 2);
+
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(lock_cell_range_inner(&state, 0, 0, 0, 400, 499, true).is_err());
+        abort_transaction(&state).unwrap();
+        assert!(state.cell_locks.lock().unwrap()[0].is_locked(0, 0));
+
+        restore_history_transaction(&state, &comments, false).unwrap();
+        assert!(!state.cell_locks.lock().unwrap()[0].is_locked(0, 0));
+        assert!(!state.cell_locks.lock().unwrap()[0].is_locked(1, 1));
     }
 
     #[test]

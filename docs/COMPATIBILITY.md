@@ -66,7 +66,7 @@ Opening a native workbook, XLSX, or JSON starts a new workbook session and clear
 
 Copying within 900Sheets rebases supported direct A1 formula references, including absolute/mixed references and quoted sheet names, while retaining string literals. Unsupported external, structured, or whole-row/whole-column reference forms are rejected when translation is required. A cut leaves its source intact until a successful same-sheet paste commits. Cut is rejected across sheets/sessions, after source changes, outside the grid, or when the workbook contains formulas whose move dependencies cannot yet be preserved. Use Copy for those cases. Clipboard data transfers cell values/formulas; it is not complete feature-object relocation.
 
-Row/column structural edits are rejected before mutation when active-sheet validation, conditional formatting, named ranges, imported tables/charts, chart previews, frozen panes or filters cannot be safely shifted. Those features are retained. Supported simple-sheet structural edits commit active entry drafts before moving coordinates. Metadata-aware structural editing remains follow-up work.
+Row/column structural edits are rejected before mutation when the target sheet has comments or cell lock overrides, or when active-sheet validation, conditional formatting, named ranges, imported tables/charts, chart previews, frozen panes or filters cannot be safely shifted. Those features are retained, and a rejected edit leaves cells, metadata, and undo history unchanged. Supported simple-sheet structural edits commit active entry drafts before moving coordinates. Metadata-aware structural editing remains follow-up work.
 
 History is bounded to 100 transactions and 64 MiB in aggregate. A single transaction is limited to 32 MiB of serialized history and 200,000 changed coordinates. Older transactions are evicted when aggregate limits are reached. A transaction that exceeds a per-operation limit, creates a dependency cycle, or fails backend-state validation is rejected without partially changing the live workbook or moving undo history.
 
@@ -134,7 +134,7 @@ There is no automated Microsoft Excel desktop runner in v0.5.0. Deterministic OO
 
 The workbook engine and virtualized desktop grid accept 1,000,000 rows and 16,384 columns, from `A1` through `XFD1000000`. Only a bounded viewport window is rendered at once. **Go To** accepts one cell or one normalized range inside those bounds. Frozen panes are limited to the first 20 rows and first 20 columns.
 
-Operations that must enumerate every coordinate in a selection are limited to 200,000 cells. This applies to range formatting, copy or cut, paste, sort, chart and pivot input, filters, duplicate removal, validation, conditional formatting, and range locks. Sort checks the selection area, including blanks, before the backend allocates sort rows and cells. Sparse deletion is limited to 200,000 populated cells.
+Operations that must enumerate every coordinate in a selection are limited to 200,000 cells. This applies to range formatting, copy or cut, paste, sort, chart and pivot input, filters, duplicate removal, validation, conditional formatting, and range locks. The Rust lock and unlock commands enforce the same grid bounds, ordering, and 200,000-cell limit as the UI. Sort checks the selection area, including blanks, before the backend allocates sort rows and cells. Sparse deletion is limited to 200,000 populated cells.
 
 CSV, JSON, and print output reject dense areas above 5,000,000 cells. Before export, preflight reports the estimated dense work and warns when it reaches 1,000,000 cells. This prevents a sparse high-coordinate cell from causing an unexpectedly large export. XLSX stays sparse, so its preflight reports stored cell and format coordinates instead of applying the dense-grid limit.
 
@@ -143,6 +143,8 @@ Validation, conditional formatting, named ranges, frozen panes, filters, and cha
 Chart creation and saved-preview regeneration are limited to 10,000 rows, 32 series, and 20,000 row-and-series combinations. They also cap scanned numeric cell text at 4 MiB, copied labels and settings at 1 MiB, and the rendered SVG at 4 MiB.
 
 Chart previews replace characters that SVG cannot represent. The original workbook cells and chart settings retain their text.
+
+Pivot creation validates the selected range, header row, and field columns before scanning data. A pivot configuration is limited to 64 fields and 1,000,000 value lookups. Active filters have a separate limit of 1,000,000 units of work, counting filter entries, row lookups, and UTF-8 bytes in the filter values and selected filter column. Pivot results above 200,000 sheet cells, including headers and totals, are rejected before allocation or pivot-sheet creation.
 
 ## Interface language and accessibility
 

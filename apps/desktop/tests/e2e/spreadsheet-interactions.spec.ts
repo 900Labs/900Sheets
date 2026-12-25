@@ -359,6 +359,14 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
             return null
           case 'remove_cell_comment':
             return comments.delete(commentKeyFor(args.sheetId, args.row, args.col))
+          case 'edit_sheet_structure': {
+            const sheetId = Number(args.sheetId ?? 0)
+            const hasComments = Array.from(comments.keys()).some((key) => key.startsWith(`${sheetId}:`))
+            if (hasComments) {
+              throw new Error('This sheet has comments that row and column edits cannot preserve yet. Remove them first, or work in a separate sheet.')
+            }
+            return null
+          }
           default:
             throw new Error(`Unrecognized Tauri command in test mock: ${cmd}`)
         }
@@ -1387,6 +1395,18 @@ test('structural edits reject named range metadata before dispatch and preserve 
   await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
   await page.getByRole('button', { name: 'Named Ranges...' }).click()
   await expect(page.getByText('Revenue', { exact: true })).toBeVisible()
+})
+
+test('structural edits show the backend rejection message when comments cannot be preserved', async ({ page }) => {
+  await openWorkbook(page)
+  await enterCellText(page, 'A1', 'retained')
+  for (const action of ['Insert Row Above', 'Delete Row', 'Insert Column Left', 'Delete Column']) {
+    await page.locator('.menu-bar button').filter({ hasText: /^Insert$/ }).click()
+    await page.getByRole('button', { name: action, exact: true }).click()
+    await expect(page.locator('.toolbar-status')).toContainText('cannot preserve yet')
+    await expect(page.locator('.toolbar-status')).toContainText('comments')
+  }
+  await expect(cell(page, 'A1')).toHaveText('retained')
 })
 
 test('structural commands flush the formula bar draft before changing coordinates', async ({ page }) => {
