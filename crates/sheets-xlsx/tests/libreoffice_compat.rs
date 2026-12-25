@@ -20,7 +20,13 @@ fn libreoffice_can_open_and_resave_exported_workbook() {
     std::fs::create_dir_all(&profile_dir).unwrap();
     let source = root.join("compat.xlsx");
 
-    let fixture = community_budget_compatibility_fixture();
+    let mut fixture = community_budget_compatibility_fixture();
+    let escaped_text = "_x0041\u{c} _x0041\r _x000C_";
+    fixture
+        .workbook
+        .sheet_mut(0)
+        .unwrap()
+        .set_cell_value(10, 0, escaped_text.into());
     let document = XlsxDocument {
         workbook: fixture.workbook,
         sheet_features: fixture
@@ -70,6 +76,16 @@ fn libreoffice_can_open_and_resave_exported_workbook() {
             .unwrap()
             .bold,
         Some(true)
+    );
+    assert_eq!(
+        reopened
+            .workbook
+            .sheet(0)
+            .unwrap()
+            .cell_value(10, 0)
+            .as_deref(),
+        Some(escaped_text),
+        "LibreOffice must preserve literal escape prefixes adjacent to control characters"
     );
     assert_eq!(reopened.sheet_features[0].validations.len(), 1);
     assert_eq!(reopened.sheet_features[0].conditional_formats.len(), 1);

@@ -28,6 +28,10 @@ const MAX_ARCHIVE_MEMBERS: usize = 16_384;
 const MAX_PART_READS: usize = 32_768;
 const MAX_WORKSHEETS: usize = 1_024;
 const MAX_OWNED_TEXT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PRODUCER_PROPERTIES_BYTES: u64 = 4 * 1024;
+const SPREADSHEETML_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const EXTENDED_PROPERTIES_NS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
 
 #[derive(Clone, Copy)]
 pub(crate) struct ImportLimits {
@@ -94,6 +98,10 @@ impl<R: Read + std::io::Seek> PartReader<R> {
     }
 
     fn read(&mut self, name: &str) -> Result<String, XlsxError> {
+        self.read_with_entry_limit(name, self.limits.entry_bytes)
+    }
+
+    fn read_with_entry_limit(&mut self, name: &str, entry_limit: u64) -> Result<String, XlsxError> {
         self.reads_remaining = self
             .reads_remaining
             .checked_sub(1)
@@ -102,14 +110,12 @@ impl<R: Read + std::io::Seek> PartReader<R> {
             .members
             .get(name)
             .ok_or(zip::result::ZipError::FileNotFound)?;
-        let entry_limit = self.limits.entry_bytes;
+        let entry_limit = entry_limit.min(self.limits.entry_bytes);
         let byte_limit = self.bytes_remaining.min(entry_limit);
+        let decompressed_limit = self.limits.decompressed_bytes;
         let limit_exceeded = |size| {
-            if self.bytes_remaining < entry_limit {
-                limit_error(
-                    "total decompressed XLSX bytes",
-                    self.limits.decompressed_bytes,
-                )
+            if byte_limit < entry_limit {
+                limit_error("total decompressed XLSX bytes", decompressed_limit)
             } else {
                 XlsxError::FileTooLarge(size, entry_limit)
             }
@@ -121,11 +127,12 @@ impl<R: Read + std::io::Seek> PartReader<R> {
             .as_ref()
             .with_reader(&mut self.reader, Default::default())?;
         let mut content = Vec::new();
-        file.take(byte_limit + 1).read_to_end(&mut content)?;
+        let result = file.take(byte_limit + 1).read_to_end(&mut content);
+        self.bytes_remaining = self.bytes_remaining.saturating_sub(content.len() as u64);
+        result?;
         if content.len() as u64 > byte_limit {
             return Err(limit_exceeded(content.len() as u64));
         }
-        self.bytes_remaining -= content.len() as u64;
         String::from_utf8(content).map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error()).into()
         })
@@ -262,6 +269,7 @@ fn read_shared_strings<R: Read + std::io::Seek>(
 
     let doc = Document::parse(&xml)?;
     let mut strings = Vec::new();
+    let mut is_calc = None;
 
     for node in doc
         .root_element()
@@ -271,12 +279,63 @@ fn read_shared_strings<R: Read + std::io::Seek>(
         let text = node
             .descendants()
             .filter(|n| n.has_tag_name("t"))
-            .filter_map(|n| n.text())
+            .filter_map(|n| n.text().map(|text| (n, text)))
+            .map(|(n, text)| {
+                if node.has_tag_name((SPREADSHEETML_NS, "si"))
+                    && n.has_tag_name((SPREADSHEETML_NS, "t"))
+                    && n.parent() == Some(node)
+                {
+                    crate::xstring::decode_with_calc_recovery(text, || {
+                        *is_calc.get_or_insert_with(|| calc_wrote_workbook(archive))
+                    })
+                } else {
+                    crate::xstring::decode(text)
+                }
+            })
             .collect::<String>();
         strings.push(text);
     }
 
     Ok(strings)
+}
+
+fn calc_wrote_workbook<R: Read + std::io::Seek>(archive: &mut PartReader<R>) -> bool {
+    let path = "docProps/app.xml";
+    if !archive.members.contains_key(path) {
+        return false;
+    }
+    let Ok(xml) = archive.read_with_entry_limit(path, MAX_PRODUCER_PROPERTIES_BYTES) else {
+        return false;
+    };
+    let Ok(doc) = Document::parse(&xml) else {
+        return false;
+    };
+    let root = doc.root_element();
+    if !root.has_tag_name((EXTENDED_PROPERTIES_NS, "Properties")) {
+        return false;
+    }
+    let mut applications = root
+        .children()
+        .filter(|node| node.has_tag_name((EXTENDED_PROPERTIES_NS, "Application")));
+    let Some(application) = applications.next() else {
+        return false;
+    };
+    if applications.next().is_some() || application.children().any(|node| node.is_element()) {
+        return false;
+    }
+    let Some((product, rest)) = application.text().and_then(|text| text.split_once('/')) else {
+        return false;
+    };
+    let Some((version, platform_and_build)) = rest.split_once('$') else {
+        return false;
+    };
+    let Some((platform, build)) = platform_and_build.split_once(" LibreOffice_project/") else {
+        return false;
+    };
+    matches!(product, "LibreOffice" | "LibreOfficeDev")
+        && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && !platform.is_empty()
+        && !build.is_empty()
 }
 
 fn read_workbook_xml<R: std::io::Read + std::io::Seek>(
@@ -1513,11 +1572,12 @@ fn parse_sheet_xml(
                                 .descendants()
                                 .filter(|node| node.has_tag_name("t"))
                                 .filter_map(|node| node.text());
-                            let len = runs.clone().map(str::len).sum::<usize>();
-                            budget.charge(len * 2)?;
-                            CellValue::text(runs.collect::<String>())
+                            let text: String = runs.map(crate::xstring::decode).collect();
+                            budget.charge(text.len() * 2)?;
+                            CellValue::text(text)
                         } else {
                             let text = value_node.and_then(|n| n.text()).unwrap_or("");
+                            let text = crate::xstring::decode(text);
                             budget.charge(text.len() * 2)?;
                             CellValue::text(text)
                         }
@@ -1856,6 +1916,30 @@ mod tests {
     }
 
     #[test]
+    fn inline_runs_decode_independently_and_charge_decoded_bytes() {
+        let xml = r#"<worksheet><sheetData><row r="1">
+            <c r="A1" t="inlineStr"><is><r><t>_x00</t></r><r><t>0C_</t></r></is></c>
+            <c r="B1" t="inlineStr"><is><t>_x000C_</t></is></c>
+        </row></sheetData></worksheet>"#;
+        let limits = ImportLimits {
+            owned_text_bytes: 16,
+            ..LIMITS
+        };
+        let cells = parse_sheet_xml(xml, &[], &mut OwnedImportBudget::new(limits)).unwrap();
+        assert_eq!(cells[0].1.raw, "_x000C_");
+        assert_eq!(cells[1].1.raw, "\u{c}");
+        assert!(parse_sheet_xml(
+            xml,
+            &[],
+            &mut OwnedImportBudget::new(ImportLimits {
+                owned_text_bytes: 15,
+                ..LIMITS
+            })
+        )
+        .is_err());
+    }
+
+    #[test]
     fn cell_copy_budget_covers_text_and_translated_formulas() {
         let xml = r#"<worksheet><sheetData>
             <row r="1">
@@ -1950,6 +2034,53 @@ mod tests {
             read_shared_strings(&mut oversized),
             Err(XlsxError::FileTooLarge(6, 5))
         ));
+    }
+
+    #[test]
+    fn calc_overlap_recovery_requires_producer_metadata_and_plain_shared_text() {
+        let strings = format!(
+            r#"<sst xmlns="{SPREADSHEETML_NS}">
+                <si><t>_x0041_x000c_</t></si>
+                <si><r><t>_x0041_x000c_</t></r></si>
+            </sst>"#
+        );
+        let application = "LibreOffice/24.2.7.2$Linux_X86_64 LibreOffice_project/420$Build-2";
+        let properties = |value: &str| {
+            format!(
+                r#"<Properties xmlns="{EXTENDED_PROPERTIES_NS}"><Application>{value}</Application></Properties>"#
+            )
+        };
+        let valid = properties(application);
+        let other_producer = properties("Microsoft Excel");
+        let wrong_namespace = valid.replace(EXTENDED_PROPERTIES_NS, "urn:other");
+        let duplicated = properties(&format!(
+            "{application}</Application><Application>{application}"
+        ));
+        let oversized = properties(&format!("{application}{}", " ".repeat(4096)));
+
+        for (metadata, expected) in [
+            (Some(valid.as_str()), "_x0041\u{c}"),
+            (Some(other_producer.as_str()), "Ax000c_"),
+            (Some(wrong_namespace.as_str()), "Ax000c_"),
+            (Some(duplicated.as_str()), "Ax000c_"),
+            (Some(oversized.as_str()), "Ax000c_"),
+            (Some("<Properties>"), "Ax000c_"),
+            (None, "Ax000c_"),
+        ] {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("xl/sharedStrings.xml", options).unwrap();
+            zip.write_all(strings.as_bytes()).unwrap();
+            if let Some(metadata) = metadata {
+                zip.start_file("docProps/app.xml", options).unwrap();
+                zip.write_all(metadata.as_bytes()).unwrap();
+            }
+            let mut archive = PartReader::new(zip.finish().unwrap(), LIMITS).unwrap();
+            assert_eq!(
+                read_shared_strings(&mut archive).unwrap(),
+                [expected, "Ax000c_"]
+            );
+        }
     }
 
     #[test]

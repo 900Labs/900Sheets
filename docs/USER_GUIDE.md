@@ -44,7 +44,9 @@ When a range used by an aggregate contains an error, the aggregate shows that er
 
 Percentage is a postfix operator: `=10%` is `0.1` and `=200*10%` is `20`. Use `MOD(number, divisor)` for a remainder. Formulas are also bounded by input size, tokens, expression depth and calculation work; see [Compatibility](COMPATIBILITY.md) for the exact limits.
 
-For an exact `VLOOKUP`, use a rectangular table range and a return column numbered from 1. For example, `=VLOOKUP("Venue",A2:C4,2,FALSE)` looks for Venue in column A and returns the matching value from column B.
+`VLOOKUP` searches the first column of a rectangular range and returns a value from a column numbered from 1. `HLOOKUP` searches the first row and returns a value from a row numbered from 1. For example, `=VLOOKUP("Venue",A2:C4,2,FALSE)` finds Venue in column A and returns the matching value from column B. `=HLOOKUP("March",B1:E2,2,FALSE)` finds March in row 1 and returns the value below it.
+
+Use `FALSE` for an exact match. Use `TRUE` or omit the last argument to find the largest key at or below your lookup value in ascending data. Use `FALSE` in older `VLOOKUP` formulas that relied on the previous exact-match default.
 
 ## Start from a template
 

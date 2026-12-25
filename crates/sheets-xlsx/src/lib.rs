@@ -2,6 +2,7 @@ pub mod document;
 pub mod error;
 pub mod export;
 pub mod import;
+mod xstring;
 
 pub use document::{XlsxDocument, XlsxSheetFeatures};
 pub use error::XlsxError;
