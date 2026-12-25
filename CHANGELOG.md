@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Pivot tables now calculate Average, Min, Max and Product grand totals from the source values that pass the pivot filter. Recreate older pivot sheets to update their totals.
 - Native Save and crash recovery enforce the same 100 MiB limit as native Open before writing a file.
 - Aggregate formulas and other operations surface the first underlying error from a referenced range.
 - `IFNA` applies its fallback to individual `#N/A` values while preserving the other entries in a range.

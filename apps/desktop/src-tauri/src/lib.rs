@@ -5767,6 +5767,78 @@ mod tests {
     }
 
     #[test]
+    fn pivot_product_overflow_rejects_preview_and_sheet_without_partial_state() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            let sheet = workbook.sheet_mut(0).unwrap();
+            sheet.set_cell_value(0, 0, "Group".into());
+            sheet.set_cell_value(0, 1, "Amount".into());
+            for (row, group) in [(1, "A"), (2, "B")] {
+                sheet.set_cell_value(row, 0, group.into());
+                sheet.set_cell_value(row, 1, "1e200".into());
+            }
+        }
+        let mut config = pivot_config((0, 0, 2, 1), 0, None, 1);
+        config.value_fields[0].aggregation = sheets_pivot::Aggregation::Product;
+        assert!(create_pivot_inner(&state, 0, &config).is_err());
+
+        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert!(create_pivot_sheet_inner(&state, 0, config).is_err());
+        with_pending_mutation(&state, |pending| {
+            assert_eq!(pending.workbook.sheet_count(), 1);
+            Ok(())
+        })
+        .unwrap();
+        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+        assert_eq!(state.workbook.lock().unwrap().sheet_count(), 1);
+    }
+
+    #[test]
+    fn pivot_preview_and_committed_sheet_have_correct_grand_totals() {
+        use sheets_pivot::Aggregation;
+
+        for (aggregation, expected) in [
+            (Aggregation::Average, 20.0),
+            (Aggregation::Min, 10.0),
+            (Aggregation::Max, 30.0),
+            (Aggregation::Product, 6000.0),
+        ] {
+            let state = test_state();
+            let comments = Mutex::new(SheetComments::default());
+            {
+                let mut workbook = state.workbook.lock().unwrap();
+                let sheet = workbook.sheet_mut(0).unwrap();
+                sheet.set_cell_value(0, 0, "Group".into());
+                sheet.set_cell_value(0, 1, "Amount".into());
+                for (row, group, amount) in [(1, "A", "10"), (2, "A", "20"), (3, "B", "30")] {
+                    sheet.set_cell_value(row, 0, group.into());
+                    sheet.set_cell_value(row, 1, amount.into());
+                }
+            }
+            let mut config = pivot_config((0, 0, 3, 1), 0, None, 1);
+            config.value_fields[0].aggregation = aggregation.clone();
+            let preview = create_pivot_inner(&state, 0, &config).unwrap();
+            assert_eq!(preview.grand_totals_row, vec![expected], "{aggregation:?}");
+
+            begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+            create_pivot_sheet_inner(&state, 0, config).unwrap();
+            commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+            let workbook = state.workbook.lock().unwrap();
+            let pivot = workbook.sheet(1).unwrap();
+            let total_row =
+                preview.row_headers.len() as u32 + u32::from(!preview.column_headers.is_empty());
+            assert_eq!(pivot.cell_value(total_row, 0), Some("Grand Total".into()));
+            assert_eq!(
+                pivot.cell_value(total_row, 1),
+                Some(expected.to_string()),
+                "{aggregation:?}"
+            );
+        }
+    }
+
+    #[test]
     fn generated_desktop_sheet_uses_shared_allocator_after_rename() {
         let mut workbook = Workbook::new();
         workbook.rename_sheet(0, "Sheet2").unwrap();
