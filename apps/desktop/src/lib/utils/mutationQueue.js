@@ -15,7 +15,11 @@ export class MutationQueue {
         await operation()
       } catch (error) {
         this.#pendingErrors.push({ sequence, error })
-        await onError(error)
+        try {
+          await onError(error)
+        } catch {
+          // Reporting a failed edit must not block later edits or replace its error.
+        }
       }
     })
   }

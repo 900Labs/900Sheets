@@ -11,6 +11,9 @@
 
 ### Fixed
 
+- Saving a workbook skips reading unrelated backup files when rotating its five saved versions.
+- Later edits can proceed if reporting an earlier edit failure also fails. The original error still blocks the next save attempt that encounters it.
+- Small edits to ordinary values reuse formula dependencies and compare only the edited cells for undo history, reducing work on large sheets.
 - Pivot tables now calculate Average, Min, Max and Product grand totals from the source values that pass the pivot filter. Recreate older pivot sheets to update their totals.
 - Native Save and crash recovery enforce the same 100 MiB limit as native Open before writing a file.
 - Aggregate formulas and other operations surface the first underlying error from a referenced range.
