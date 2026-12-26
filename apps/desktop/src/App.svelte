@@ -70,7 +70,15 @@
   let formulaBarValue: string = $state('')
   let formulaBarDraftDirty: boolean = $state(false)
   let isSelecting: boolean = $state(false)
-  let clipboard: (ClipboardData & { sheetStableId: string; sessionGeneration: number; text: string; stale?: boolean }) | null = null
+  let clipboard: (ClipboardData & {
+    sourceRows: number[]
+    sheetStableId: string
+    sessionGeneration: number
+    text: string
+    written: Promise<boolean>
+    invalidated?: 'changed' | 'canceled'
+  }) | null = null
+  let clipboardWriteGeneration = 0
   let renamingSheetId: number | null = $state(null)
   let renameValue: string = $state('')
   let canUndo: boolean = $state(false)
@@ -755,6 +763,8 @@
   let sortAscending = $state(true)
   let sortDialogError = $state('')
   const sortTooLarge = $derived(rangeArea(sortRange) > MAX_DENSE_SELECTION_CELLS)
+  const sortHasHiddenRows = $derived(hasHiddenRows(sortRange.startRow, sortRange.endRow))
+  const hiddenSortMessage = 'Some selected rows are hidden. Use Clear Filter before sorting.'
   const sortRowCount = $derived(sortRange.endRow - sortRange.startRow + 1 - (sortHeaders ? 1 : 0))
   const sortColumnIndex = $derived(colIndexFromLabel(sortColumn))
   const sortColumnValid = $derived(sortColumnIndex !== null && sortColumnIndex >= sortRange.startCol && sortColumnIndex <= sortRange.endCol)
@@ -775,7 +785,7 @@
   const duplicateWarning = $derived.by(() => {
     if (rangeArea(duplicateRange) > MAX_DENSE_SELECTION_CELLS) return `Select at most ${MAX_DENSE_SELECTION_CELLS.toLocaleString()} cells.`
     if (duplicateRowCount < 2) return 'Select at least two data rows.'
-    if (hiddenRowIndexes.some(row => row >= duplicateRange.startRow && row <= duplicateRange.endRow)) {
+    if (hasHiddenRows(duplicateRange.startRow, duplicateRange.endRow)) {
       return 'Some selected rows are hidden. Clear the filter before removing duplicates.'
     }
     if (!duplicateKeys) return 'Enter each column letter once, using columns in the selected range.'
@@ -834,6 +844,8 @@
   let selectionLabel: string = $derived(
     rangeLabel(currentRange)
   )
+  const selectedHiddenRows = $derived(hiddenRowCount(currentRange.startRow, currentRange.endRow))
+  const selectedVisibleRows = $derived(currentRange.endRow - currentRange.startRow + 1 - selectedHiddenRows)
   let isMultiSelection: boolean = $derived(
     currentRange.startRow !== currentRange.endRow || currentRange.startCol !== currentRange.endCol
   )
@@ -855,8 +867,18 @@
     return path.split(/[\\/]/).pop() || path
   }
 
+  // Selection endpoints are logical row numbers, even when navigation skips a row.
+  function hiddenRowCount(startRow: number, endRow: number): number {
+    return countIndexesBefore(hiddenRowIndexes, endRow + 1) - countIndexesBefore(hiddenRowIndexes, startRow)
+  }
+
+  function hasHiddenRows(startRow: number, endRow: number): boolean {
+    return hiddenRowCount(startRow, endRow) > 0
+  }
+
   function calculateSelectionStats() {
     const r = normalizeRange(currentRange)
+    if (!selectedVisibleRows) return { count: 0, numericCount: 0, sum: 0, average: 0, min: 0, max: 0 }
     let count = 0
     let numericCount = 0
     let sum = 0
@@ -877,7 +899,7 @@
     for (const [key, raw] of Object.entries(cellContents)) {
       if (raw === '') continue
       const { row, col } = parseCellKey(key)
-      if (!rangeContains(r, row, col)) continue
+      if (!rangeContains(r, row, col) || hiddenRows[row]) continue
       count += 1
       const value = cellNumericValue(key)
       if (Number.isFinite(value)) {
@@ -1321,6 +1343,13 @@
       pendingCellChanges.set(key, edit)
       showPendingCellChange(key, edit)
     }
+    // Keep the bar in sync with the optimistic batch and any later rollback.
+    // A user may already be drafting a newer value when the request finishes.
+    function syncBatchFormulaBar() {
+      if (delivery !== 'awaited' || editingCell || formulaBarDraftDirty || !isCurrentSheet(sheet)) return
+      if (pending.has(cellKey(selectedRow, selectedCol))) formulaBarValue = selectedFormulaBarValue()
+    }
+    syncBatchFormulaBar()
     markDirty()
 
     function retirePendingChanges(restore: boolean = false) {
@@ -1370,6 +1399,7 @@
           // failure marker stops an overlapping save without consuming a retry.
           if (delivery === 'queued') throw error
         } finally {
+          syncBatchFormulaBar()
           resolve(committed)
         }
       }, async () => {})
@@ -1423,6 +1453,10 @@
 
   function getCellValue(row: number, col: number): string {
     return cellContents[cellKey(row, col)] ?? ''
+  }
+
+  function selectedFormulaBarValue(): string {
+    return sheetNeedsRetry || hiddenRows[selectedRow] ? '' : getCellValue(selectedRow, selectedCol)
   }
 
   function getCellDisplay(row: number, col: number): string {
@@ -1526,9 +1560,11 @@
 
   async function applyFormatToSelection(format: Partial<CellFormat>) {
     const r = normalizeRange(currentRange)
+    if (!selectedVisibleRows) return setStatus('Select a visible row or use Clear Filter before formatting.')
     if (!allowDenseRange(r, 'Format selection')) return
     const changes: Array<{ row: number; col: number; format: CellFormat }> = []
     for (let row = r.startRow; row <= r.endRow; row++) {
+      if (hiddenRows[row]) continue
       for (let col = r.startCol; col <= r.endCol; col++) {
         const key = cellKey(row, col)
         const existing = cellFormats[key] ?? {}
@@ -1607,6 +1643,11 @@
       sortDialogError = 'The selection changed. Reopen Sort Range and try again.'
       return
     }
+    if (hasHiddenRows(r.startRow, r.endRow)) {
+      if (fromDialog) sortDialogError = hiddenSortMessage
+      else setStatus(hiddenSortMessage)
+      return
+    }
     const col = fromDialog ? sortColumnIndex : r.startCol
     const startRow = r.startRow + (fromDialog && sortHeaders ? 1 : 0)
     if (sheetControlsPaused || col === null || col < r.startCol || col > r.endCol ||
@@ -1648,7 +1689,7 @@
     loadedSheet = null
     await refreshSheetData(sheet)
     sheetNeedsRetry = !loadedSheet
-    formulaBarValue = sheetNeedsRetry ? '' : getCellValue(selectedRow, selectedCol)
+    formulaBarValue = selectedFormulaBarValue()
     formulaBarDraftDirty = false
     if (sheetNeedsRetry) {
       errorMessage = ''
@@ -2035,6 +2076,7 @@
   }
 
   function startEdit(row: number, col: number, initialValue?: string, cursorPosition?: number) {
+    if (hiddenRows[row]) return setStatus('Select a visible row or use Clear Filter before editing.')
     editingCell = cellKey(row, col)
     editValue = initialValue ?? getCellValue(row, col)
     editFocusOptions = initialValue === undefined
@@ -2185,16 +2227,33 @@
     const cut = clipboard
     if (!cut?.isCut || (stableId !== undefined && cut.sheetStableId !== stableId)) return
     if (!edits || edits.some(({ row, col }) => rangeContains(cut.range, row, col))) {
-      cut.stale = true
+      cut.invalidated = 'changed'
+    }
+  }
+
+  async function writeClipboardText(text: string): Promise<boolean> {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      return false
     }
   }
 
   async function copySelection(isCut: boolean = false) {
-    if (!commitActiveDrafts()) return
-    const r = normalizeRange(currentRange)
-    if (!allowDenseRange(r, isCut ? 'Cut selection' : 'Copy selection')) return
+    // A rejected new selection must never move the previous Cut on the next Paste.
+    // Keep its TSV marker so the system clipboard cannot turn it into a plain paste.
+    if (clipboard?.isCut) clipboard.invalidated = 'canceled'
     // Supersede any pending paste before waiting for this Copy or Cut to finish.
     clipboardActionGeneration++
+    const write = ++clipboardWriteGeneration
+    if (!commitActiveDrafts()) return
+    const r = normalizeRange(currentRange)
+    if (isCut && hasHiddenRows(r.startRow, r.endRow)) {
+      setError('The cut selection contains hidden rows. Use Clear Filter first.', 'Cut unavailable')
+      return
+    }
+    if (!allowDenseRange(r, isCut ? 'Cut selection' : 'Copy selection')) return
     const sourceGrid = gridGeneration
     const sourceStableId = activeSheetStableId
     const sourceGeneration = sessionGeneration
@@ -2204,20 +2263,31 @@
       setError(error, 'Unable to copy cells')
       return
     }
-    if (sourceGrid !== gridGeneration || sourceStableId !== activeSheetStableId || sourceGeneration !== sessionGeneration) return
-    const size = rangeSize(r)
+    if (write !== clipboardWriteGeneration || sourceGrid !== gridGeneration
+      || sourceStableId !== activeSheetStableId || sourceGeneration !== sessionGeneration) return
     const cells: string[][] = []
-    for (let row = 0; row < size.rows; row++) {
+    const sourceRows: number[] = []
+    for (let row = r.startRow; row <= r.endRow; row++) {
+      if (hiddenRows[row]) continue
       const rowData: string[] = []
-      for (let col = 0; col < size.cols; col++) {
-        rowData.push(getCellValue(r.startRow + row, r.startCol + col))
+      for (let col = r.startCol; col <= r.endCol; col++) {
+        rowData.push(getCellValue(row, col))
       }
       cells.push(rowData)
+      sourceRows.push(row)
+    }
+    if (sourceRows.length === 0) {
+      setError('The selection contains only hidden rows. Select visible cells or use Clear Filter.', 'Copy unavailable')
+      return
     }
     const tsv = cells.map((row) => row.join('\t')).join('\n')
-    clipboard = { range: r, cells, isCut, sheetStableId: sourceStableId, sessionGeneration: sourceGeneration, text: tsv }
-    void navigator.clipboard?.writeText(tsv).catch(() => {})
-    setStatus(isCut ? 'Cut ready. Source cells stay in place until a successful paste in this sheet.' : `Copied ${rangeLabel(r)}`)
+    const written = writeClipboardText(tsv)
+    clipboard = { range: r, cells, sourceRows, isCut, sheetStableId: sourceStableId, sessionGeneration: sourceGeneration, text: tsv, written }
+    const message = isCut ? 'Cut ready. Source cells stay in place until a successful paste in this sheet.' : `Copied ${rangeLabel(r)}`
+    setStatus(message)
+    if (!await written && clipboard?.written === written && statusMessage === message) {
+      setStatus(`${message} System clipboard unavailable.`)
+    }
   }
 
   const moveCutCells = gridChange(async (cells: string[][], destination: CellRange, source: NonNullable<typeof clipboard>) => {
@@ -2229,7 +2299,10 @@
       if (source.sheetStableId !== sheet.stableId || source.sessionGeneration !== sheet.session) {
         throw new Error('Cut can move cells only within the original sheet and workbook. Use Copy to transfer cells between sheets.')
       }
-      if (source.stale) {
+      if (source.invalidated === 'canceled') {
+        throw new Error('The previous Cut was canceled. Copy or cut the intended cells again.')
+      }
+      if (source.invalidated === 'changed') {
         throw new Error('The cut source changed. Cut the selection again before pasting.')
       }
       if (!loadedSheet || !isCurrentSheet(loadedSheet)) {
@@ -2237,6 +2310,12 @@
       }
       const r = normalizeRange(destination)
       const size = rangeSize(source.range)
+      if (hasHiddenRows(source.range.startRow, source.range.endRow)) {
+        throw new Error('The cut source now contains hidden rows. Use Clear Filter before pasting.')
+      }
+      if (hasHiddenRows(r.startRow, r.startRow + size.rows - 1)) {
+        throw new Error('The cut destination contains hidden rows. Choose a visible rectangle or use Clear Filter.')
+      }
       const sameLocation = r.startRow === source.range.startRow && r.startCol === source.range.startCol
       for (let row = 0; row < cells.length; row++) {
         for (let col = 0; col < cells[row].length; col++) {
@@ -2287,7 +2366,7 @@
     loadedSheet = null
     await refreshSheetData(sheet)
     sheetNeedsRetry = !loadedSheet
-    formulaBarValue = sheetNeedsRetry ? '' : getCellValue(selectedRow, selectedCol)
+    formulaBarValue = selectedFormulaBarValue()
     formulaBarDraftDirty = false
     if (!committed) return
     if (sheetNeedsRetry) {
@@ -2310,15 +2389,26 @@
     }
     const r = normalizeRange(destination)
     const changes: CellValueChange[] = []
-    const rowDelta = source ? r.startRow - source.range.startRow : 0
     const colDelta = source ? r.startCol - source.range.startCol : 0
     try {
+      const boundedSelection = r.startRow < r.endRow && hasHiddenRows(r.startRow, r.endRow)
+      if (r.startRow === r.endRow && hiddenRows[r.startRow]) {
+        throw new Error('The paste destination is a hidden row. Select a visible cell or use Clear Filter.')
+      }
+      const lastRow = boundedSelection ? r.endRow : ROWS - 1
       const hasValidation = validationRules.length > 0
+      let targetRow = r.startRow
       for (let row = 0; row < cells.length; row++) {
+        while (targetRow <= lastRow && hiddenRows[targetRow]) targetRow++
+        if (targetRow > lastRow) {
+          throw new Error(hasHiddenRows(r.startRow, lastRow)
+            ? 'There are too few visible rows for the paste because some rows are hidden. Choose a larger destination or use Clear Filter.'
+            : 'The complete paste must fit inside the sheet. Choose an earlier destination cell.')
+        }
+        const rowDelta = source ? targetRow - source.sourceRows[row] : 0
         for (let col = 0; col < cells[row].length; col++) {
-          const targetRow = r.startRow + row
           const targetCol = r.startCol + col
-          if (targetRow >= ROWS || targetCol >= COLS) {
+          if (targetCol >= COLS) {
             throw new Error('The complete paste must fit inside the sheet. Choose an earlier destination cell.')
           }
           const newValue = source ? rebaseCopiedFormula(cells[row][col], rowDelta, colDelta) : cells[row][col]
@@ -2328,6 +2418,7 @@
           }
           changes.push({ row: targetRow, col: targetCol, value: newValue })
         }
+        targetRow++
       }
       await applyCellValueChanges(changes, 'Unable to paste cells', `Pasted ${clipboardArea} cell${clipboardArea === 1 ? '' : 's'}`)
     } catch (error) {
@@ -2361,6 +2452,8 @@
       await flushPendingMutations()
       if (!canApplyPaste()) return
       const source = clipboard
+      const written = !source || await source.written
+      if (source !== clipboard || !canApplyPaste()) return
       let text: string | null = null
       try {
         text = await navigator.clipboard.readText()
@@ -2374,6 +2467,12 @@
         await pasteCells(source.cells, destination, source)
         return
       }
+      if (!written) {
+        // A failed write may have left unrelated text on the system clipboard.
+        clipboard = null
+        setStatus('Paste canceled. The system clipboard was not updated. Copy again or paste again to use the system clipboard.')
+        return
+      }
       if (!text) return
       const rows = text.replace(/\r\n/g, '\n').split('\n')
       if (rows[rows.length - 1] === '') rows.pop()
@@ -2385,11 +2484,13 @@
 
   function deleteSelection() {
     if (editingCell) return
+    if (!selectedVisibleRows) return setStatus('Select a visible row or use Clear Filter before deleting.')
     const r = normalizeRange(currentRange)
     const changes: CellValueChange[] = []
     const size = rangeSize(r)
     if (size.rows * size.cols <= 4096) {
       for (let row = r.startRow; row <= r.endRow; row++) {
+        if (hiddenRows[row]) continue
         for (let col = r.startCol; col <= r.endCol; col++) {
           if (getCellValue(row, col) !== '') changes.push({ row, col, value: '' })
         }
@@ -2398,7 +2499,7 @@
       for (const key of Object.keys(cellContents)) {
         if (cellContents[key] === '') continue
         const { row, col } = parseCellKey(key)
-        if (row < r.startRow || row > r.endRow || col < r.startCol || col > r.endCol) continue
+        if (!rangeContains(r, row, col) || hiddenRows[row]) continue
         changes.push({ row, col, value: '' })
         if (changes.length > MAX_DENSE_SELECTION_CELLS) {
           setError(`Delete is limited to ${MAX_DENSE_SELECTION_CELLS.toLocaleString()} populated cells at a time.`, 'Delete unavailable')
@@ -2752,7 +2853,8 @@
     await refreshSheetData(currentSheetContext(), generation)
     if (generation !== sheetSelectionGeneration) return
     sheetNeedsRetry = !loadedSheet
-    selectCell(0, 0)
+    // A previous sheet's cursor can be below row one, which may itself be hidden.
+    selectCell(visibleRowAt(0, hiddenRowIndexes, ROWS) ?? 0, 0)
     sheetSelectionSucceeded = !sheetNeedsRetry
   }
 
@@ -2828,7 +2930,7 @@
     loadedSheet = null
     await refreshSheetData()
     sheetNeedsRetry = !loadedSheet
-    formulaBarValue = sheetNeedsRetry ? '' : getCellValue(selectedRow, selectedCol)
+    formulaBarValue = selectedFormulaBarValue()
   })
 
   function commitRename() {
@@ -3605,6 +3707,7 @@
         return
       }
       filterSummary = ''
+      formulaBarValue = getCellValue(selectedRow, selectedCol)
       setStatus('Filter cleared')
       return
     }
@@ -3641,6 +3744,13 @@
       filterDialogError = errorMessage
       return
     }
+    // Keep the original rectangle for reapplying the filter, even with no matches.
+    if (hiddenRows[selectedRow]) {
+      closeCommentPanelForContextChange()
+      const firstVisible = visibleRowAt(r.startRow - countIndexesBefore(hiddenRowIndexes, r.startRow), hiddenRowIndexes, ROWS)
+      if (firstVisible !== null && firstVisible <= r.endRow) selectedRow = firstVisible
+    }
+    formulaBarValue = selectedFormulaBarValue()
     filterSummary = `${matches.toLocaleString()} of ${total.toLocaleString()} data ${total === 1 ? 'row' : 'rows'} matched`
     setStatus(`Filter applied to ${rangeLabel(r)}. ${filterSummary}.`)
   })
@@ -3960,9 +4070,17 @@
     if (changed) setStatus('Panes unfrozen')
   }
 
+  function templateOverlapsFilter(rowCount: number) {
+    return hasHiddenRows(currentRange.startRow, currentRange.startRow + rowCount - 1)
+  }
+
   async function applyTemplate(key: string): Promise<boolean> {
     const template = STARTER_TEMPLATES.find((candidate) => candidate.id === key)
     if (!template) return false
+    if (templateOverlapsFilter(template.rows.length)) {
+      setStatus('The template would overwrite hidden rows. Choose a visible range or use Clear Filter.')
+      return false
+    }
     const start = normalizeRange(currentRange)
     try {
       const changes = templateCellChanges(key, start.startRow, start.startCol)
@@ -4180,6 +4298,7 @@
   }
 
   async function applyConditionalFormat() {
+    if (selectedHiddenRows) return
     try {
       const rule = buildConditionalRule()
       const range = tupleToRange(rule.range)
@@ -4816,6 +4935,7 @@
       <input
         type="text"
         bind:value={formulaBarValue}
+        disabled={!!hiddenRows[selectedRow]}
         oninput={() => { formulaBarDraftDirty = true }}
         onkeydown={handleFormulaBarKeydown}
         placeholder="Enter value or formula"
@@ -4988,8 +5108,11 @@
   <div class="status-bar" inert={controlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
     <span class="status-sheet-name" title={activeSheetName()}>{activeSheetName()}</span>
     <span class="status-selection">{rangeLabel(currentRange)}</span>
+    {#if selectedHiddenRows}
+      <span class="selection-visibility" aria-live="polite" title="Rows in the selection. Statistics include visible cells only.">{selectedVisibleRows.toLocaleString()} visible · {selectedHiddenRows.toLocaleString()} hidden</span>
+    {/if}
     {#if activeFilterLabel}
-      <span>Filter {activeFilterLabel}</span>
+      <span class="status-filter" title={activeFilterLabel}>Filter {activeFilterLabel}</span>
     {/if}
     {#if frozenRowCount || frozenColCount}
       <span>Frozen {frozenRowCount}R/{frozenColCount}C</span>
@@ -5104,7 +5227,13 @@
           <div class="panel-body form-grid sort-range-body">
             <div class="sort-range-summary">
               <span>Selected range</span><strong>{rangeLabel(sortRange)}</strong>
-              <span aria-live="polite">{sortRowCount.toLocaleString()} data {sortRowCount === 1 ? 'row' : 'rows'} to sort</span>
+              <span aria-live="polite">
+                {#if sortHasHiddenRows}
+                  {selectedVisibleRows.toLocaleString()} visible · {selectedHiddenRows.toLocaleString()} hidden
+                {:else}
+                  {sortRowCount.toLocaleString()} data {sortRowCount === 1 ? 'row' : 'rows'} to sort
+                {/if}
+              </span>
             </div>
             <label class="check-row"><input type="checkbox" bind:checked={sortHeaders} disabled={gridChangeInProgress} /> My data has headers</label>
             <div class="sort-range-fields">
@@ -5127,7 +5256,9 @@
                 </select>
               </label>
             </div>
-            {#if sortTooLarge}
+            {#if sortHasHiddenRows}
+              <p class="sort-range-error" role="alert">{hiddenSortMessage}</p>
+            {:else if sortTooLarge}
               <p class="sort-range-error" role="alert">Select at most {MAX_DENSE_SELECTION_CELLS.toLocaleString()} cells to sort.</p>
             {:else if sortRowCount < 2}
               <p class="panel-note">Select at least two data rows to sort.</p>
@@ -5140,7 +5271,7 @@
             {/if}
             <div class="panel-actions">
               <button type="button" class="secondary-btn" disabled={gridChangeInProgress} onclick={closePanel}>Cancel</button>
-              <button type="button" class="primary-btn" disabled={gridChangeInProgress || saveInProgress || sortTooLarge || sortRowCount < 2 || !sortColumnValid} onclick={submitSortRange}>Sort</button>
+              <button type="button" class="primary-btn" disabled={gridChangeInProgress || saveInProgress || sortHasHiddenRows || sortTooLarge || sortRowCount < 2 || !sortColumnValid} onclick={submitSortRange}>Sort</button>
             </div>
           </div>
         {:else if activePanel === 'duplicates'}
@@ -5461,9 +5592,10 @@
             <p class="panel-note">Templates insert practical starter tables at the current selection.</p>
             <div class="template-grid">
               {#each STARTER_TEMPLATES as template}
-                <button type="button" class="template-card" onclick={() => applyTemplate(template.id)}>
+                {@const overlapsFilter = templateOverlapsFilter(template.rows.length)}
+                <button type="button" class="template-card" disabled={overlapsFilter} onclick={() => applyTemplate(template.id)}>
                   <span>{template.title}</span>
-                  <small>{template.summary}</small>
+                  <small>{overlapsFilter ? 'This template would overwrite hidden rows. Use Clear Filter first.' : template.summary}</small>
                   <small>{template.rows.length} rows × {template.rows[0].length} columns</small>
                 </button>
               {/each}
@@ -5497,8 +5629,11 @@
             <label>Value<input class="panel-input" bind:value={conditionalValue1} /></label>
             <label>Second value<input class="panel-input" bind:value={conditionalValue2} /></label>
             <label>Fill color<input class="panel-input" type="color" bind:value={conditionalFill} /></label>
+            {#if selectedHiddenRows}
+              <p class="sort-range-error" role="alert">Some selected rows are hidden. Use Clear Filter before creating a rule.</p>
+            {/if}
             <div class="panel-actions">
-              <button type="button" class="primary-btn" onclick={applyConditionalFormat}>Save Live Rule</button>
+              <button type="button" class="primary-btn" disabled={selectedHiddenRows > 0} onclick={applyConditionalFormat}>Save Live Rule</button>
             </div>
             <p class="panel-note">{conditionalMatches.length} current cell{conditionalMatches.length === 1 ? '' : 's'} match the last saved rule.</p>
             {#if conditionalRules.length > 0}

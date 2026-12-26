@@ -41,6 +41,8 @@ If you edit the source, change the row or column layout, reorder rows with Sort,
 
 If you start another **Copy**, **Cut** or **Paste** while the app is reading the clipboard, the earlier paste stops. A new edit also cancels a pending paste and keeps your typing intact. To retry, finish the edit, select the destination and choose **Paste** again.
 
+Starting another Copy or Cut cancels the previous Cut, even if the new selection cannot be copied. If 900Sheets cannot update the system clipboard and finds different text there, it stops the paste. Copy again to retry, or paste again to use the system text.
+
 If the app says the cells moved but the sheet failed to refresh, choose **Retry loading sheet**. You only need to reload the view.
 
 ## Formulas
@@ -199,6 +201,15 @@ Select your range and choose **Data > Filter...**. Set **First row is headers**,
 For **Greater than** and **Less than**, enter a plain number such as `100` or `0.5`. A cell displaying `$1,200.00` matches **Greater than** `100`. A cell displaying `50%` has the value `0.5`. Actual zero matches **Less than** `0.5`, while blanks, errors, booleans and text stay out of both numeric comparisons.
 
 Filtering hides whole rows. A native save remembers which rows were hidden. Apply the filter again after changing the data to update the matches.
+
+### Edit visible rows
+
+Suppose B2, B3 and B4 contain 10, 200 and 30. Hide row 3 with a filter. Click B2 and press **Shift+Down**. The address still reads `B2:B4`, and the status bar shows **2 visible · 1 hidden**, **Count 2** and **Sum 40**. A worksheet formula such as `=SUM(B2:B4)` still includes all three cells and returns 240.
+
+- **Copy** puts 10 and 30 on consecutive lines. **Delete**, **Backspace** and direct formatting such as **Bold** affect B2 and B4 only.
+- Paste two lines containing 11 and 31 starting at B2. Choose **Data > Clear Filter** to see 11, 200 and 31. One **Undo** reverses the paste if the filter is still active. If you already cleared the filter, undo that step first.
+- To limit a paste to specific rows, select a range that spans the hidden rows before pasting. If there are too few visible rows in that range, the entire paste stops. Starting at a single cell lets the paste continue down the sheet.
+- **Cut** and **Sort** need an unbroken range of visible rows. A move also needs a visible destination and may require clearing a filter on another sheet if a formula there would change. New conditional formatting rules and templates also need an unbroken visible range.
 
 ## Data tools and advanced features
 

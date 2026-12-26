@@ -83,6 +83,14 @@ Each uninterrupted run of retained rows has a common vertical offset. The [refer
 
 Filter uses the current sheet projection. Numeric comparisons require a finite `numeric_value` whose source still matches the cell. Text comparisons use the display string, including a formula that displays an empty string. The editor builds the hidden row set and its label locally, then saves them together as sheet metadata. Changing cell values later does not recompute the set.
 
+### Filtered selections
+
+The [editor](../apps/desktop/src/App.svelte) keeps logical selection endpoints. Two binary searches over sorted hidden row indexes count the gaps without walking the rectangle. Both Delete paths, direct formatting, Copy and selection statistics check visibility. Copy stores the logical source row for each line. Paste advances through visible destinations, translates each formula by the actual displacement and validates every target before submitting one batch.
+
+The clipboard records the system write result. Paste waits for it and rechecks the current selection context before reading. If a failed write leaves different text on the system clipboard, the editor cancels that paste. Denied reads still allow local copying. Starting a new Copy or Cut cancels any earlier Cut while retaining its text marker to prevent accidental reuse.
+
+The [native commands](../apps/desktop/src-tauri/src/lib.rs) read `sheet_states` from the transaction's starting metadata using stable sheet IDs. Cell and format batches check all target rows before writing. Sort and moves check the full affected row spans. Moves also check each surviving formula that needs a rewrite on any sheet. Hidden formula results can still recalculate when their inputs change.
+
 ## Candidate transactions
 
 Every user mutation begins a workbook transaction. The backend clones the current workbook, dependency graph, protection state, cell locks, and comments into a pending candidate. Mutating commands operate only on that candidate.
