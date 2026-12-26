@@ -1569,8 +1569,9 @@
     const startRow = r.startRow + (fromDialog && sortHeaders ? 1 : 0)
     if (sheetControlsPaused || col === null || col < r.startCol || col > r.endCol ||
         (fromDialog && startRow >= r.endRow) || !allowDenseRange(r, 'Sort')) return
+    let changed: boolean
     try {
-      await runWorkbookTransaction(() => invoke('sort_data', {
+      changed = await runWorkbookTransaction(() => invoke<boolean>('sort_data', {
         sheetId: sheet.sheetId,
         range: {
           sort_col: col,
@@ -1587,6 +1588,11 @@
       } else {
         setError(error, 'Sort failed')
       }
+      return
+    }
+    if (!changed) {
+      if (fromDialog) activePanel = null
+      setStatus('Rows are already in order')
       return
     }
     // A committed sort must never be resubmitted to recover a failed sheet read.

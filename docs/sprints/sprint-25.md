@@ -27,11 +27,13 @@ A relative reference to another selected row is safe to translate when both rows
 
 If recalculation changes a value used for ordering, the entire sort stops. A failed read after a successful sort offers **Retry loading sheet** and leaves the completed sort in history. See the [user guide](../USER_GUIDE.md#sort-rows) and [compatibility limits](../COMPATIBILITY.md#sorting).
 
+Review caught two more cases. Sorting text by case could put `ZEBRA` before `apple` and make an approximate `VLOOKUP` fail. Sort now shares the lookup comparison and preserves the first match among case-only ties. Sorting rows already in order used to prompt for unsaved changes. Both the dialog and quick sorts now preserve the existing save status, recovery schedule and history when no rows move.
+
 ## Verification
 
-The standard local gate passed 668 Rust tests including the LibreOffice round trip, 41 frontend unit tests and 101 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed. Three optional Rust timings and four browser performance cases were skipped.
+The standard local gate passed 673 Rust tests including the LibreOffice round trip, 41 frontend unit tests and 104 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed. Three optional Rust timings and four browser performance cases were skipped.
 
-The five new Chromium cases passed three consecutive runs with a simulated desktop backend. Visual checks covered the dialog at 1024 × 768 and 800 × 500. A local Rust check using the starter catalog confirmed all four amounts and the 175 total when ordered by either Category or Remaining.
+All eight Sort cases passed three consecutive Chromium runs with a simulated desktop backend. Visual checks covered the dialog at 1024 × 768 and 800 × 500. A local Rust check using the starter catalog confirmed all four amounts and the 175 total when ordered by either Category or Remaining.
 
 ## Remaining limits
 

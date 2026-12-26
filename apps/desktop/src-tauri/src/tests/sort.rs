@@ -22,10 +22,16 @@ fn number(book: &Workbook, sheet: u32, row: u32, col: u32) -> f64 {
         .unwrap()
 }
 
-fn sort(state: &AppState, comments: &Mutex<SheetComments>, range: SortRange, ascending: bool) {
+fn sort(
+    state: &AppState,
+    comments: &Mutex<SheetComments>,
+    range: SortRange,
+    ascending: bool,
+) -> bool {
     begin_transaction(serde_json::json!({}), state, comments).unwrap();
-    sort_data_inner(0, range, ascending, state).unwrap();
+    let changed = sort_data_inner(0, range, ascending, state).unwrap();
     commit_transaction(serde_json::json!({}), state, comments).unwrap();
+    changed
 }
 
 fn range(start_row: u32, end_row: u32, end_col: u32, sort_col: u32) -> SortRange {
@@ -127,6 +133,67 @@ fn school_budget_sort_survives_history_reopen_and_recalculation() {
 }
 
 #[test]
+fn ascending_formula_text_sort_preserves_approximate_vlookup() {
+    let state = fixture(|book| {
+        let sheet = book.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, r#"=LOWER("APPLE")"#.into());
+        sheet.set_cell_value(1, 0, r#"=UPPER("zebra")"#.into());
+        sheet.set_cell_value(0, 1, "10".into());
+        sheet.set_cell_value(1, 1, "20".into());
+        sheet.set_cell_value(0, 3, r#"=VLOOKUP("apple",A1:B2,2,TRUE)"#.into());
+    });
+    let comments = Mutex::new(SheetComments::default());
+    let selection = range(0, 1, 1, 0);
+    assert_eq!(number(&state.workbook.lock().unwrap(), 0, 0, 3), 10.0);
+    assert!(!sort(&state, &comments, selection, true));
+    assert_eq!(number(&state.workbook.lock().unwrap(), 0, 0, 3), 10.0);
+
+    // Exercise a real reorder too, so skipping all text sorts cannot pass.
+    assert!(sort(&state, &comments, selection, false));
+    assert_eq!(number(&state.workbook.lock().unwrap(), 0, 0, 1), 20.0);
+    assert!(sort(&state, &comments, selection, true));
+    assert_eq!(number(&state.workbook.lock().unwrap(), 0, 0, 3), 10.0);
+}
+
+#[test]
+fn case_only_formula_ties_keep_the_first_exact_vlookup_match() {
+    let state = fixture(|book| {
+        let sheet = book.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, r#"=LOWER("ITEM")"#.into());
+        sheet.set_cell_value(1, 0, r#"=UPPER("item")"#.into());
+        sheet.set_cell_value(0, 1, "10".into());
+        sheet.set_cell_value(1, 1, "20".into());
+        sheet.set_cell_value(0, 3, r#"=VLOOKUP("item",A1:B2,2,FALSE)"#.into());
+    });
+    let comments = Mutex::new(SheetComments::default());
+    for ascending in [true, false] {
+        assert!(!sort(&state, &comments, range(0, 1, 1, 0), ascending));
+        assert_eq!(number(&state.workbook.lock().unwrap(), 0, 0, 3), 10.0);
+    }
+    assert!(state.history.lock().unwrap().undo.is_empty());
+}
+
+#[test]
+fn unchanged_sort_reports_no_edit_and_preserves_undo_and_redo() {
+    let state = fixture(|book| {
+        let sheet = book.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "1".into());
+        sheet.set_cell_value(1, 0, "2".into());
+    });
+    let comments = Mutex::new(SheetComments::default());
+    let selection = range(0, 1, 0, 0);
+    assert!(!sort(&state, &comments, selection, true));
+    assert!(state.history.lock().unwrap().undo.is_empty());
+    assert!(sort(&state, &comments, selection, false));
+    assert!(!sort(&state, &comments, selection, false));
+    assert_eq!(state.history.lock().unwrap().undo.len(), 1);
+    restore_history_transaction(&state, &comments, false).unwrap();
+    assert!(!sort(&state, &comments, selection, true));
+    restore_history_transaction(&state, &comments, true).unwrap();
+    assert_eq!(number(&state.workbook.lock().unwrap(), 0, 0, 0), 2.0);
+}
+
+#[test]
 fn formula_keys_use_calculated_numbers_in_both_directions_and_keep_ties_stable() {
     for ascending in [true, false] {
         let state = fixture(|book| {
@@ -178,6 +245,7 @@ fn unsafe_sorts_reject_atomically() {
     for case in [
         "bounds",
         "unstable",
+        "case change",
         "volatile",
         "transitive volatile",
         "error",
@@ -193,6 +261,8 @@ fn unsafe_sorts_reject_atomically() {
                     (1, 0, "=B$1"),
                     (1, 1, "-10"),
                 ],
+                // Sort treats Z and z as a tie, but recalculation must preserve the exact value.
+                "case change" => &[(0, 0, "=B$1"), (0, 1, "Z"), (1, 0, "A"), (1, 1, "z")],
                 "volatile" => &[(0, 0, "=RAND()"), (1, 0, "1")],
                 "transitive volatile" => &[(0, 0, "=B1"), (0, 1, "=RAND()"), (1, 0, "1")],
                 "error" => &[(0, 0, "=1/0"), (1, 0, "1")],

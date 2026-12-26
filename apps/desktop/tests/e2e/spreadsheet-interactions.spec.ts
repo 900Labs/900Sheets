@@ -197,13 +197,13 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
             return { can_undo: undoStack.length > 0, can_redo: redoStack.length > 0 }
           case 'commit_workbook_transaction': {
             if (!pending) throw new Error('No transaction is active')
-            undoStack.push({
-              before: pending,
-              after: snapshot((args.metadata as Record<string, unknown>) ?? {}),
-            })
+            const after = snapshot((args.metadata as Record<string, unknown>) ?? {})
+            if (JSON.stringify(pending) !== JSON.stringify(after)) {
+              undoStack.push({ before: pending, after })
+              redoStack.length = 0
+            }
             pending = null
-            redoStack.length = 0
-            return { can_undo: true, can_redo: false }
+            return { can_undo: undoStack.length > 0, can_redo: redoStack.length > 0 }
           }
           case 'abort_workbook_transaction':
             if (pending) restore(pending)
@@ -2587,7 +2587,7 @@ test('native chart definitions restore inert previews and discard legacy markup'
 
 // Rust tests own ordering and formula evaluation. Return the two reordered rows
 // here to check the native request, transaction, refresh and undo boundaries.
-async function openSortFixture(page: Page, failure?: 'sort' | 'refresh' | 'edit') {
+async function openSortFixture(page: Page, failure?: 'sort' | 'refresh' | 'edit' | 'unchanged') {
   await installTauriMock(page, {
     gateFirstBatch: failure === 'edit', batchFailures: failure === 'edit' ? 1 : 0,
     initialCells: {
@@ -2611,10 +2611,12 @@ async function openSortFixture(page: Page, failure?: 'sort' | 'refresh' | 'edit'
       if (command !== 'sort_data') return invoke(command, args)
       state.__SORT_CALLS__.push(args)
       if (failure === 'sort' && state.__SORT_CALLS__.length === 1) throw new Error('Choose a different sort column.')
+      if (failure === 'unchanged') return false
       failRead = failure === 'refresh'
       for (const [row, col, value] of [[2, 1, 'Zulu'], [2, 2, '12'], [3, 1, 'Alpha'], [3, 2, '4']]) {
         await invoke('set_cell', { sheetId: args.sheetId, row, col, value })
       }
+      return true
     }
   }, failure)
 }
@@ -2727,4 +2729,70 @@ test('Sort Range can retry after a pending edit fails before dispatch', async ({
   await expect(dialog).toHaveCount(0)
   await expect(cell(page, 'B3')).toHaveText('Zulu')
   expect(await page.evaluate(() => (window as any).__SORT_CALLS__)).toHaveLength(1)
+})
+
+for (const path of ['quick sort', 'Sort Range'] as const) {
+  test(`${path} leaves an already ordered saved workbook unchanged`, async ({ page }) => {
+    await openSortFixture(page, 'unchanged')
+    await page.keyboard.press('Control+s')
+    await expect(page.locator('.save-state')).toHaveText('Saved to this computer')
+    await page.clock.install()
+    const before = await page.evaluate(() => ({
+      reads: (window as any).__COMMAND_COUNTS__.get_sheet_data,
+      writes: (window as any).__RECOVERY_TEST__.writes.length,
+    }))
+    if (path === 'Sort Range') {
+      const dialog = await selectSortRange(page, 'B3:C4')
+      await dialog.getByRole('button', { name: 'Sort', exact: true }).click()
+      await expect(dialog).toHaveCount(0)
+    } else {
+      const box = page.getByRole('textbox', { name: 'Go to cell or range' })
+      await box.fill('B3:C4')
+      await box.press('Enter')
+      await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+      await page.getByRole('button', { name: 'Sort Ascending', exact: true }).click()
+    }
+    await expect(page.locator('.save-state')).toHaveText('Saved to this computer')
+    await expect(page.locator('.toolbar-status')).toContainText('already in order')
+    await expect(page.getByTitle('Undo (Ctrl+Z)')).toBeDisabled()
+    await expect(page.getByTitle('Redo (Ctrl+Y)')).toBeDisabled()
+    await expect(page.getByRole('button', { name: 'Retry loading sheet' })).toHaveCount(0)
+    await page.clock.fastForward(60_000)
+    const after = await page.evaluate(() => ({
+      reads: (window as any).__COMMAND_COUNTS__.get_sheet_data,
+      writes: (window as any).__RECOVERY_TEST__.writes.length,
+      sorts: (window as any).__SORT_CALLS__.length,
+    }))
+    expect(after).toEqual({ ...before, sorts: 1 })
+    let confirmations = 0
+    page.on('dialog', async (dialog) => { confirmations++; await dialog.dismiss() })
+    await page.keyboard.press('Control+n')
+    await expect(page.locator('.toolbar-status')).toContainText('New workbook')
+    expect(confirmations).toBe(0)
+  })
+}
+
+test('unchanged sort preserves dirty history and a pending Cut', async ({ page }) => {
+  await openSortFixture(page, 'unchanged')
+  await useClipboardReadback(page)
+  await enterCellText(page, 'A1', 'first')
+  await enterCellText(page, 'A1', 'second')
+  await page.getByTitle('Undo (Ctrl+Z)').click()
+  await expect(page.getByTitle('Undo (Ctrl+Z)')).toBeEnabled()
+  await expect(page.getByTitle('Redo (Ctrl+Y)')).toBeEnabled()
+  const saveState = await page.locator('.save-state').innerText()
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+x')
+  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  const dialog = await selectSortRange(page, 'B3:C4')
+  await dialog.getByRole('button', { name: 'Sort', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('already in order')
+  await expect(page.locator('.save-state')).toHaveText(saveState)
+  await expect(page.getByTitle('Undo (Ctrl+Z)')).toBeEnabled()
+  await expect(page.getByTitle('Redo (Ctrl+Y)')).toBeEnabled()
+  await cell(page, 'A2').click()
+  await page.keyboard.press('Control+v')
+  await expect(page.locator('.toolbar-status')).toContainText('Moved 1 cell')
+  await expect(cell(page, 'A1')).toHaveText('')
+  await expect(cell(page, 'A2')).toHaveText('first')
 })

@@ -37,7 +37,7 @@ If you move A1 to B1, a total such as `=$A$1+C1` becomes `=$B$1+C1`. Formulas on
 
 In the School Budget template, moving all of B3:B6 to E3:E6 updates the total to `=SUM(E3:E6)`. Moving only B4 would split the total's range, so Paste stops and keeps the original cells. Select the whole range or use **Copy**. Formatting, comments and validation rules stay at their original addresses.
 
-If you edit the source, change the row or column layout, sort, undo or redo before pasting, select the cells and cut again.
+If you edit the source, change the row or column layout, reorder rows with Sort, undo or redo before pasting, select the cells and cut again.
 
 If you start another **Copy**, **Cut** or **Paste** while the app is reading the clipboard, the earlier paste stops. A new edit also cancels a pending paste and keeps your typing intact. To retry, finish the edit, select the destination and choose **Paste** again.
 
@@ -175,7 +175,9 @@ Try **School Budget**. Select `A2:D6`, check the header box and sort by **D · R
 
 **Sort Ascending** and **Sort Descending** use the first selected column and include every selected row. Exclude the header yourself when using these shortcuts. The 200,000-cell selection limit includes blanks.
 
-Sort compares calculated values. Equal values keep their original order. Only selected cells and their direct formatting move. A formula such as `=B6-C6` becomes `=B3-C3` when its record moves from row 6 to row 3. Fixed row references, inputs outside the sorted area and references to other sheets keep their addresses.
+Sort compares calculated values. It ignores case in text, just like `VLOOKUP`. Equal values such as `item` and `ITEM` keep their original order in both directions. If the rows are already in order, Sort leaves the save status and Undo history alone.
+
+Only selected cells and their direct formatting move. A formula such as `=B6-C6` becomes `=B3-C3` when its record moves from row 6 to row 3. Fixed row references, inputs outside the sorted area and references to other sheets keep their addresses.
 
 If a sort would break a link between rows or change a value used to order the records, the app leaves the workbook unchanged. Check the [supported references](COMPATIBILITY.md#sorting) and choose a different range or column. If sorting succeeds but the view fails to load, choose **Retry loading sheet**.
 

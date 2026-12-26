@@ -65,13 +65,13 @@ The move uses one full workbook transaction and one history entry for the change
 
 ## Sorting records
 
-The two quick sorts and the Sort Range dialog share one editor path. The dialog captures the selection and sheet identity. When the user excludes a header, the request starts one row lower and uses the absolute column index. A successful sort invalidates a pending Cut and reloads the sheet and formula bar. Retrying a failed refresh only reads the sheet.
+The two quick sorts and the Sort Range dialog share one editor path. The dialog captures the selection and sheet identity. When the user excludes a header, the request starts one row lower and uses the absolute column index. The native command returns whether rows moved. An unchanged order preserves the save state, recovery schedule, history and pending Cut. A reorder invalidates a pending Cut and reloads the sheet and formula bar. Retrying a failed refresh only reads the sheet.
 
 The [desktop command](../apps/desktop/src-tauri/src/lib.rs) checks protection, range bounds and the coordinate limit before sorting. It rejects volatile inputs by walking the chosen column's dependencies, including references across sheets. It calculates formula keys against the pending workbook in one bounded evaluation session. A second session checks the proposed workbook after rebuilding dependencies. If any formula key changes, the candidate is discarded.
 
 The [core sorter](../crates/sheets-core/src/data_tools.rs) orders typed keys stably and groups consecutive source rows with a common displacement. The [formula translator](../crates/sheets-formula/src/sort.rs) uses token spans to check relative references against that group without expanding each range. A formula in a stationary row can still lose its input, so it is checked too. The sorter prepares the cell and format changes before clearing any rows. Commit records one change for Undo.
 
-Rust callers of `sort_sheet`, `apply_sort` and `apply_sort_range` must now handle `Result`. These helpers lack a calculation provider and reject requests that require formula handling. Use `SortRange::apply_with_formulas` on a candidate with a workbook evaluator and reference translator, then validate the returned keys as the desktop command does.
+Rust callers of `sort_sheet`, `apply_sort` and `apply_sort_range` must now handle `Result`. These helpers lack a calculation provider and reject requests that require formula handling. Use `SortRange::apply_with_formulas` on a candidate with a workbook evaluator and reference translator. An unchanged order returns `Ok(None)`. A reorder returns `Ok(Some(keys))` with the formula results to validate, even if the list is empty because every key was a literal.
 
 ## Candidate transactions
 

@@ -14,6 +14,7 @@
 ### Fixed
 
 - Sort keeps row formulas with their records and compares calculated values. It stops before changing the workbook when it cannot keep the selected records linked correctly.
+- Sort uses the same text order as `VLOOKUP` and preserves the save status when rows are already in order.
 - Ordinary edits, pastes and clears on large sheets can update just the changed cells and calculated results. Bulk edits stay together for Undo.
 - Save waits for queued edits. Switching workbooks waits for an active save, and editing pauses while the selected sheet loads.
 - Saving a workbook skips reading unrelated backup files when rotating its five saved versions.

@@ -80,6 +80,8 @@ History is bounded to 100 transactions and 64 MiB in aggregate. A single transac
 
 [Sort Range](USER_GUIDE.md#sort-rows) uses one column. Ascending order puts empty cells first, followed by numbers, booleans and text. Descending order reverses these groups. Equal values retain their original order in either direction. A numeric formula result sorts with numbers, even when a number format changes its appearance. Text such as `0012` stays text.
 
+Literal and calculated text use the same locale-independent Unicode lowercase ordering as `VLOOKUP` and `HLOOKUP`. Case-only differences keep their original spelling and order. The check after recalculation still requires the exact original value, including case.
+
 The selected data rows move with their formulas and direct formats. An excluded header, other columns and other sheets stay in place. Comments, validation, conditional formatting, locks and filter settings remain at their existing coordinates. Formulas outside the sort keep their addresses and recalculate.
 
 Inside sorted formulas, relative row references follow cells in the same record or consecutive records moving together. Fixed rows such as `B$3` retain their row number. References to an input wholly outside the selected data or on another sheet retain their original target. Sort stops if a relative reference would switch to a different record, a range with relative rows straddles the selection, or the formula cannot be translated safely. This includes dynamic and external references in formulas that need to be checked.

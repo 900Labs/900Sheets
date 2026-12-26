@@ -1,6 +1,7 @@
 use crate::ast::{Expr, MAX_EXPANDED_REFERENCES};
 use crate::error::FormulaError;
 use crate::evaluator::{CellProvider, SimpleProvider, Value};
+use sheets_core::data_tools::compare_text_keys;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -3846,11 +3847,7 @@ fn lookup_key_order(left: &Value, right: &Value) -> Option<Ordering> {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) if a.is_finite() && b.is_finite() => a.partial_cmp(b),
         (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
-        (Value::String(a), Value::String(b)) => Some(
-            a.chars()
-                .flat_map(char::to_lowercase)
-                .cmp(b.chars().flat_map(char::to_lowercase)),
-        ),
+        (Value::String(a), Value::String(b)) => Some(compare_text_keys(a, b)),
         (Value::Empty, Value::Empty) => Some(Ordering::Equal),
         _ => None,
     }

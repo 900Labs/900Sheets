@@ -3719,7 +3719,7 @@ fn sort_data(
     range: SortRange,
     ascending: bool,
     state: State<AppState>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     sort_data_inner(sheet_id, range, ascending, state.inner())
 }
 
@@ -3728,7 +3728,7 @@ fn sort_data_inner(
     range: SortRange,
     ascending: bool,
     state: &AppState,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     ensure_can_perform_protected_action(state, sheet_id, ProtectionAction::Sort)?;
     with_pending_mutation(state, |pending| {
         let sheet = pending
@@ -3759,7 +3759,7 @@ fn sort_data_inner(
         };
         check_stable_keys(&pending.dep_graph)?;
         let mut candidate = pending.workbook.clone();
-        let expected = {
+        let outcome = {
             let provider = TauriProvider {
                 workbook: &pending.workbook,
                 current_sheet_id: stable_id,
@@ -3774,6 +3774,10 @@ fn sort_data_inner(
                 |row| calculated_sort_key(provider.snapshot_cell(row, range.sort_col)),
                 |raw, block| sheets_formula::sort::rebase_sorted_formula(raw, block, sheet.name()),
             )?
+        };
+        // A literal-only reorder has no formula keys to validate but still changes the sheet.
+        let Some(expected) = outcome else {
+            return Ok(false);
         };
         let graph = dependency_graphs_for_workbook(&candidate)?;
         // Fixed references can point at data that changes during the sort.
@@ -3793,7 +3797,7 @@ fn sort_data_inner(
         }
         pending.dep_graph = graph;
         pending.workbook = candidate;
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -6839,7 +6843,8 @@ mod tests {
                 |_| unreachable!(),
                 |raw, block| sheets_formula::sort::rebase_sorted_formula(raw, block, "Data"),
             )
-            .unwrap();
+            .unwrap()
+            .expect("the two rows should swap");
         assert_eq!(sheet.cell_value(1, 1), Some("=B$2".into()));
         assert!(dependency_graph_for_sheet(&sheet).is_err());
     }

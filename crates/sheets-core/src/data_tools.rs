@@ -1,5 +1,6 @@
 use crate::cell::{CellType, CellValue};
 use crate::sheet::Sheet;
+use std::cmp::Ordering;
 
 /// A sort key is a calculated scalar, independent of formula spelling or display format.
 /// The variant order is the ascending order of unlike values.
@@ -34,10 +35,20 @@ impl SortKey {
 const FORMULA_CONTEXT_REQUIRED: &str =
     "Sorting formulas requires workbook calculation and reference translation.";
 
+/// Compare text for sorting and lookups using each character's Unicode lowercase mapping.
+pub fn compare_text_keys(left: &str, right: &str) -> Ordering {
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(right.chars().flat_map(char::to_lowercase))
+}
+
 fn order_rows<T>(rows: &mut [(SortKey, T)], ascending: bool) {
     // All keys are finite. Stable sorting preserves ties in both directions.
     rows.sort_by(|(a, _), (b, _)| {
-        let order = a.partial_cmp(b).expect("finite sort keys");
+        let order = match (a, b) {
+            (SortKey::Text(left), SortKey::Text(right)) => compare_text_keys(left, right),
+            _ => a.partial_cmp(b).expect("finite sort keys"),
+        };
         if ascending {
             order
         } else {
@@ -151,15 +162,17 @@ pub struct SortBlock {
 impl SortRange {
     /// Evaluate keys once against the original workbook. Prepare all references
     /// and formats before touching the sheet so a rejected edit is atomic.
-    /// Return the expected formula results at their new rows for the caller
-    /// to check against the recalculated candidate before committing.
+    /// Return `None` if every row stays in place. Otherwise return the expected
+    /// formula results at their new rows for the caller to check against the
+    /// recalculated candidate before committing. A reordered range with only
+    /// literal keys returns `Some` with an empty vector.
     pub fn apply_with_formulas(
         self,
         sheet: &mut Sheet,
         ascending: bool,
         mut formula_key: impl FnMut(u32) -> Result<SortKey, String>,
         rebase: impl Fn(&str, SortBlock) -> Result<String, String>,
-    ) -> Result<Vec<(u32, SortKey)>, String> {
+    ) -> Result<Option<Vec<(u32, SortKey)>>, String> {
         let Self {
             sort_col,
             start_row,
@@ -199,7 +212,7 @@ impl SortRange {
             .enumerate()
             .all(|(offset, (_, row))| *row == start_row + offset as u32)
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
 
         // Splitting the permutation into runs makes checking a relative
@@ -263,7 +276,7 @@ impl SortRange {
         for (row, col, format) in formats {
             sheet.set_format(row, col, format);
         }
-        Ok(expected)
+        Ok(Some(expected))
     }
 }
 
@@ -742,6 +755,86 @@ mod tests {
     }
 
     #[test]
+    fn sort_text_preserves_case_only_ties_in_both_directions() {
+        for (ascending, markers) in [(true, [2, 3, 4, 0, 1]), (false, [0, 1, 3, 4, 2])] {
+            let mut sheet = Sheet::new("Rows");
+            let keys = ["ZEBRA", "zebra", "apple", "İTEM", "i\u{307}tem"];
+            for (row, key) in keys.into_iter().enumerate() {
+                let row = row as u32;
+                let cell = match row {
+                    0 | 3 => CellValue::formula("=\"calculated\""),
+                    _ => CellValue::text(key),
+                };
+                sheet.set_cell(row, 0, cell);
+                sheet.set_cell(row, 1, CellValue::number(f64::from(row)));
+            }
+            let range = SortRange {
+                start_row: 0,
+                end_row: 4,
+                start_col: 0,
+                end_col: 1,
+                sort_col: 0,
+            };
+            let expected = range
+                .apply_with_formulas(
+                    &mut sheet,
+                    ascending,
+                    |row| Ok(SortKey::Text(keys[row as usize].into())),
+                    |raw, _| Ok(raw.to_owned()),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                expected,
+                if ascending {
+                    vec![
+                        (1, SortKey::Text("İTEM".into())),
+                        (3, SortKey::Text("ZEBRA".into())),
+                    ]
+                } else {
+                    vec![
+                        (0, SortKey::Text("ZEBRA".into())),
+                        (2, SortKey::Text("İTEM".into())),
+                    ]
+                }
+            );
+            for (row, marker) in markers.into_iter().enumerate() {
+                assert_eq!(
+                    sheet.cell(row as u32, 1).and_then(CellValue::as_number),
+                    Some(f64::from(marker))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sort_distinguishes_reordered_literal_rows_from_an_identity_order() {
+        let mut sheet = Sheet::new("Rows");
+        sheet.set_cell(0, 0, CellValue::text("ZEBRA"));
+        sheet.set_cell(1, 0, CellValue::text("apple"));
+        let range = SortRange {
+            start_row: 0,
+            end_row: 1,
+            start_col: 0,
+            end_col: 0,
+            sort_col: 0,
+        };
+        let mut sort = || {
+            range.apply_with_formulas(
+                &mut sheet,
+                true,
+                |_| unreachable!("literal sort key"),
+                |_, _| unreachable!("literal cell"),
+            )
+        };
+
+        assert_eq!(sort().unwrap(), Some(Vec::new()));
+        assert_eq!(sort().unwrap(), None);
+        assert_eq!(sheet.cell_value(0, 0).as_deref(), Some("apple"));
+        assert_eq!(sheet.cell_value(1, 0).as_deref(), Some("ZEBRA"));
+    }
+
+    #[test]
     fn sorted_rows_use_typed_keys_once_and_move_blanks_and_formats_together() {
         let mut sheet = Sheet::new("Rows");
         sheet.set_cell(0, 0, CellValue::text("001"));
@@ -772,7 +865,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reads, vec![1]);
-        assert_eq!(expected, vec![(1, SortKey::Number(2.0))]);
+        assert_eq!(expected, Some(vec![(1, SortKey::Number(2.0))]));
         assert!(sheet.cell(0, 0).is_none());
         assert!(sheet.cell(0, 1).is_none());
         assert_eq!(sheet.get_format(0, 1).unwrap().bold, Some(true));
