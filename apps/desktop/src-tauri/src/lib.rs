@@ -7,6 +7,7 @@ use sheets_advanced::{
     SheetProtection,
 };
 use sheets_chart::{ChartConfig, ChartObject, ChartResult};
+use sheets_core::data_tools::{SortKey, SortRange};
 use sheets_core::format::CellFormat;
 use sheets_core::number_format::NumberFormat;
 use sheets_core::workbook::Workbook;
@@ -3701,13 +3702,15 @@ fn get_cell_format(
     Ok(sheet.get_format(row, col).cloned())
 }
 
-#[derive(serde::Deserialize)]
-struct SortRange {
-    sort_col: u32,
-    start_row: u32,
-    end_row: u32,
-    start_col: u32,
-    end_col: u32,
+fn calculated_sort_key(value: Value) -> Result<SortKey, String> {
+    match value {
+        Value::Number(number) => Ok(SortKey::Number(number)),
+        Value::Boolean(flag) => Ok(SortKey::Boolean(flag)),
+        Value::String(text) => Ok(SortKey::Text(text)),
+        Value::Empty => Ok(SortKey::Empty),
+        Value::Error(error) => Err(format!("Resolve the formula error first ({error}).")),
+        Value::Array(_) => Err("Choose a column with a single value in each cell.".into()),
+    }
 }
 
 #[tauri::command(async)]
@@ -3745,20 +3748,50 @@ fn sort_data_inner(
         if range.sort_col < range.start_col || range.sort_col > range.end_col {
             return Err("Sort column is outside the selected range".to_string());
         }
+        let stable_id = sheet.stable_id();
+        let check_stable_keys = |graph: &DependencyGraph| {
+            let keys = (range.start_row..=range.end_row)
+                .map(|row| CellKey::new(stable_id, row, range.sort_col));
+            if graph.depends_on_volatile(keys) {
+                return Err("The sort column depends on a volatile formula. Choose a different column or use fixed values.".to_string());
+            }
+            Ok(())
+        };
+        check_stable_keys(&pending.dep_graph)?;
         let mut candidate = pending.workbook.clone();
-        let sheet = candidate
-            .sheet_mut(sheet_id as usize)
-            .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
-        sheets_core::data_tools::apply_sort_range(
-            sheet,
-            range.sort_col,
-            range.start_row,
-            range.end_row,
-            range.start_col,
-            range.end_col,
-            ascending,
-        );
-        pending.dep_graph = dependency_graphs_for_workbook(&candidate)?;
+        let expected = {
+            let provider = TauriProvider {
+                workbook: &pending.workbook,
+                current_sheet_id: stable_id,
+                session: &EvaluationSession::default(),
+            };
+            let target = candidate
+                .sheet_mut(sheet_id as usize)
+                .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
+            range.apply_with_formulas(
+                target,
+                ascending,
+                |row| calculated_sort_key(provider.snapshot_cell(row, range.sort_col)),
+                |raw, block| sheets_formula::sort::rebase_sorted_formula(raw, block, sheet.name()),
+            )?
+        };
+        let graph = dependency_graphs_for_workbook(&candidate)?;
+        // Fixed references can point at data that changes during the sort.
+        // Never publish an order based on keys the records no longer have.
+        if !expected.is_empty() {
+            check_stable_keys(&graph)?;
+            let provider = TauriProvider {
+                workbook: &candidate,
+                current_sheet_id: stable_id,
+                session: &EvaluationSession::default(),
+            };
+            for (row, key) in expected {
+                if calculated_sort_key(provider.snapshot_cell(row, range.sort_col))? != key {
+                    return Err("Sorting would change a value in the sort column. Choose another column or use fixed values.".into());
+                }
+            }
+        }
+        pending.dep_graph = graph;
         pending.workbook = candidate;
         Ok(())
     })
@@ -4696,6 +4729,7 @@ mod tests {
     use super::*;
 
     mod moves;
+    mod sort;
     mod workloads;
 
     fn test_state() -> AppState {
@@ -6786,11 +6820,27 @@ mod tests {
 
     #[test]
     fn dependency_rebuild_rejects_cycle_created_by_formula_move() {
-        let mut sheet = sheets_core::sheet::Sheet::new("Data");
-        sheet.set_cell_value(0, 0, "=A2".into());
+        let mut sheet = Sheet::new("Data");
+        sheet.set_cell_value(0, 0, "2".into());
         sheet.set_cell_value(1, 0, "1".into());
-        sheets_core::data_tools::apply_sort_range(&mut sheet, 0, 0, 1, 0, 0, true);
-        assert_eq!(sheet.cell_value(1, 0), Some("=A2".into()));
+        sheet.set_cell_value(0, 1, "=B$2".into());
+        dependency_graph_for_sheet(&sheet).unwrap();
+        let range = SortRange {
+            start_row: 0,
+            end_row: 1,
+            start_col: 0,
+            end_col: 1,
+            sort_col: 0,
+        };
+        range
+            .apply_with_formulas(
+                &mut sheet,
+                true,
+                |_| unreachable!(),
+                |raw, block| sheets_formula::sort::rebase_sorted_formula(raw, block, "Data"),
+            )
+            .unwrap();
+        assert_eq!(sheet.cell_value(1, 1), Some("=B$2".into()));
         assert!(dependency_graph_for_sheet(&sheet).is_err());
     }
 

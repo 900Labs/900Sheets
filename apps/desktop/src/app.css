@@ -1403,3 +1403,31 @@ textarea.panel-input {
     margin: 8px;
   }
 }
+
+.sort-range-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-alt);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.sort-range-summary strong { color: var(--text); }
+.sort-range-summary span:last-child { margin-left: auto; }
+.sort-range-body .panel-actions { justify-content: flex-end; }
+
+.sort-range-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(116px, 2fr);
+  align-items: start;
+  gap: 12px;
+}
+.sort-range-fields label,
+.sort-range-fields .panel-input { min-width: 0; }
+.sort-range-error { color: #a32626; overflow-wrap: anywhere; }
+.sort-range-body .primary-btn:disabled { opacity: 0.5; cursor: default; }

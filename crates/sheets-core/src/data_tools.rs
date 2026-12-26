@@ -1,88 +1,109 @@
 use crate::cell::{CellType, CellValue};
 use crate::sheet::Sheet;
 
-type SortCell = (u32, Option<CellValue>, Option<crate::format::CellFormat>);
-type SortRow = (CellValue, Vec<SortCell>);
+/// A sort key is a calculated scalar, independent of formula spelling or display format.
+/// The variant order is the ascending order of unlike values.
+#[derive(Debug, PartialEq, PartialOrd)]
+pub enum SortKey {
+    Empty,
+    Number(f64),
+    Boolean(bool),
+    Text(String),
+}
 
+impl SortKey {
+    fn literal(cell: Option<&CellValue>) -> Result<Self, String> {
+        let Some(cell) = cell else {
+            return Ok(Self::Empty);
+        };
+        match cell.cell_type {
+            CellType::Empty => Ok(Self::Empty),
+            CellType::Number => cell
+                .as_number()
+                .filter(|n| n.is_finite())
+                .map(Self::Number)
+                .ok_or_else(|| "Invalid numeric sort key".into()),
+            CellType::Boolean => Ok(Self::Boolean(cell.raw.eq_ignore_ascii_case("true"))),
+            CellType::Text => Ok(Self::Text(cell.raw.clone())),
+            CellType::Error => Err("Resolve the cell error before sorting.".into()),
+            CellType::Formula => Err(FORMULA_CONTEXT_REQUIRED.into()),
+        }
+    }
+}
+
+const FORMULA_CONTEXT_REQUIRED: &str =
+    "Sorting formulas requires workbook calculation and reference translation.";
+
+fn order_rows<T>(rows: &mut [(SortKey, T)], ascending: bool) {
+    // All keys are finite. Stable sorting preserves ties in both directions.
+    rows.sort_by(|(a, _), (b, _)| {
+        let order = a.partial_cmp(b).expect("finite sort keys");
+        if ascending {
+            order
+        } else {
+            order.reverse()
+        }
+    });
+}
+
+type SortCell = ((u32, u32), CellValue);
+
+/// Collect populated rows from a literal-only sheet. Use SortRange::apply_with_formulas
+/// for workbooks where the caller must supply calculation and formula translation.
 pub fn sort_sheet(
     sheet: &Sheet,
     sort_col: u32,
     start_row: u32,
     end_row: u32,
     ascending: bool,
-) -> Vec<((u32, u32), CellValue)> {
-    let mut rows: Vec<Vec<((u32, u32), CellValue)>> = Vec::new();
-
-    let max_used_col = sheet
-        .iter_cells()
-        .filter(|((row, _), _)| *row >= start_row && *row <= end_row)
-        .map(|((_, col), _)| col)
-        .max()
-        .unwrap_or(sort_col);
-
-    for row in start_row..=end_row {
-        let mut row_data = Vec::new();
-        let mut has_data = false;
-        for col in 0..=max_used_col {
-            if let Some(cell) = sheet.cell(row, col) {
-                if !cell.is_empty() {
-                    row_data.push(((row, col), cell.clone()));
-                    has_data = true;
-                }
+) -> Result<Vec<SortCell>, String> {
+    let mut populated = std::collections::BTreeMap::new();
+    for ((row, col), cell) in sheet.iter_cells() {
+        if (start_row..=end_row).contains(&row) {
+            if cell.is_formula() {
+                return Err(FORMULA_CONTEXT_REQUIRED.into());
             }
-        }
-        if has_data {
-            rows.push(row_data);
+            populated
+                .entry(row)
+                .or_insert_with(Vec::new)
+                .push((col, cell));
         }
     }
-
-    rows.sort_by(|a, b| {
-        let a_val = a
-            .iter()
-            .find(|((_, c), _)| *c == sort_col)
-            .map(|(_, v)| v)
-            .cloned()
-            .unwrap_or(CellValue::empty());
-        let b_val = b
-            .iter()
-            .find(|((_, c), _)| *c == sort_col)
-            .map(|(_, v)| v)
-            .cloned()
-            .unwrap_or(CellValue::empty());
-        let cmp = compare_cells(&a_val, &b_val);
-        if ascending {
-            cmp
-        } else {
-            cmp.reverse()
-        }
-    });
-
+    let mut rows = Vec::with_capacity(populated.len());
+    for (row, mut cells) in populated {
+        cells.sort_unstable_by_key(|(col, _)| *col);
+        rows.push((SortKey::literal(sheet.cell(row, sort_col))?, cells));
+    }
+    order_rows(&mut rows, ascending);
     let mut result = Vec::new();
-    for (new_row_idx, row_data) in rows.iter().enumerate() {
-        let new_row = start_row + new_row_idx as u32;
-        for ((_, col), cell) in row_data {
-            result.push(((new_row, *col), cell.clone()));
+    for (offset, (_, cells)) in rows.into_iter().enumerate() {
+        for (col, cell) in cells {
+            result.push(((start_row + offset as u32, col), cell.clone()));
         }
     }
-    result
+    Ok(result)
 }
 
-pub fn apply_sort(sheet: &mut Sheet, sort_col: u32, start_row: u32, end_row: u32, ascending: bool) {
+pub fn apply_sort(
+    sheet: &mut Sheet,
+    sort_col: u32,
+    start_row: u32,
+    end_row: u32,
+    ascending: bool,
+) -> Result<(), String> {
     let max_col = sheet
         .iter_cells()
-        .filter(|((row, _), _)| *row >= start_row && *row <= end_row)
-        .map(|((_, col), _)| col)
-        .chain(
-            sheet
-                .iter_formats()
-                .filter(|((row, _), _)| *row >= start_row && *row <= end_row)
-                .map(|((_, col), _)| col),
-        )
+        .map(|(coord, _)| coord)
+        .chain(sheet.iter_formats().map(|(coord, _)| coord))
+        .filter(|(row, _)| (start_row..=end_row).contains(row))
+        .map(|(_, col)| col)
         .max()
         .unwrap_or(sort_col);
-    apply_sort_range(sheet, sort_col, start_row, end_row, 0, max_col, ascending);
+    apply_sort_range(sheet, sort_col, start_row, end_row, 0, max_col, ascending)
 }
 
+/// Sort a rectangular range without a formula engine. Never guess a formula's value
+/// or silently move a formula without adjusting its references.
 pub fn apply_sort_range(
     sheet: &mut Sheet,
     sort_col: u32,
@@ -91,96 +112,159 @@ pub fn apply_sort_range(
     start_col: u32,
     end_col: u32,
     ascending: bool,
-) {
-    if start_row > end_row
-        || start_col > end_col
-        || sort_col < start_col
-        || sort_col > end_col
-        || !sheet.in_bounds(end_row, end_col)
-    {
-        return;
+) -> Result<(), String> {
+    SortRange {
+        sort_col,
+        start_row,
+        end_row,
+        start_col,
+        end_col,
     }
-
-    let mut rows: Vec<SortRow> = Vec::new();
-    for row in start_row..=end_row {
-        let key = sheet
-            .cell(row, sort_col)
-            .cloned()
-            .unwrap_or_else(CellValue::empty);
-        let cells = (start_col..=end_col)
-            .map(|col| {
-                (
-                    col,
-                    sheet.cell(row, col).cloned(),
-                    sheet.get_format(row, col).cloned(),
-                )
-            })
-            .collect();
-        rows.push((key, cells));
-    }
-
-    rows.sort_by(|(a, _), (b, _)| {
-        let comparison = compare_cells(a, b);
-        if ascending {
-            comparison
-        } else {
-            comparison.reverse()
-        }
-    });
-
-    for row in start_row..=end_row {
-        for col in start_col..=end_col {
-            sheet.clear_value(row, col);
-            sheet.clear_format(row, col);
-        }
-    }
-
-    for (offset, (_, cells)) in rows.into_iter().enumerate() {
-        let row = start_row + offset as u32;
-        for (col, cell, format) in cells {
-            if let Some(cell) = cell {
-                sheet.set_cell(row, col, cell);
-            }
-            if let Some(format) = format {
-                sheet.set_format(row, col, format);
-            }
-        }
-    }
+    .apply_with_formulas(
+        sheet,
+        ascending,
+        |_| Err(FORMULA_CONTEXT_REQUIRED.into()),
+        |_, _| Err(FORMULA_CONTEXT_REQUIRED.into()),
+    )
+    .map(|_| ())
 }
 
-fn compare_cells(a: &CellValue, b: &CellValue) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
+#[derive(Clone, Copy, serde::Deserialize)]
+pub struct SortRange {
+    pub sort_col: u32,
+    pub start_row: u32,
+    pub end_row: u32,
+    pub start_col: u32,
+    pub end_col: u32,
+}
 
-    if a.is_empty() && b.is_empty() {
-        return Ordering::Equal;
-    }
-    if a.is_empty() {
-        return Ordering::Less;
-    }
-    if b.is_empty() {
-        return Ordering::Greater;
-    }
+/// A run of original rows that remain consecutive and in the same order.
+/// Only these rows are guaranteed to share the formula's displacement.
+#[derive(Clone, Copy)]
+pub struct SortBlock {
+    pub selection: SortRange,
+    pub first_row: u32,
+    pub last_row: u32,
+    pub row_delta: i64,
+}
 
-    if a.cell_type == CellType::Number && b.cell_type == CellType::Number {
-        let a_num = a.as_number().unwrap_or(0.0);
-        let b_num = b.as_number().unwrap_or(0.0);
-        return a_num.partial_cmp(&b_num).unwrap_or(Ordering::Equal);
-    }
+impl SortRange {
+    /// Evaluate keys once against the original workbook. Prepare all references
+    /// and formats before touching the sheet so a rejected edit is atomic.
+    /// Return the expected formula results at their new rows for the caller
+    /// to check against the recalculated candidate before committing.
+    pub fn apply_with_formulas(
+        self,
+        sheet: &mut Sheet,
+        ascending: bool,
+        mut formula_key: impl FnMut(u32) -> Result<SortKey, String>,
+        rebase: impl Fn(&str, SortBlock) -> Result<String, String>,
+    ) -> Result<Vec<(u32, SortKey)>, String> {
+        let Self {
+            sort_col,
+            start_row,
+            end_row,
+            start_col,
+            end_col,
+        } = self;
+        if start_row > end_row
+            || !(start_col..=end_col).contains(&sort_col)
+            || !sheet.in_bounds(end_row, end_col)
+        {
+            return Err("Invalid sort range or column".into());
+        }
+        let mut rows = Vec::with_capacity((end_row - start_row + 1) as usize);
+        for row in start_row..=end_row {
+            let cell = sheet.cell(row, sort_col);
+            let key = if cell.is_some_and(CellValue::is_formula) {
+                formula_key(row)
+            } else {
+                SortKey::literal(cell)
+            }
+            .map_err(|error| {
+                format!(
+                    "Cannot sort by {}. {error}",
+                    crate::index_to_cell_address(row, sort_col)
+                )
+            })?;
+            if matches!(key, SortKey::Number(n) if !n.is_finite()) {
+                return Err("Sort requires finite numeric keys.".into());
+            }
+            rows.push((key, row));
+        }
+        order_rows(&mut rows, ascending);
 
-    if a.cell_type == CellType::Number {
-        return Ordering::Less;
-    }
-    if b.cell_type == CellType::Number {
-        return Ordering::Greater;
-    }
+        if rows
+            .iter()
+            .enumerate()
+            .all(|(offset, (_, row))| *row == start_row + offset as u32)
+        {
+            return Ok(Vec::new());
+        }
 
-    if a.cell_type == CellType::Boolean && b.cell_type == CellType::Boolean {
-        let a_val = a.raw.eq_ignore_ascii_case("true");
-        let b_val = b.raw.eq_ignore_ascii_case("true");
-        return a_val.cmp(&b_val);
+        // Splitting the permutation into runs makes checking a relative
+        // range constant-time, even for long, overlapping formula ranges.
+        let mut values = Vec::new();
+        let mut formats = Vec::new();
+        let mut target = start_row;
+        for run in rows.chunk_by(|(_, a), (_, b)| *a + 1 == *b) {
+            let first_row = run[0].1;
+            let block = SortBlock {
+                selection: self,
+                first_row,
+                last_row: first_row + run.len() as u32 - 1,
+                row_delta: i64::from(target) - i64::from(first_row),
+            };
+            for &(_, source) in run {
+                for col in start_col..=end_col {
+                    if let Some(cell) = sheet.cell(source, col) {
+                        // Stationary formulas can also refer to records that move.
+                        if cell.is_formula() {
+                            let raw = rebase(&cell.raw, block).map_err(|error| {
+                                format!(
+                                    "Cannot sort {}. {error}",
+                                    crate::index_to_cell_address(source, col)
+                                )
+                            })?;
+                            if source != target {
+                                values.push((target, col, CellValue::formula(raw)));
+                            }
+                        } else if source != target {
+                            values.push((target, col, cell.clone()));
+                        }
+                    }
+                    if source != target {
+                        if let Some(format) = sheet.get_format(source, col) {
+                            formats.push((target, col, format.clone()));
+                        }
+                    }
+                }
+                target += 1;
+            }
+        }
+        let mut expected = Vec::new();
+        for (offset, (key, source)) in rows.into_iter().enumerate() {
+            let target = start_row + offset as u32;
+            if sheet
+                .cell(source, sort_col)
+                .is_some_and(CellValue::is_formula)
+            {
+                expected.push((target, key));
+            }
+            if source != target {
+                for col in start_col..=end_col {
+                    sheet.clear_cell(source, col);
+                }
+            }
+        }
+        for (row, col, value) in values {
+            sheet.set_cell(row, col, value);
+        }
+        for (row, col, format) in formats {
+            sheet.set_format(row, col, format);
+        }
+        Ok(expected)
     }
-
-    a.raw.cmp(&b.raw)
 }
 
 pub struct FilterCriteria {
@@ -587,7 +671,7 @@ mod tests {
     #[test]
     fn test_sort_ascending() {
         let sheet = make_sheet();
-        let sorted = sort_sheet(&sheet, 0, 1, 3, true);
+        let sorted = sort_sheet(&sheet, 0, 1, 3, true).unwrap();
         let names: Vec<&str> = sorted
             .iter()
             .filter(|((_, c), _)| *c == 0)
@@ -599,7 +683,7 @@ mod tests {
     #[test]
     fn test_sort_descending() {
         let sheet = make_sheet();
-        let sorted = sort_sheet(&sheet, 0, 1, 3, false);
+        let sorted = sort_sheet(&sheet, 0, 1, 3, false).unwrap();
         let names: Vec<&str> = sorted
             .iter()
             .filter(|((_, c), _)| *c == 0)
@@ -611,7 +695,7 @@ mod tests {
     #[test]
     fn test_sort_by_number() {
         let sheet = make_sheet();
-        let sorted = sort_sheet(&sheet, 1, 1, 3, true);
+        let sorted = sort_sheet(&sheet, 1, 1, 3, true).unwrap();
         let ages: Vec<&str> = sorted
             .iter()
             .filter(|((_, c), _)| *c == 1)
@@ -623,7 +707,7 @@ mod tests {
     #[test]
     fn test_apply_sort() {
         let mut sheet = make_sheet();
-        apply_sort(&mut sheet, 0, 1, 3, true);
+        apply_sort(&mut sheet, 0, 1, 3, true).unwrap();
         assert_eq!(sheet.cell_value(1, 0), Some("Alice".into()));
         assert_eq!(sheet.cell_value(2, 0), Some("Bob".into()));
         assert_eq!(sheet.cell_value(3, 0), Some("Charlie".into()));
@@ -638,12 +722,65 @@ mod tests {
         sheet.set_format(2, 0, CellFormat::new().italic(true));
         sheet.set_cell_value(1, 2, "outside".into());
 
-        apply_sort_range(&mut sheet, 0, 1, 3, 0, 1, true);
+        apply_sort_range(&mut sheet, 0, 1, 3, 0, 1, true).unwrap();
 
         assert_eq!(sheet.cell_value(1, 0), Some("Alice".into()));
         assert_eq!(sheet.get_format(1, 0).unwrap().italic, Some(true));
         assert_eq!(sheet.get_format(3, 0).unwrap().bold, Some(true));
         assert_eq!(sheet.cell_value(1, 2), Some("outside".into()));
+    }
+
+    #[test]
+    fn sorting_without_a_formula_context_does_not_move_or_compare_raw_formulas() {
+        let mut sheet = make_sheet();
+        sheet.set_cell_value(2, 1, "=3+1".into());
+        assert!(sort_sheet(&sheet, 1, 1, 3, true).is_err());
+        assert!(apply_sort(&mut sheet, 1, 1, 3, false).is_err());
+        assert!(apply_sort_range(&mut sheet, 0, 1, 3, 0, 1, true).is_err());
+        assert_eq!(sheet.cell_value(1, 0).as_deref(), Some("Charlie"));
+        assert_eq!(sheet.cell_value(2, 1).as_deref(), Some("=3+1"));
+    }
+
+    #[test]
+    fn sorted_rows_use_typed_keys_once_and_move_blanks_and_formats_together() {
+        let mut sheet = Sheet::new("Rows");
+        sheet.set_cell(0, 0, CellValue::text("001"));
+        sheet.set_cell(1, 0, CellValue::formula("=1+1"));
+        sheet.set_cell(2, 0, CellValue::boolean(false));
+        sheet.set_cell(0, 1, CellValue::text("=A1"));
+        sheet.set_format(3, 1, crate::CellFormat::new().bold(true));
+        let range = SortRange {
+            start_row: 0,
+            end_row: 3,
+            start_col: 0,
+            end_col: 1,
+            sort_col: 0,
+        };
+        let mut reads = Vec::new();
+        let expected = range
+            .apply_with_formulas(
+                &mut sheet,
+                true,
+                |row| {
+                    reads.push(row);
+                    Ok(SortKey::Number(2.0))
+                },
+                |raw, block| {
+                    assert_eq!(block.row_delta, 0);
+                    Ok(raw.to_owned())
+                },
+            )
+            .unwrap();
+        assert_eq!(reads, vec![1]);
+        assert_eq!(expected, vec![(1, SortKey::Number(2.0))]);
+        assert!(sheet.cell(0, 0).is_none());
+        assert!(sheet.cell(0, 1).is_none());
+        assert_eq!(sheet.get_format(0, 1).unwrap().bold, Some(true));
+        assert!(sheet.get_format(3, 1).is_none());
+        assert_eq!(sheet.cell(1, 0), Some(&CellValue::formula("=1+1")));
+        assert_eq!(sheet.cell(2, 0), Some(&CellValue::boolean(false)));
+        assert_eq!(sheet.cell(3, 0), Some(&CellValue::text("001")));
+        assert_eq!(sheet.cell(3, 1), Some(&CellValue::text("=A1")));
     }
 
     #[test]

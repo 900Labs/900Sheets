@@ -129,6 +129,36 @@ impl DependencyGraph {
         !self.volatile_formulas.is_empty()
     }
 
+    /// Look up the input chain once across all roots. Unrelated volatile
+    /// formulas on the same sheet need not prevent a deterministic sort.
+    pub fn depends_on_volatile(&self, roots: impl IntoIterator<Item = CellKey>) -> bool {
+        if !self.has_volatile_formulas() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        for root in roots {
+            pending.push(root);
+            while let Some(cell) = pending.pop() {
+                if !seen.insert(cell) {
+                    continue;
+                }
+                if self.volatile_formulas.contains(&cell) {
+                    return true;
+                }
+                if let Some(inputs) = self.deps.get(&cell) {
+                    pending.extend(
+                        inputs
+                            .iter()
+                            .filter(|input| self.deps.contains_key(input))
+                            .copied(),
+                    );
+                }
+            }
+        }
+        false
+    }
+
     /// Returns unique referenced coordinates when every formula uses at most
     /// two scalar literals or local cell references. The caller must check
     /// the actual cell types at those references, including formula chains.

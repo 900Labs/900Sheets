@@ -76,6 +76,16 @@ Row/column structural edits are rejected before mutation when the target sheet h
 
 History is bounded to 100 transactions and 64 MiB in aggregate. A single transaction is limited to 32 MiB of serialized history and 200,000 changed coordinates. Older transactions are evicted when aggregate limits are reached. A transaction that exceeds a per-operation limit, creates a dependency cycle, or fails backend-state validation is rejected without partially changing the live workbook or moving undo history.
 
+## Sorting
+
+[Sort Range](USER_GUIDE.md#sort-rows) uses one column. Ascending order puts empty cells first, followed by numbers, booleans and text. Descending order reverses these groups. Equal values retain their original order in either direction. A numeric formula result sorts with numbers, even when a number format changes its appearance. Text such as `0012` stays text.
+
+The selected data rows move with their formulas and direct formats. An excluded header, other columns and other sheets stay in place. Comments, validation, conditional formatting, locks and filter settings remain at their existing coordinates. Formulas outside the sort keep their addresses and recalculate.
+
+Inside sorted formulas, relative row references follow cells in the same record or consecutive records moving together. Fixed rows such as `B$3` retain their row number. References to an input wholly outside the selected data or on another sheet retain their original target. Sort stops if a relative reference would switch to a different record, a range with relative rows straddles the selection, or the formula cannot be translated safely. This includes dynamic and external references in formulas that need to be checked.
+
+Sort requires a single, stable value for each row in the chosen column. Errors, arrays, dependencies on volatile functions such as `RAND()` and values that change during recalculation block the operation. Cycles, protection, calculation limits and transaction limits also apply. A rejected sort leaves the original rows and undo history intact.
+
 ## Recovery and rotating backups
 
 Recovery snapshots use the native workbook representation and are stored in the operating system's per-user app data directory, separate from source and saved workbook files.

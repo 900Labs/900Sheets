@@ -27,18 +27,6 @@ pub fn rewrite_for_move(
     if source == destination {
         return Ok(None);
     }
-    if formula.len() > MAX_FORMULA_BYTES {
-        return Err(FORMULA_TOO_LARGE.into());
-    }
-
-    let body = formula
-        .trim_start()
-        .strip_prefix('=')
-        .ok_or(UNSUPPORTED_FORMULA)?;
-    let body_start = formula.len() - body.len();
-    let mut tokenizer = Tokenizer::new(body);
-    let mut tokens = Vec::new();
-    let mut replacements = Vec::new();
     let moved_sheet = moved_sheet.trim().to_lowercase();
     let unqualified_refs_move = formula_sheet.trim().to_lowercase() == moved_sheet;
     let targets_moved_sheet = |sheet: Option<&str>| {
@@ -53,14 +41,8 @@ pub fn rewrite_for_move(
         )
     };
 
-    while let Some((span, token)) = tokenizer
-        .next_spanned_token()
-        .map_err(|_| UNSUPPORTED_FORMULA)?
-    {
-        if tokens.len() == MAX_FORMULA_TOKENS {
-            return Err(FORMULA_TOO_LARGE.into());
-        }
-        match &token {
+    rewrite_references(formula, UNSUPPORTED_FORMULA, FORMULA_TOO_LARGE, |token| {
+        let replacement = match token {
             Token::CellRef(text) => {
                 let reference = CellReference::parse(text)?;
                 if targets_moved_sheet(reference.sheet.as_deref())
@@ -68,7 +50,9 @@ pub fn rewrite_for_move(
                 {
                     let mut replacement = String::new();
                     reference.write_moved(&mut replacement, translate(reference.position));
-                    replacements.push((span, replacement));
+                    Some(replacement)
+                } else {
+                    None
                 }
             }
             Token::RangeRef(text) => {
@@ -86,7 +70,9 @@ pub fn rewrite_for_move(
                     first.write_moved(&mut replacement, translate(first.position));
                     replacement.push(':');
                     last.write_moved(&mut replacement, translate(last.position));
-                    replacements.push((span, replacement));
+                    Some(replacement)
+                } else {
+                    None
                 }
             }
             Token::Function(name)
@@ -99,16 +85,40 @@ pub fn rewrite_for_move(
                     "Cut and Paste can't follow references calculated by {name}. Use Copy instead."
                 ));
             }
-            _ => {}
+            _ => None,
+        };
+        Ok(replacement)
+    })
+}
+
+/// Rewrite whole reference tokens while retaining the original bytes between replacements.
+pub(crate) fn rewrite_references(
+    formula: &str,
+    unsupported: &str,
+    too_large: &str,
+    mut replacement_for: impl FnMut(&Token) -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    if formula.len() > MAX_FORMULA_BYTES {
+        return Err(too_large.into());
+    }
+    let body = formula.trim_start().strip_prefix('=').ok_or(unsupported)?;
+    let body_start = formula.len() - body.len();
+    let mut tokenizer = Tokenizer::new(body);
+    let mut tokens = Vec::new();
+    let mut replacements = Vec::new();
+    while let Some((span, token)) = tokenizer.next_spanned_token().map_err(|_| unsupported)? {
+        if tokens.len() == MAX_FORMULA_TOKENS {
+            return Err(too_large.into());
+        }
+        if let Some(replacement) = replacement_for(&token)? {
+            replacements.push((span, replacement));
         }
         tokens.push(token);
     }
 
     // Validate the full expression so a recognizable fragment of unsupported syntax cannot be
     // mistaken for a reference. Parsing does not expand ranges into cells.
-    Parser::new(tokens)
-        .parse()
-        .map_err(|_| UNSUPPORTED_FORMULA)?;
+    Parser::new(tokens).parse().map_err(|_| unsupported)?;
     if replacements.is_empty() {
         return Ok(None);
     }
@@ -127,12 +137,12 @@ pub fn rewrite_for_move(
     }
     output.push_str(&formula[cursor..]);
     if output.len() > MAX_FORMULA_BYTES {
-        return Err(FORMULA_TOO_LARGE.into());
+        return Err(too_large.into());
     }
     Ok(Some(output))
 }
 
-struct Rectangle {
+pub(crate) struct Rectangle {
     start: (u32, u32),
     end: (u32, u32),
 }
@@ -150,18 +160,18 @@ impl Rectangle {
         Ok(Self { start, end })
     }
 
-    fn between(first: (u32, u32), last: (u32, u32)) -> Self {
+    pub(crate) fn between(first: (u32, u32), last: (u32, u32)) -> Self {
         Self {
             start: (first.0.min(last.0), first.1.min(last.1)),
             end: (first.0.max(last.0) + 1, first.1.max(last.1) + 1),
         }
     }
 
-    fn contains(&self, (row, col): (u32, u32)) -> bool {
+    pub(crate) fn contains(&self, (row, col): (u32, u32)) -> bool {
         (self.start.0..self.end.0).contains(&row) && (self.start.1..self.end.1).contains(&col)
     }
 
-    fn intersects(&self, other: Self) -> bool {
+    pub(crate) fn intersects(&self, other: Self) -> bool {
         self.start.0 < other.end.0
             && other.start.0 < self.end.0
             && self.start.1 < other.end.1
@@ -169,18 +179,18 @@ impl Rectangle {
     }
 }
 
-struct CellReference<'a> {
-    sheet: Option<String>,
+pub(crate) struct CellReference<'a> {
+    pub(crate) sheet: Option<String>,
     prefix: &'a str,
     column: &'a str,
     row: &'a str,
-    position: (u32, u32),
+    pub(crate) position: (u32, u32),
     abs_col: bool,
-    abs_row: bool,
+    pub(crate) abs_row: bool,
 }
 
 impl<'a> CellReference<'a> {
-    fn parse(text: &'a str) -> Result<Self, &'static str> {
+    pub(crate) fn parse(text: &'a str) -> Result<Self, &'static str> {
         let coordinate_start = text.rfind('!').map_or(0, |index| index + 1);
         let (prefix, coordinate) = text.split_at(coordinate_start);
         let coordinate = coordinate.strip_prefix('$').unwrap_or(coordinate);
@@ -216,7 +226,7 @@ impl<'a> CellReference<'a> {
         })
     }
 
-    fn write_moved(&self, output: &mut String, (row, col): (u32, u32)) {
+    pub(crate) fn write_moved(&self, output: &mut String, (row, col): (u32, u32)) {
         output.push_str(self.prefix);
         if self.abs_col {
             output.push('$');

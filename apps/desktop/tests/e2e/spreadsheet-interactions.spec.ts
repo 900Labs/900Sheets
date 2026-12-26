@@ -2584,3 +2584,147 @@ test('native chart definitions restore inert previews and discard legacy markup'
   expect(calls.length).toBeGreaterThanOrEqual(3)
   expect(calls.at(-1).config).toEqual(definition.config)
 })
+
+// Rust tests own ordering and formula evaluation. Return the two reordered rows
+// here to check the native request, transaction, refresh and undo boundaries.
+async function openSortFixture(page: Page, failure?: 'sort' | 'refresh' | 'edit') {
+  await installTauriMock(page, {
+    gateFirstBatch: failure === 'edit', batchFailures: failure === 'edit' ? 1 : 0,
+    initialCells: {
+      '1:1': 'Category', '1:2': 'Remaining',
+      '2:1': 'Alpha', '2:2': '4', '3:1': 'Zulu', '3:2': '12',
+    },
+  })
+  await page.goto('/')
+  await expect(cell(page, 'B2')).toHaveText('Category')
+  await page.evaluate((failure) => {
+    const state = window as any
+    const runtime = state.__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    state.__SORT_CALLS__ = []
+    let failRead = false
+    runtime.invoke = async (command: string, args: Record<string, unknown>) => {
+      if (command === 'get_sheet_data' && failRead) {
+        failRead = false
+        throw new Error('injected sort refresh failure')
+      }
+      if (command !== 'sort_data') return invoke(command, args)
+      state.__SORT_CALLS__.push(args)
+      if (failure === 'sort' && state.__SORT_CALLS__.length === 1) throw new Error('Choose a different sort column.')
+      failRead = failure === 'refresh'
+      for (const [row, col, value] of [[2, 1, 'Zulu'], [2, 2, '12'], [3, 1, 'Alpha'], [3, 2, '4']]) {
+        await invoke('set_cell', { sheetId: args.sheetId, row, col, value })
+      }
+    }
+  }, failure)
+}
+
+async function selectSortRange(page: Page, address: string, compact = false) {
+  const nameBox = page.getByRole('textbox', { name: 'Go to cell or range' })
+  await nameBox.fill(address)
+  await nameBox.press('Enter')
+  if (compact) await page.getByTitle('Data tools', { exact: true }).click()
+  else await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+  await page.getByRole('button', { name: 'Sort Range...', exact: true }).click()
+  return page.getByRole('dialog', { name: 'Sort Range' })
+}
+
+test('Sort Range uses the chosen column and order, excludes a header and undoes once', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 768 })
+  await openSortFixture(page)
+  const dialog = await selectSortRange(page, 'C4:B2')
+  await expect(dialog).toContainText('B2:C4')
+  await expect(dialog).toContainText('3 data rows')
+  const column = dialog.getByRole('combobox', { name: 'Sort by' })
+  await expect(column).toHaveValue('B')
+  await dialog.getByLabel('My data has headers').check()
+  await expect(dialog).toContainText('2 data rows')
+  await column.selectOption({ label: 'C · Remaining' })
+  await dialog.getByRole('combobox', { name: 'Order' }).selectOption({ label: 'Descending' })
+  await dialog.getByRole('button', { name: 'Sort', exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(await page.evaluate(() => (window as any).__SORT_CALLS__)).toEqual([{
+    sheetId: 0, ascending: false, range: { sort_col: 2, start_row: 2, end_row: 3, start_col: 1, end_col: 2 },
+  }])
+  await expect(cell(page, 'B2')).toHaveText('Category')
+  await expect(cell(page, 'B3')).toHaveText('Zulu')
+  await page.keyboard.press('Control+z')
+  await expect(cell(page, 'B3')).toHaveText('Alpha')
+  await expect(page.getByTitle('Undo (Ctrl+Z)')).toBeDisabled()
+})
+
+test('Sort Range compact controls handle wide ranges, invalid choices and cancellation', async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 500 })
+  await openWorkbook(page)
+  const dialog = await selectSortRange(page, 'B1:XFD2', true)
+  const sort = dialog.getByRole('button', { name: 'Sort', exact: true })
+  const input = dialog.getByRole('textbox', { name: 'Sort by' })
+  await expect(dialog.locator('option')).toHaveCount(2)
+  await input.fill('A')
+  await expect(sort).toBeDisabled()
+  await input.fill('xfd')
+  await expect(sort).toBeEnabled()
+  await expect(sort).toBeInViewport()
+  await expect(dialog.getByRole('combobox', { name: 'Order' })).toBeInViewport()
+  await dialog.getByLabel('My data has headers').check()
+  await expect(sort).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await selectSortRange(page, 'A1:XFD1000000')
+  await expect(dialog.getByRole('alert')).toContainText('200,000')
+  await expect(sort).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.begin_workbook_transaction ?? 0)).toBe(0)
+})
+
+test('Sort Range shows a rejected operation and allows a deliberate retry', async ({ page }) => {
+  await openSortFixture(page, 'sort')
+  const dialog = await selectSortRange(page, 'B3:C4')
+  const sort = dialog.getByRole('button', { name: 'Sort', exact: true })
+  await sort.click()
+  await expect(dialog.getByRole('alert')).toContainText('Choose a different sort column.')
+  await expect(cell(page, 'B3')).toHaveText('Alpha')
+  await expect(page.getByTitle('Undo (Ctrl+Z)')).toBeDisabled()
+  await dialog.getByRole('combobox', { name: 'Sort by' }).selectOption('C')
+  await dialog.getByRole('combobox', { name: 'Order' }).selectOption({ label: 'Descending' })
+  await sort.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(cell(page, 'B3')).toHaveText('Zulu')
+  await expect(page.getByRole('textbox', { name: 'Formula bar', exact: true })).toHaveValue('Zulu')
+  const counts = await page.evaluate(() => (window as any).__COMMAND_COUNTS__)
+  expect(counts.abort_workbook_transaction).toBe(1)
+  expect(counts.commit_workbook_transaction).toBe(1)
+})
+
+test('quick sort uses the first column and retries a failed refresh without sorting twice', async ({ page }) => {
+  await openSortFixture(page, 'refresh')
+  const nameBox = page.getByRole('textbox', { name: 'Go to cell or range' })
+  await nameBox.fill('B3:C4')
+  await nameBox.press('Enter')
+  await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+  await page.getByRole('button', { name: 'Sort Descending', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Rows sorted.')
+  await page.getByRole('button', { name: 'Retry loading sheet' }).click()
+  await expect(cell(page, 'B3')).toHaveText('Zulu')
+  expect(await page.evaluate(() => (window as any).__SORT_CALLS__)).toEqual([{
+    sheetId: 0, ascending: false, range: { sort_col: 1, start_row: 2, end_row: 3, start_col: 1, end_col: 2 },
+  }])
+})
+
+test('Sort Range can retry after a pending edit fails before dispatch', async ({ page }) => {
+  await openSortFixture(page, 'edit')
+  await enterCellText(page, 'A1', '7')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_BATCH__)).toBe('function')
+  const dialog = await selectSortRange(page, 'B3:C4')
+  await dialog.getByRole('combobox', { name: 'Order' }).selectOption({ label: 'Descending' })
+  const sort = dialog.getByRole('button', { name: 'Sort', exact: true })
+  await sort.click()
+  await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+  await expect(dialog.getByRole('alert')).toContainText('injected batch failure')
+  expect(await page.evaluate(() => (window as any).__SORT_CALLS__)).toHaveLength(0)
+  await sort.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(cell(page, 'B3')).toHaveText('Zulu')
+  expect(await page.evaluate(() => (window as any).__SORT_CALLS__)).toHaveLength(1)
+})

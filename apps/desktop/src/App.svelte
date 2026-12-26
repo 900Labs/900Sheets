@@ -201,7 +201,7 @@
   type MenuKey = 'file' | 'edit' | 'view' | 'insert' | 'format' | 'data' | 'tools' | 'help'
   type ToolbarMenuKey = 'data' | 'analyze' | 'output'
   type PanelKey =
-    | 'functions' | 'find' | 'chart' | 'pivot' | 'validation' | 'conditional' | 'print' | 'protection'
+    | 'sortRange' | 'functions' | 'find' | 'chart' | 'pivot' | 'validation' | 'conditional' | 'print' | 'protection'
     | 'comment' | 'goalSeek' | 'filter' | 'namedRanges' | 'structure' | 'templates' | 'shortcuts' | 'storage' | 'locale' | 'about'
   type MenuAction =
     | 'newWorkbook' | 'templates' | 'openNative' | 'openXlsx' | 'importCsv' | 'importJson' | 'saveNative' | 'saveXlsx' | 'exportCsv' | 'exportJson' | 'exportPdf'
@@ -209,7 +209,7 @@
     | 'toggleFormulaBar' | 'toggleGridlines' | 'toggleCompact' | 'zoomIn' | 'zoomOut' | 'zoomReset' | 'freezePanes' | 'unfreezePanes'
     | 'functions' | 'addSheet' | 'comment' | 'chart' | 'pivot' | 'structure' | 'insertRow' | 'deleteRow' | 'insertColumn' | 'deleteColumn'
     | 'bold' | 'italic' | 'underline' | 'strike' | 'alignLeft' | 'alignCenter' | 'alignRight' | 'wrapText' | 'fillYellow' | 'fillGreen' | 'fillRed' | 'textBlue' | 'textRed' | 'conditional'
-    | 'sortAsc' | 'sortDesc' | 'filter' | 'clearFilter' | 'removeDuplicates' | 'namedRanges' | 'validation'
+    | 'sortRange' | 'sortAsc' | 'sortDesc' | 'filter' | 'clearFilter' | 'removeDuplicates' | 'namedRanges' | 'validation'
     | 'protection' | 'lockRange' | 'unlockRange' | 'goalSeek' | 'shortcuts' | 'storage' | 'locale' | 'about' | 'notReady'
 
   interface MenuItem {
@@ -672,6 +672,7 @@
       label: 'Data',
       sections: [
         [
+          { label: 'Sort Range...', action: 'sortRange' },
           { label: 'Sort Ascending', action: 'sortAsc' },
           { label: 'Sort Descending', action: 'sortDesc' },
           { label: 'Find and Replace...', action: 'findReplace' },
@@ -730,6 +731,20 @@
   const MAX_FROZEN_ROWS = 20
   const MAX_FROZEN_COLUMNS = 20
   const MAX_DENSE_SELECTION_CELLS = 200_000
+  let sortRange: CellRange = $state({ startRow: 0, endRow: 0, startCol: 0, endCol: 0 })
+  let sortSheet: SheetContext | null = null
+  let sortGridGeneration = 0
+  let sortColumn = $state('A')
+  let sortHeaders = $state(false)
+  let sortAscending = $state(true)
+  let sortDialogError = $state('')
+  const sortTooLarge = $derived(rangeArea(sortRange) > MAX_DENSE_SELECTION_CELLS)
+  const sortRowCount = $derived(sortRange.endRow - sortRange.startRow + 1 - (sortHeaders ? 1 : 0))
+  const sortColumnIndex = $derived(colIndexFromLabel(sortColumn))
+  const sortColumnValid = $derived(sortColumnIndex !== null && sortColumnIndex >= sortRange.startCol && sortColumnIndex <= sortRange.endCol)
+  const sortColumns = $derived(sortRange.endCol - sortRange.startCol < 256
+    ? Array.from({ length: sortRange.endCol - sortRange.startCol + 1 }, (_, i) => sortRange.startCol + i)
+    : [])
 
   let scrollTop: number = $state(0)
   let scrollLeft: number = $state(0)
@@ -1542,30 +1557,68 @@
     applyFormatToSelection({ font_size: Math.max(size - 1, 8) })
   }
 
-  const handleSort = gridChange(async (ascending: boolean) => {
+  const handleSort = gridChange(async (ascending: boolean, fromDialog = false) => {
+    const sheet = currentSheetContext()
     const r = normalizeRange(currentRange)
-    if (!allowDenseRange(r, 'Sort')) return
-    const sheetId = activeSheetId
+    if (fromDialog && (!sortSheet || !isCurrentSheet(sortSheet) || activePanel !== 'sortRange' ||
+        sortGridGeneration + 1 !== gridGeneration || rangeLabel(r) !== rangeLabel(sortRange))) {
+      sortDialogError = 'The selection changed. Reopen Sort Range and try again.'
+      return
+    }
+    const col = fromDialog ? sortColumnIndex : r.startCol
+    const startRow = r.startRow + (fromDialog && sortHeaders ? 1 : 0)
+    if (sheetControlsPaused || col === null || col < r.startCol || col > r.endCol ||
+        (fromDialog && startRow >= r.endRow) || !allowDenseRange(r, 'Sort')) return
     try {
       await runWorkbookTransaction(() => invoke('sort_data', {
-        sheetId,
+        sheetId: sheet.sheetId,
         range: {
-          sort_col: r.startCol,
-          start_row: r.startRow,
+          sort_col: col,
+          start_row: startRow,
           end_row: r.endRow,
           start_col: r.startCol,
           end_col: r.endCol,
         },
         ascending,
       }))
-      invalidateCut(activeSheetStableId)
-      await refreshSheetData()
-      markDirty()
-      setStatus(`Sorted ${ascending ? 'ascending' : 'descending'}`)
-    } catch (e) {
-      setError(e, 'Sort failed')
+    } catch (error) {
+      if (fromDialog) {
+        sortDialogError = describeError(error)
+      } else {
+        setError(error, 'Sort failed')
+      }
+      return
+    }
+    // A committed sort must never be resubmitted to recover a failed sheet read.
+    invalidateCut(sheet.stableId)
+    markDirty()
+    if (fromDialog) activePanel = null
+    loadedSheet = null
+    await refreshSheetData(sheet)
+    sheetNeedsRetry = !loadedSheet
+    formulaBarValue = sheetNeedsRetry ? '' : getCellValue(selectedRow, selectedCol)
+    formulaBarDraftDirty = false
+    if (sheetNeedsRetry) {
+      errorMessage = ''
+      sheetRefreshError = `Rows sorted. ${sheetRefreshError}`
+    } else {
+      setStatus(`Sorted ${(r.endRow - startRow + 1).toLocaleString()} rows by ${colLabel(col)} ${ascending ? 'ascending' : 'descending'}`)
     }
   })
+
+  async function submitSortRange() {
+    if (gridChangeInProgress) return
+    sortDialogError = ''
+    await handleSort(sortAscending, true)
+    if (activePanel === 'sortRange') {
+      // gridChange advances before it flushes edits, even when that flush fails.
+      if (sortGridGeneration + 1 === gridGeneration) sortGridGeneration = gridGeneration
+      if (!sortDialogError) sortDialogError = toolbarError || 'Finish the pending edit before sorting.'
+      void tick().then(() => panelEl?.querySelector<HTMLElement>('.primary-btn')?.focus())
+    } else if (!activePanel && !sheetNeedsRetry) {
+      focusGrid()
+    }
+  }
 
   function toggleMenu(menu: MenuKey) {
     openMenu = openMenu === menu ? null : menu
@@ -1638,6 +1691,15 @@
       const firstControl = panelEl?.querySelector<HTMLElement>('input, select, textarea, button:not([disabled])')
       ;(firstControl ?? panelEl)?.focus()
     })
+    if (panel === 'sortRange') {
+      sortRange = { ...normalizeRange(currentRange) }
+      sortDialogError = ''
+      sortSheet = currentSheetContext()
+      sortGridGeneration = gridGeneration
+      sortColumn = colLabel(sortRange.startCol)
+      sortHeaders = false
+      sortAscending = true
+    }
     if (panel === 'comment') {
       loadCommentPanel()
     }
@@ -1673,9 +1735,10 @@
   }
 
   function closePanel() {
+    if (activePanel === 'sortRange' && gridChangeInProgress) return
     closeCommentPanelForContextChange()
     activePanel = null
-    void tick().then(() => (lastFocusedElement ?? gridContainerEl)?.focus())
+    void tick().then(() => (lastFocusedElement?.isConnected ? lastFocusedElement : gridContainerEl)?.focus())
   }
 
   function handlePanelKeydown(event: KeyboardEvent) {
@@ -4224,6 +4287,7 @@
       case 'textBlue': return applyFormatToSelection({ font_color: '#1d4ed8' })
       case 'textRed': return applyFormatToSelection({ font_color: '#b91c1c' })
       case 'conditional': return openPanel('conditional')
+      case 'sortRange': return openPanel('sortRange')
       case 'sortAsc': return handleSort(true)
       case 'sortDesc': return handleSort(false)
       case 'filter': return openPanel('filter')
@@ -4523,6 +4587,7 @@
         >Data ▾</button>
         {#if toolbarMenuOpen === 'data'}
           <div class="toolbar-popover" style="left: {toolbarMenuX}px; top: {toolbarMenuY}px;" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+            <button type="button" class="toolbar-menu-item" onclick={() => executeMenuAction('sortRange')}>Sort Range...</button>
             <button type="button" class="toolbar-menu-item" onclick={() => executeMenuAction('sortAsc')}>Sort Ascending</button>
             <button type="button" class="toolbar-menu-item" onclick={() => executeMenuAction('sortDesc')}>Sort Descending</button>
             <div class="toolbar-menu-divider"></div>
@@ -4857,7 +4922,8 @@
         <header class="panel-header">
           <div>
             <p class="panel-kicker">
-              {#if activePanel === 'functions'}Insert
+              {#if activePanel === 'sortRange'}Data
+              {:else if activePanel === 'functions'}Insert
               {:else if activePanel === 'find'}Edit
               {:else if activePanel === 'chart'}Analyze
               {:else if activePanel === 'pivot'}Analyze
@@ -4876,7 +4942,8 @@
               {:else}Help{/if}
             </p>
             <h2 id="active-panel-title">
-              {#if activePanel === 'functions'}Function Browser
+              {#if activePanel === 'sortRange'}Sort Range
+              {:else if activePanel === 'functions'}Function Browser
               {:else if activePanel === 'find'}Find and Replace
               {:else if activePanel === 'chart'}Chart Builder
               {:else if activePanel === 'pivot'}Pivot Table
@@ -4899,7 +4966,50 @@
           <button type="button" class="icon-btn" onclick={closePanel} aria-label="Close">×</button>
         </header>
 
-        {#if activePanel === 'functions'}
+        {#if activePanel === 'sortRange'}
+          <div class="panel-body form-grid sort-range-body">
+            <div class="sort-range-summary">
+              <span>Selected range</span><strong>{rangeLabel(sortRange)}</strong>
+              <span aria-live="polite">{sortRowCount.toLocaleString()} data {sortRowCount === 1 ? 'row' : 'rows'} to sort</span>
+            </div>
+            <label class="check-row"><input type="checkbox" bind:checked={sortHeaders} disabled={gridChangeInProgress} /> My data has headers</label>
+            <div class="sort-range-fields">
+              <label>Sort by
+                {#if sortColumns.length}
+                  <select class="panel-input" bind:value={sortColumn} disabled={gridChangeInProgress}>
+                    {#each sortColumns as col}
+                      {@const header = sortHeaders && cellDisplays[cellKey(sortRange.startRow, col)]}
+                      <option value={colLabel(col)}>{colLabel(col)}{header ? ` · ${header.slice(0, 64)}${header.length > 64 ? '…' : ''}` : ''}</option>
+                    {/each}
+                  </select>
+                {:else}
+                  <input class="panel-input" bind:value={sortColumn} disabled={gridChangeInProgress} maxlength="3" aria-label="Sort by" aria-describedby="sort-column-help" autocomplete="off" />
+                  <small id="sort-column-help">Enter a column letter from {colLabel(sortRange.startCol)} to {colLabel(sortRange.endCol)}.</small>
+                {/if}
+              </label>
+              <label>Order
+                <select class="panel-input" bind:value={sortAscending} disabled={gridChangeInProgress}>
+                  <option value={true}>Ascending</option><option value={false}>Descending</option>
+                </select>
+              </label>
+            </div>
+            {#if sortTooLarge}
+              <p class="sort-range-error" role="alert">Select at most {MAX_DENSE_SELECTION_CELLS.toLocaleString()} cells to sort.</p>
+            {:else if sortRowCount < 2}
+              <p class="panel-note">Select at least two data rows to sort.</p>
+            {:else if !sortColumnValid}
+              <p class="panel-note">Choose a column within the selected range.</p>
+            {:else if sortDialogError}
+              <p class="sort-range-error" role="alert">{sortDialogError}</p>
+            {:else}
+              <p class="panel-note">Only the selected columns move. Include every column that belongs to each record.</p>
+            {/if}
+            <div class="panel-actions">
+              <button type="button" class="secondary-btn" disabled={gridChangeInProgress} onclick={closePanel}>Cancel</button>
+              <button type="button" class="primary-btn" disabled={gridChangeInProgress || saveInProgress || sortTooLarge || sortRowCount < 2 || !sortColumnValid} onclick={submitSortRange}>Sort</button>
+            </div>
+          </div>
+        {:else if activePanel === 'functions'}
           <div class="panel-body">
             <input class="panel-input" type="search" bind:value={functionSearch} placeholder="Search functions by name or category" />
             <div class="function-list">
