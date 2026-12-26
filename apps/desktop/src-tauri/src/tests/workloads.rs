@@ -15,17 +15,22 @@ fn populate(sheet: &mut Sheet, rows: u32, formulas: bool) {
     }
 }
 
+fn populated_state(rows: u32, formulas: bool) -> AppState {
+    let state = test_state();
+    {
+        let mut book = state.workbook.lock().unwrap();
+        populate(book.sheet_mut(0).unwrap(), rows, formulas);
+        *state.dep_graphs.lock().unwrap() = dependency_graphs_for_workbook(&book).unwrap();
+    }
+    state
+}
+
 #[test]
 #[ignore = "manual timing of desktop transactions"]
 fn single_cell_edits() {
     for (rows, formulas) in [(1_000, true), (10_000, false), (10_000, true)] {
-        let state = test_state();
+        let state = populated_state(rows, formulas);
         let comments = Mutex::new(SheetComments::default());
-        {
-            let mut book = state.workbook.lock().unwrap();
-            populate(book.sheet_mut(0).unwrap(), rows, formulas);
-            *state.dep_graphs.lock().unwrap() = dependency_graphs_for_workbook(&book).unwrap();
-        }
         let mut elapsed = Vec::new();
         for i in 0..103 {
             let change = CellChange {
@@ -35,7 +40,7 @@ fn single_cell_edits() {
             };
             let start = Instant::now();
             begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
-            batch_set_cells_in_workbook(&state, 0, &[change]).unwrap();
+            batch_set_cells_in_workbook(&state, 0, "1", &[change]).unwrap();
             commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
             if i >= 3 {
                 elapsed.push(start.elapsed());
@@ -46,6 +51,62 @@ fn single_cell_edits() {
             "{rows} rows x 10 columns, formulas={formulas}, 100 edits, p50 {:.2?}, p95 {:.2?}",
             elapsed[49], elapsed[94]
         );
+    }
+}
+
+#[test]
+#[ignore = "manual timing of edits through serialized refresh, including bulk writes"]
+fn edit_and_refresh() {
+    for (rows, formulas, batch) in [
+        (1_000, true, 1),
+        (10_000, false, 1),
+        (10_000, true, 1),
+        (10_000, true, 1_000),
+    ] {
+        for incremental in [false, true] {
+            let state = populated_state(rows, formulas);
+            let comments = Mutex::new(SheetComments::default());
+            let mut elapsed = Vec::new();
+            let mut bytes = 0;
+            for i in 0..23 {
+                let changes: Vec<_> = (0..batch)
+                    .map(|row| CellChange {
+                        row,
+                        col: 0,
+                        value: (100_001 + row + i).to_string(),
+                    })
+                    .collect();
+                let start = Instant::now();
+                begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
+                let delta = if incremental {
+                    batch_set_cells_in_workbook(&state, 0, "1", &changes).unwrap()
+                } else {
+                    // Same transaction without the optional patch calculation.
+                    let mut history = state.history.lock().unwrap();
+                    apply_cell_changes(history.pending.as_mut().unwrap(), 0, &changes).unwrap();
+                    None
+                };
+                commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
+                let data = delta
+                    .unwrap_or_else(|| sheet_data(&state.workbook.lock().unwrap(), 0).unwrap());
+                bytes = serde_json::to_vec(&data).unwrap().len();
+                let duration = start.elapsed();
+                let expected = if incremental {
+                    batch * if formulas { 2 } else { 1 }
+                } else {
+                    rows * 10
+                };
+                assert_eq!(data.len(), expected as usize);
+                if i >= 3 {
+                    elapsed.push(duration);
+                }
+            }
+            elapsed.sort_unstable();
+            println!(
+                "{rows}x10 formulas={formulas} batch={batch} incremental={incremental} bytes={bytes} p50 {:.2?} p95 {:.2?}",
+                (elapsed[9] + elapsed[10]) / 2, elapsed[18]
+            );
+        }
     }
 }
 

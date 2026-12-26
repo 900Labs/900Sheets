@@ -37,7 +37,17 @@ Graph construction, formula replacement, transaction commit, and workbook replac
 
 Dependency cycle detection walks iteratively with a visited set, so shared branches are not repeatedly traversed and long graphs do not consume the call stack. Formula parsing also bounds bytes, tokens and expression depth. Desktop reads use a fresh evaluation session with memoized formula values, active-reference detection and depth/work budgets. The cache is local to one read, so it does not retain results across workbook edits.
 
-Sheet projection includes populated cells and independently stored formatted blanks without duplicate coordinates. Each projected numeric result supplies a finite `numeric_value` separately from source text and formatted display text. The UI uses that value for selection statistics and numeric conditional rules, including formulas formatted as currencies or percentages. This remains a full sparse-sheet projection; viewport virtualization alone does not bound IPC payload or transaction cloning cost.
+Sheet projection includes populated cells and independently stored formatted blanks without duplicate coordinates. Each projected numeric result supplies a finite `numeric_value` separately from source text and formatted display text. The UI uses that value for selection statistics and numeric conditional rules, including formulas formatted as currencies or percentages. Opening or switching sheets loads the complete sparse projection.
+
+## Incremental sheet refresh
+
+`batch_set_cells` validates the sheet position against its stable ID, sent as decimal text to preserve all 64 bits. The first tracked batch of plain values in a transaction can return a list of projected cells. Cleared coordinates have an explicit empty type and retain any independent format. A null result requests a full read after commit. This fallback covers formula edits, volatile formulas, unsupported transactions and responses exceeding 4,096 coordinates or 1 MiB of JSON. These limits apply to the refresh optimization only.
+
+An input with no readers needs no recalculation. For edits with readers, the optimization considers at most 16,384 workbook formulas. With simple local arithmetic on numeric, Boolean or empty inputs, the graph can prove that all expressions fit the evaluation limits. Only direct dependents need evaluation. Otherwise the desktop compares the old and new formula sequences in normal sheet order. This preserves errors when shared evaluation limits affect an unrelated formula. Above the formula limit it requests a full read.
+
+The UI applies a result only after commit against a loaded sheet in the same workbook session. Full reads and incremental responses share a queue. Newer pending edits remain visible over older results. A failed refresh invalidates the baseline, so the next update requires a full read. A failed initial load leaves cells read-only until a successful retry. Paste and clear update just the affected entries while pending, with one backend transaction per batch.
+
+Longer native commands run on Tauri workers. The UI shows an operation label after 200 ms of continuous work and clears it when the last operation finishes. Sheet changes and file exports hold the grid steady while they run. The native Save path allows later edits and keeps them dirty. Workbook replacement waits for the save worker and its cleanup.
 
 ## Candidate transactions
 
@@ -62,7 +72,7 @@ Opening a new native, XLSX, or JSON workbook is a session replacement rather tha
 
 ## Recovery and backup design
 
-The frontend marks queued cell edits dirty when it schedules them. The mutation queue records each original edit error before calling the error handler. If that handler throws or rejects, the queue continues in order. A flush waits for the edits queued when it started and reports the oldest outstanding failure within that boundary. Save and recovery cannot proceed past a failed flush.
+The frontend marks queued cell edits dirty when it schedules them. The mutation queue records each original edit error before calling the error handler. If that handler throws or rejects, the queue continues in order. A flush waits for the edits queued when it started and reports the oldest outstanding failure within that boundary. Save and recovery repeat the flush until both the edit generation and transaction queue are stable. A failed overlapping edit stops the save. An awaited paste reports its error directly so the next paste can retry immediately.
 
 `RecoveryAutosave` uses a configurable debounce interval, serializes writes, flushes the mutation queue and transaction tail, then invokes the recovery command with the same native metadata used by Save Workbook. Changing the interval invalidates and reschedules a pending timer without allowing a stale write to pass an in-flight flush.
 

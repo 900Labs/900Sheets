@@ -1,6 +1,6 @@
 export interface SheetInfo {
   id: number
-  stable_id: number
+  stable_id: string
   name: string
 }
 
