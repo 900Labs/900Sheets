@@ -53,6 +53,8 @@ Longer native commands run on Tauri workers. The UI shows an operation label aft
 
 ## Cut and Paste in formula workbooks
 
+Each Copy, Cut or Paste advances a counter before waiting for pending edits. Paste checks the counter, workbook session, sheet, grid and edit generation after that wait and again after reading the system clipboard. It also checks that the original clipboard object is still current. This prevents a delayed read from consuming a later Cut, even when the clipboard is unavailable or the text matches. A new cell or formula bar draft cancels the pending paste before it can commit the draft or overwrite the value.
+
 The desktop captures the selected rectangle after pending edits finish. It keeps the original workbook session, stable sheet ID and source values until the move commits. A source edit or a change that can reorder the cells invalidates the cut even if identical text still occupies the old address. Before dispatch, the UI validates each destination value and the blanks left behind at vacated addresses. Overlapping positions are validated only against their final values.
 
 `move_cells` takes the dense source in row order and a destination origin. Rust checks the rectangle, stable sheet identity, current raw values, bounds and protection in the pending transaction. It copies typed cells from the original snapshot to a candidate, so overlaps and literal text such as `=A1` retain their meaning.

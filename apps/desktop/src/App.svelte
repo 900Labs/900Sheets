@@ -130,6 +130,7 @@
   let saveCompletion: Promise<void> = Promise.resolve()
   let gridChangeInProgress = $state(false)
   let gridGeneration = 0
+  let clipboardActionGeneration = 0
   let replacementInProgress: boolean = $state(false)
   let closeInProgress: boolean = $state(false)
   const controlsPaused = $derived(sheetSelectionInProgress || replacementInProgress || closeInProgress)
@@ -2062,6 +2063,8 @@
     if (!commitActiveDrafts()) return
     const r = normalizeRange(currentRange)
     if (!allowDenseRange(r, isCut ? 'Cut selection' : 'Copy selection')) return
+    // Supersede any pending paste before waiting for this Copy or Cut to finish.
+    clipboardActionGeneration++
     const sourceGrid = gridGeneration
     const sourceStableId = activeSheetStableId
     const sourceGeneration = sessionGeneration
@@ -2203,24 +2206,42 @@
   }
 
   async function pasteFromSystemClipboard() {
-    if (!commitActiveDrafts()) return
+    if (gridChangeInProgress || sheetControlsPaused || !commitActiveDrafts()) return
+    const action = ++clipboardActionGeneration
+    const sheet = currentSheetContext()
     const destinationGrid = gridGeneration
+    const destinationMutation = mutationGeneration
     const destination = normalizeRange(currentRange)
-    const destinationStableId = activeSheetStableId
-    const destinationGeneration = sessionGeneration
+    const isCurrentPaste = () => action === clipboardActionGeneration
+      && destinationGrid === gridGeneration && isCurrentSheet(sheet)
+      && !gridChangeInProgress && !sheetControlsPaused
+
+    function canApplyPaste() {
+      if (!isCurrentPaste()) return false
+      // The grid remains editable during a system clipboard read. Never commit
+      // a newer draft or overwrite an edit that arrived while we were waiting.
+      if (destinationMutation !== mutationGeneration || editingCell !== null || formulaBarDraftDirty) {
+        if (!errorMessage) setStatus('Paste canceled after a newer edit. Paste again to retry.')
+        return false
+      }
+      return true
+    }
+
     try {
       await flushPendingMutations()
+      if (!canApplyPaste()) return
+      const source = clipboard
       let text: string | null = null
       try {
         text = await navigator.clipboard.readText()
       } catch {
         // Desktop WebViews may deny system clipboard access; retain local copy semantics.
       }
-      if (destinationGrid !== gridGeneration || destinationStableId !== activeSheetStableId || destinationGeneration !== sessionGeneration) return
+      if (source !== clipboard || !canApplyPaste()) return
       // Some system clipboards return CRLF for the newlines in our TSV.
-      if (clipboard && (text === null || text === clipboard.text
-        || text.replace(/\r\n/g, '\n') === clipboard.text.replace(/\r\n/g, '\n'))) {
-        await pasteCells(clipboard.cells, destination, clipboard)
+      if (source && (text === null || text === source.text
+        || text.replace(/\r\n/g, '\n') === source.text.replace(/\r\n/g, '\n'))) {
+        await pasteCells(source.cells, destination, source)
         return
       }
       if (!text) return
@@ -2228,7 +2249,7 @@
       if (rows[rows.length - 1] === '') rows.pop()
       await pasteCells(rows.map((row) => row.split('\t')), destination)
     } catch (error) {
-      setError(error, 'Unable to paste cells')
+      if (isCurrentPaste()) setError(error, 'Unable to paste cells')
     }
   }
 

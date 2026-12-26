@@ -1765,6 +1765,115 @@ test('formula copy rebases mixed references even when system clipboard reads suc
   await expect(cell(page, 'B2')).toHaveText('=A1+$B2+C$3+$D$4+LOG10(A1)+"A1"')
 })
 
+// Hold the first read until the test releases it. Later pastes read normally.
+async function startDelayedPaste(page: Page, action: 'copy' | 'cut', denied = false) {
+  const other = denied ? 'different' : '7'
+  await installTauriMock(page, {
+    initialCells: { '0:0': '7', '0:1': 'destination', '0:2': other, '0:3': '=C1' },
+  })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('7')
+  await page.evaluate((denied) => {
+    let text = ''
+    let first = true
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async (value: string) => { text = value },
+      readText: () => {
+        if (!first) return Promise.resolve(text)
+        first = false
+        const captured = text
+        return new Promise<string>((resolve, reject) => {
+          ;(window as any).__RELEASE_CLIPBOARD_READ__ = () => denied ? reject(new Error('Read denied')) : resolve(captured)
+        })
+      },
+    } })
+  }, denied)
+  await cell(page, 'A1').click()
+  await page.keyboard.press(action === 'cut' ? 'Control+X' : 'Control+C')
+  await expect(page.locator('.toolbar-status')).toContainText(action === 'cut' ? 'Cut ready' : 'Copied A1')
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_CLIPBOARD_READ__)).toBe('function')
+}
+
+async function releasePasteWithoutWrites(page: Page) {
+  const counts = await page.evaluate(() => {
+    const state = window as any
+    const before = state.__COMMAND_COUNTS__.begin_workbook_transaction ?? 0
+    state.__RELEASE_CLIPBOARD_READ__()
+    // By the next frame the read continuation and synchronous mock transactions have settled.
+    return new Promise<{ before: number; after: number }>((resolve) => requestAnimationFrame(() => resolve({
+      before, after: state.__COMMAND_COUNTS__.begin_workbook_transaction ?? 0,
+    })))
+  })
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toEqual([])
+  expect(counts.after).toBe(counts.before)
+  await expect(cell(page, 'A1')).toHaveText('7')
+}
+
+for (const mode of ['denied read', 'equal text'] as const) {
+  test(`delayed paste cannot consume a later cut after ${mode}`, async ({ page }) => {
+    const value = mode === 'equal text' ? '7' : 'different'
+    await startDelayedPaste(page, 'copy', mode === 'denied read')
+    await cell(page, 'C1').click()
+    await page.keyboard.press('Control+X')
+    await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+    await releasePasteWithoutWrites(page)
+    await expect(cell(page, 'B1')).toHaveText('destination')
+    await expect(cell(page, 'C1')).toHaveText(value)
+
+    await cell(page, 'B1').click()
+    await page.keyboard.press('Control+V')
+    await expect(page.locator('.toolbar-status')).toContainText('Moved 1 cell')
+    await expect(cell(page, 'B1')).toHaveText(value)
+    await expect(cell(page, 'C1')).toHaveText('')
+    expect(await page.evaluate(() => (window as any).__MOVE_CALLS__.map((move: any) => move.source)))
+      .toEqual([[{ row: 0, col: 2, value }]])
+  })
+}
+
+test('delayed paste preserves a committed destination edit and a deliberate retry works', async ({ page }) => {
+  await startDelayedPaste(page, 'cut')
+  await page.keyboard.press('9')
+  await page.locator('input.cell-input').press('Enter')
+  await expect(cell(page, 'B1')).toHaveText('9')
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.commit_workbook_transaction)).toBe(1)
+  await releasePasteWithoutWrites(page)
+  await expect(cell(page, 'B1')).toHaveText('9')
+  await expect(page.locator('.toolbar-status')).toContainText('Paste canceled after a newer edit')
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Moved 1 cell')
+  await expect(cell(page, 'A1')).toHaveText('')
+  await expect(cell(page, 'B1')).toHaveText('7')
+})
+
+for (const editor of ['inline editor', 'formula bar'] as const) {
+  test(`delayed paste preserves a newer ${editor} draft`, async ({ page }) => {
+    await startDelayedPaste(page, 'cut')
+    const draft = editor === 'inline editor'
+      ? page.locator('input.cell-input')
+      : page.getByRole('textbox', { name: 'Formula bar', exact: true })
+    if (editor === 'inline editor') await page.keyboard.press('9')
+    else await draft.fill('9')
+    await expect(draft).toHaveValue('9')
+    await releasePasteWithoutWrites(page)
+    await expect(draft).toHaveValue('9')
+    await draft.press('Enter')
+    await expect(cell(page, 'B1')).toHaveText('9')
+  })
+}
+
+test('a later paste supersedes a delayed paste even when its destination already matches', async ({ page }) => {
+  await startDelayedPaste(page, 'copy')
+  await cell(page, 'C1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Pasted 1 cell')
+  await releasePasteWithoutWrites(page)
+  await expect(cell(page, 'B1')).toHaveText('destination')
+  await expect(cell(page, 'C1')).toHaveText('7')
+})
+
 test('cut keeps the source until paste succeeds and the complete move undoes together', async ({ page }) => {
   await openWorkbook(page)
   await useClipboardReadback(page)

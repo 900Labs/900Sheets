@@ -37,7 +37,11 @@ If you move A1 to B1, a total such as `=$A$1+C1` becomes `=$B$1+C1`. Formulas on
 
 In the School Budget template, moving all of B3:B6 to E3:E6 updates the total to `=SUM(E3:E6)`. Moving only B4 would split the total's range, so Paste stops and keeps the original cells. Select the whole range or use **Copy**. Formatting, comments and validation rules stay at their original addresses.
 
-If you edit the source, change the row or column layout, sort, undo or redo before pasting, select the cells and cut again. If the app says the cells moved but the sheet failed to refresh, choose **Retry loading sheet**. You only need to reload the view.
+If you edit the source, change the row or column layout, sort, undo or redo before pasting, select the cells and cut again.
+
+If you start another **Copy**, **Cut** or **Paste** while the app is reading the clipboard, the earlier paste stops. A new edit also cancels a pending paste and keeps your typing intact. To retry, finish the edit, select the destination and choose **Paste** again.
+
+If the app says the cells moved but the sheet failed to refresh, choose **Retry loading sheet**. You only need to reload the view.
 
 ## Formulas
 

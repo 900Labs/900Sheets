@@ -13,6 +13,7 @@ In the School Budget template, moving B3:B6 to E3:E6 changes the planned total f
 - The native command moves the original typed values, formulas and blanks. Text such as `0012` or `=A1` stored as text keeps its type. Formatting, comments and other position-based features stay at their addresses.
 - The editor checks validation rules against the final values, including positions shared by the old and new selections. The backend checks protection on every affected cell, including formulas on other sheets.
 - Editing the source or reordering the sheet can invalidate a pending cut even if the same text appears at the old address. This covers a deleted row replaced by an identical value and a Goal Seek input rewritten with the same digits.
+- A delayed clipboard read cannot consume a later Cut or overwrite an edit made while Paste was waiting. A canceled paste leaves a newer cut or unfinished draft available.
 - A successful move and all related formula changes form one undo step. After an unsuccessful move the original cells and history remain intact. If only the view fails to load after a successful commit, **Retry loading sheet** reloads it without repeating the move.
 
 ## Limits
@@ -23,7 +24,9 @@ The 200,000-coordinate limit includes the original and new rectangles, counting 
 
 ## Verification
 
-The local `./scripts/verify-local.sh` run passed 649 Rust tests including the LibreOffice round trip, 41 frontend unit tests and 90 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed. Three optional Rust timings and four browser performance cases were skipped by the standard gate.
+Six Chromium regressions hold the clipboard read open while the user takes another action. They check denied reads, matching clipboard text, a second paste, a committed edit and drafts in both editors. All six reproduced the failures on the original change and passed on three consecutive runs after the fix.
+
+The local `./scripts/verify-local.sh` run passed 649 Rust tests including the LibreOffice round trip, 41 frontend unit tests and 96 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed. Three optional Rust timings and four browser performance cases were skipped by the standard gate.
 
 The [formula tests](../../crates/sheets-formula/src/moves.rs) cover direct, mixed, absolute and quoted references, strings, complete ranges and unsupported expressions. The [native tests](../../apps/desktop/src-tauri/src/tests/moves.rs) exercise workbook transactions, the School Budget calculation, undo, redo, native serialization and reopening, later input changes, atomic rejection and the exact coordinate limit.
 
