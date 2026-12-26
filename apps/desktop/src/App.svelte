@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { invoke } from '@tauri-apps/api/core'
+  import { invoke as invokeNative, type InvokeArgs } from '@tauri-apps/api/core'
   import { getCurrentWindow } from '@tauri-apps/api/window'
   import { open, save } from '@tauri-apps/plugin-dialog'
   import { onMount, tick } from 'svelte'
@@ -25,6 +25,7 @@
   } from './lib/utils/grid'
   import { APP_LOCALES, isAppLocale, translate, type AppLocale } from './lib/utils/locale'
   import { MutationQueue } from './lib/utils/mutationQueue.js'
+  import { createOperationProgress } from './lib/utils/operationProgress.js'
   import { RecoveryAutosave } from './lib/utils/recoveryAutosave.js'
   import { rebaseCopiedFormula, structuralMetadataBlockers } from './lib/utils/clipboard.js'
   import { cleanSheetStates, safeCellColor, isSafeChartDefinition, canonicalChartDefinition } from './lib/utils/previewSafety.js'
@@ -35,6 +36,11 @@
     shouldShowFirstRun,
     templateCellChanges,
   } from './lib/utils/starterTemplates.js'
+
+  type CellValueChange = { row: number; col: number; value: string }
+  type SheetContext = { sheetId: number; stableId: string; session: number }
+  type CellText = { value: string | undefined; display: string | undefined }
+  type PendingCellChange = { value: string; display: string; sheet: SheetContext; confirmed: CellText }
 
   type EditFocusOptions = { selectText: boolean; cursorPosition?: number }
 
@@ -71,15 +77,63 @@
   let canRedo: boolean = $state(false)
   let statusMessage: string = $state('')
   let errorMessage: string = $state('')
+  let sheetRefreshError: string = $state('')
+  const toolbarError = $derived(errorMessage || sheetRefreshError)
+  let progressLabel = $state('')
+  const progress = createOperationProgress((label) => { progressLabel = label })
+  const progressLabels: Record<string, string> = {
+    import_native_file: 'Opening workbook',
+    import_xlsx_file: 'Opening Excel workbook',
+    import_csv_file: 'Importing CSV',
+    import_json_file: 'Opening JSON',
+    export_native_file: 'Saving workbook',
+    export_xlsx_file: 'Exporting Excel workbook',
+    export_csv_file: 'Exporting CSV',
+    export_json_file: 'Exporting JSON',
+    save_pdf_to_file: 'Exporting PDF',
+    get_sheet_data: 'Loading sheet',
+    batch_set_cells: 'Updating cells',
+    move_cells: 'Moving cells',
+    batch_set_formats: 'Formatting cells',
+    sort_data: 'Sorting cells',
+    replace_in_sheet_cmd: 'Replacing values',
+    create_pivot_sheet: 'Building pivot table',
+    undo_workbook_transaction: 'Undoing changes',
+    redo_workbook_transaction: 'Redoing changes',
+    list_native_backups: 'Loading backups',
+    create_native_backup: 'Creating backup',
+  }
+
+  // Only time actual work. A file picker waiting for a choice is not busy.
+  async function invoke<T>(command: string, args?: InvokeArgs): Promise<T> {
+    const label = progressLabels[command]
+    if (!label) return invokeNative<T>(command, args)
+    const finish = progress.start(label)
+    try {
+      return await invokeNative<T>(command, args)
+    } finally {
+      finish()
+    }
+  }
+
   let currentFilePath: string | null = $state(null)
   let isDirty: boolean = $state(false)
   let mutationGeneration = 0
   let sessionGeneration = 0
   let sheetSelectionGeneration = 0
   let sheetSelectionTail: Promise<void> = Promise.resolve()
+  let selectingSheetId: number | null = $state(null)
+  const sheetSelectionInProgress = $derived(selectingSheetId !== null)
+  let sheetSelectionSucceeded = false
+  let sheetNeedsRetry = $state(false)
   let saveInProgress: boolean = $state(false)
+  let saveCompletion: Promise<void> = Promise.resolve()
+  let gridChangeInProgress = $state(false)
+  let gridGeneration = 0
   let replacementInProgress: boolean = $state(false)
   let closeInProgress: boolean = $state(false)
+  const controlsPaused = $derived(sheetSelectionInProgress || replacementInProgress || closeInProgress)
+  const sheetControlsPaused = $derived(controlsPaused || sheetNeedsRetry)
   let autosaveDelay: number = $state(750)
   let recoveryEntries: RecoveryEntry[] = $state([])
   let backupEntries: NativeBackupEntry[] = $state([])
@@ -88,6 +142,10 @@
   let showFirstRun: boolean = $state(false)
   const mutationQueue = new MutationQueue()
   let transactionTail: Promise<void> = Promise.resolve()
+  let sheetDataTail: Promise<void> = Promise.resolve()
+  let loadedSheet: SheetContext | null = null
+  let latestCellEditFailure: { error: unknown } | undefined
+  const pendingCellChanges = new Map<string, PendingCellChange>()
   let recoveryId = $state(newRecoveryId())
   let recoveryCleanupPending: { id: string; rotateAfterCleanup: boolean } | null = $state(null)
   let recoveryAutosaveFailed = false
@@ -102,7 +160,11 @@
     onError: (error) => {
       recoveryAutosaveFailed = true
       recoveryAutosaveFailureMessage = `Crash recovery is not current: ${describeError(error)}`
-      setError(error, 'Unable to update crash recovery')
+      // The recovery banner already reports the failed flush. Keep the edit
+      // error in the toolbar so the user knows which action to retry.
+      if (!latestCellEditFailure || latestCellEditFailure.error !== error || !errorMessage) {
+        setError(error, 'Unable to update crash recovery')
+      }
     },
     onSuccess: () => {
       if (!recoveryAutosaveFailed) return
@@ -972,7 +1034,10 @@
   }
 
   function runWorkbookTransaction<T>(operation: () => Promise<T>): Promise<T> {
-    const execution = transactionTail.then(() => executeWorkbookTransaction(operation))
+    const execution = transactionTail.then(() => {
+      const finish = progress.start('Updating workbook')
+      return executeWorkbookTransaction(operation).finally(finish)
+    })
     transactionTail = execution.then(() => undefined, () => undefined)
     return execution
   }
@@ -1054,8 +1119,6 @@
       setError(validationError, 'Validation failed')
       return false
     }
-    cellContents[key] = formulaBarValue
-    if (!formulaBarValue.startsWith('=')) cellDisplays[key] = formulaBarValue
     queueSetCell(selectedRow, selectedCol, formulaBarValue, 'Unable to update formula bar')
     formulaBarDraftDirty = false
     return true
@@ -1067,7 +1130,7 @@
   }
 
   async function prepareWorkbookReplacement(confirmDiscard: boolean = true): Promise<boolean> {
-    if (replacementInProgress || closeInProgress) {
+    if (replacementInProgress || closeInProgress || gridChangeInProgress) {
       setStatus('Another workbook replacement is already in progress')
       return false
     }
@@ -1076,6 +1139,9 @@
     activePanel = null
     closePopovers()
     try {
+      // The native save worker may still be waiting to capture the workbook.
+      // Never replace its source until it has finished writing and cleaning up.
+      await saveCompletion
       await sheetSelectionTail
       await recoveryAutosave.cancelAndWait()
       await flushPendingMutations()
@@ -1099,16 +1165,41 @@
     replacementInProgress = false
   }
 
-  function enqueueMutation(operation: () => Promise<unknown>, context: string) {
-    mutationQueue.enqueue(operation, async (error) => {
-        setError(error, context)
-        await refreshSheetData()
-    })
+  async function flushPendingMutations(): Promise<number> {
+    // Work can arrive while a different queue is settling. A save must never
+    // count a newly queued edit as part of an older, already flushed snapshot.
+    const failureAtStart = latestCellEditFailure
+    for (;;) {
+      const generation = mutationGeneration
+      await mutationQueue.flush()
+      const tail = transactionTail
+      await tail
+      if (latestCellEditFailure && latestCellEditFailure !== failureAtStart) throw latestCellEditFailure.error
+      if (generation === mutationGeneration && tail === transactionTail) return generation
+    }
   }
 
-  async function flushPendingMutations() {
-    await mutationQueue.flush()
-    await transactionTail
+  // Keep the grid stable through a structural edit, history restore or export.
+  function gridChange<Args extends unknown[]>(operation: (...args: Args) => Promise<void>) {
+    return async (...args: Args) => {
+      if (gridChangeInProgress || replacementInProgress || closeInProgress) return
+      if (saveInProgress) {
+        setStatus('Wait for the workbook save to finish')
+        return
+      }
+      if (!commitActiveDrafts()) return
+      gridChangeInProgress = true
+      gridGeneration++
+      try {
+        await sheetSelectionTail
+        await flushPendingMutations()
+        await operation(...args)
+      } catch (error) {
+        setError(error, 'Unable to finish pending edits')
+      } finally {
+        gridChangeInProgress = false
+      }
+    }
   }
 
   function setError(error: unknown, context: string) {
@@ -1125,76 +1216,136 @@
       await selectSheet(nextSheet.id, true)
     } else {
       activeSheetId = 0
+      loadedSheet = null
+      sheetNeedsRetry = false
+      sheetRefreshError = ''
       cellContents = {}
       cellDisplays = {}
       cellNumericValues = {}
     }
   }
 
-  function queueSetCell(row: number, col: number, value: string, context: string) {
+  function currentSheetContext(): SheetContext {
+    return { sheetId: activeSheetId, stableId: activeSheetStableId, session: sessionGeneration }
+  }
+
+  function isCurrentSheet(sheet: SheetContext): boolean {
+    return sheet.sheetId === activeSheetId && sheet.stableId === activeSheetStableId && sheet.session === sessionGeneration
+  }
+
+  function showPendingCellChange(key: string, change: PendingCellChange) {
+    if (change.value === '') {
+      delete cellContents[key]
+      delete cellDisplays[key]
+    } else {
+      cellContents[key] = change.value
+      cellDisplays[key] = change.display
+    }
+  }
+
+  function enqueueCellValueChanges(
+    changes: CellValueChange[],
+    context: string,
+    delivery: 'queued' | 'awaited',
+    moveSource?: { cells: CellValueChange[]; stableSheetId: string },
+  ): Promise<boolean> {
+    const sheet = currentSheetContext()
+    const pending = new Map<string, PendingCellChange>()
+    for (const change of changes) {
+      const key = cellKey(change.row, change.col)
+      const display = change.value.startsWith('=') ? (cellDisplays[key] ?? change.value) : change.value
+      const previous = pendingCellChanges.get(key)
+      // Shares the last confirmed value across queued edits to the same coordinate.
+      const confirmed = previous && isCurrentSheet(previous.sheet)
+        ? previous.confirmed
+        : { value: cellContents[key], display: cellDisplays[key] }
+      const edit = { value: change.value, display, sheet, confirmed }
+      pending.set(key, edit)
+      pendingCellChanges.set(key, edit)
+      showPendingCellChange(key, edit)
+    }
     markDirty()
-    const sheetId = activeSheetId
-    enqueueMutation(async () => {
-      await runWorkbookTransaction(() =>
-        invoke('batch_set_cells', { sheetId, changes: [{ row, col, value }] })
-      )
-      await refreshSheetData()
-    }, context)
+
+    function retirePendingChanges(restore: boolean = false) {
+      for (const [key, change] of pending) {
+        if (pendingCellChanges.get(key) !== change) continue
+        pendingCellChanges.delete(key)
+        if (!restore || !isCurrentSheet(change.sheet)) continue
+        if (change.confirmed.value === undefined) delete cellContents[key]
+        else cellContents[key] = change.confirmed.value
+        if (change.confirmed.display === undefined) delete cellDisplays[key]
+        else cellDisplays[key] = change.confirmed.display
+      }
+    }
+
+    return new Promise((resolve) => {
+      mutationQueue.enqueue(async () => {
+        let committed = false
+        try {
+          const { sheetId } = sheet
+          const data = await runWorkbookTransaction(() =>
+            moveSource
+              ? invoke<null>('move_cells', { sheetId, source: moveSource.cells, sourceStableSheetId: moveSource.stableSheetId, changes })
+              : invoke<CellData[] | null>('batch_set_cells', { sheetId, sheetStableId: sheet.stableId, changes })
+          )
+          committed = true
+          let needsFullRefresh = false
+          await queueSheetDataUpdate(async () => {
+            if (!isCurrentSheet(sheet)) {
+              retirePendingChanges()
+            } else if (Array.isArray(data) && loadedSheet && isCurrentSheet(loadedSheet)) {
+              retirePendingChanges()
+              applySheetCellDelta(data)
+            } else {
+              needsFullRefresh = true
+            }
+          })
+          if (needsFullRefresh) {
+            await refreshSheetData(sheet, undefined, retirePendingChanges)
+            // Release the optimistic edit even if the sheet changed or the read failed.
+            retirePendingChanges()
+          }
+        } catch (error) {
+          if (!committed) latestCellEditFailure = { error }
+          retirePendingChanges(!committed)
+          if (isCurrentSheet(sheet)) setError(error, context)
+          await refreshSheetData(sheet)
+          // A paste or move reports failure directly to its caller. The
+          // failure marker stops an overlapping save without consuming a retry.
+          if (delivery === 'queued') throw error
+        } finally {
+          resolve(committed)
+        }
+      }, async () => {})
+    })
+  }
+
+  function queueSetCell(row: number, col: number, value: string, context: string) {
+    void enqueueCellValueChanges([{ row, col, value }], context, 'queued')
   }
 
   async function applyCellValueChanges(
-    changes: Array<{ row: number; col: number; value: string }>,
+    changes: CellValueChange[],
     context: string,
     successMessage?: string,
-    moveSource?: { cells: Array<{ row: number; col: number; value: string }>; stableSheetId: string },
+    moveSource?: { cells: CellValueChange[]; stableSheetId: string },
   ): Promise<boolean> {
-    const byKey = new Map<string, { row: number; col: number; value: string }>()
-    for (const change of changes) {
-      if (change.row < 0 || change.row >= ROWS || change.col < 0 || change.col >= COLS) continue
-      byKey.set(cellKey(change.row, change.col), change)
+    // All callers except moves supply unique coordinates. For a move, destination writes
+    // replace overlapping source clears before checking whether a cell value changed.
+    if (moveSource) {
+      const byKey = new Map<string, CellValueChange>()
+      for (const change of changes) byKey.set(cellKey(change.row, change.col), change)
+      changes = Array.from(byKey.values())
     }
-
-    const nextContents = { ...cellContents }
-    const nextDisplays = { ...cellDisplays }
-    const backendChanges: Array<{ row: number; col: number; value: string }> = []
-
-    for (const [key, change] of byKey.entries()) {
-      const oldValue = cellContents[key] ?? ''
-      if (oldValue === change.value) continue
-      if (change.value) {
-        nextContents[key] = change.value
-        nextDisplays[key] = change.value.startsWith('=') ? (cellDisplays[key] ?? change.value) : change.value
-      } else {
-        delete nextContents[key]
-        delete nextDisplays[key]
-      }
-      backendChanges.push(change)
-    }
-
-    if (backendChanges.length === 0) {
-      if (successMessage) setStatus(successMessage)
-      return true
-    }
-
-    cellContents = nextContents
-    cellDisplays = nextDisplays
-    markDirty()
-
-    try {
-      const sheetId = activeSheetId
-      await runWorkbookTransaction(() =>
-        moveSource
-          ? invoke('move_cells', { sheetId, source: moveSource.cells, sourceStableSheetId: moveSource.stableSheetId, changes: backendChanges })
-          : invoke('batch_set_cells', { sheetId, changes: backendChanges })
-      )
-      await refreshSheetData()
-      if (successMessage) setStatus(successMessage)
-      return true
-    } catch (e) {
-      setError(e, context)
-      await refreshSheetData()
-      return false
-    }
+    const backendChanges = changes.filter(({ row, col, value }) => {
+      if (row < 0 || row >= ROWS || col < 0 || col >= COLS) return false
+      const key = cellKey(row, col)
+      return pendingCellChanges.has(key) || (cellContents[key] ?? '') !== value
+    })
+    const sheet = currentSheetContext()
+    const changed = backendChanges.length === 0 || await enqueueCellValueChanges(backendChanges, context, 'awaited', moveSource)
+    if (changed && successMessage && isCurrentSheet(sheet) && loadedSheet && isCurrentSheet(loadedSheet)) setStatus(successMessage)
+    return changed
   }
 
   async function replaceSheetSnapshot(
@@ -1239,16 +1390,11 @@
     return Number.isFinite(value) ? value : Number.NaN
   }
 
-  function numericValuesFromCells(data: CellData[]): Record<string, { source: string; value: number | null }> {
-    const values: Record<string, { source: string; value: number | null }> = {}
-    for (const cell of data) {
-      if (cell.numeric_value === undefined) continue
-      values[cellKey(cell.row, cell.col)] = {
-        source: cell.value,
-        value: typeof cell.numeric_value === 'number' && Number.isFinite(cell.numeric_value) ? cell.numeric_value : null,
-      }
+  function evaluatedCellValue(cell: CellData) {
+    return {
+      source: cell.value,
+      value: typeof cell.numeric_value === 'number' && Number.isFinite(cell.numeric_value) ? cell.numeric_value : null,
     }
-    return values
   }
 
   function cellAccessibleName(row: number, col: number): string {
@@ -1346,8 +1492,8 @@
       await runWorkbookTransaction(() =>
         invoke('batch_set_formats', { sheetId: activeSheetId, changes })
       )
-      await refreshSheetData()
       markDirty()
+      await refreshSheetData()
     } catch (e) {
       setError(e, 'Failed to apply format')
       await refreshSheetData()
@@ -1405,16 +1551,11 @@
     applyFormatToSelection({ font_size: Math.max(size - 1, 8) })
   }
 
-  async function handleSort(ascending: boolean) {
+  const handleSort = gridChange(async (ascending: boolean) => {
     const r = normalizeRange(currentRange)
     if (!allowDenseRange(r, 'Sort')) return
-    if (!commitActiveDrafts()) return
     const sheetId = activeSheetId
-    const stableId = activeSheetStableId
-    const generation = sessionGeneration
     try {
-      await flushPendingMutations()
-      if (stableId !== activeSheetStableId || generation !== sessionGeneration) return
       await runWorkbookTransaction(() => invoke('sort_data', {
         sheetId,
         range: {
@@ -1432,7 +1573,7 @@
     } catch (e) {
       setError(e, 'Sort failed')
     }
-  }
+  })
 
   function toggleMenu(menu: MenuKey) {
     openMenu = openMenu === menu ? null : menu
@@ -1790,10 +1931,6 @@
           setError(validationError, 'Validation failed')
           return false
         }
-        cellContents[key] = editValue
-        if (!editValue.startsWith('=')) {
-          cellDisplays[key] = editValue
-        }
         queueSetCell(row, col, editValue, 'Unable to edit cell')
       }
       formulaBarValue = editValue
@@ -1807,31 +1944,85 @@
     editingCell = null
   }
 
-  async function refreshSheetData() {
-    try {
-      const data = await invoke<CellData[]>('get_sheet_data', { sheetId: activeSheetId })
-      const contents: Record<string, string> = {}
-      const displays: Record<string, string> = {}
-      const formats: CellFormatMap = {}
-      for (const cell of data) {
-        const key = cellKey(cell.row, cell.col)
-        contents[key] = cell.value
-        displays[key] = cell.display
-        if (cell.format) formats[key] = cell.format
+  function queueSheetDataUpdate(update: () => Promise<void>): Promise<void> {
+    const result = sheetDataTail.then(update)
+    sheetDataTail = result.catch(() => {})
+    return result
+  }
+
+  function applySheetCellDelta(data: CellData[]) {
+    for (const cell of data) {
+      const key = cellKey(cell.row, cell.col)
+      const pending = pendingCellChanges.get(key)
+      const removed = cell.cell_type === 'empty' && cell.value === '' && cell.display === '' && !cell.format
+      if (pending && isCurrentSheet(pending.sheet)) {
+        pending.confirmed.value = removed ? undefined : cell.value
+        pending.confirmed.display = removed ? undefined : cell.display
+      } else if (removed) {
+        delete cellContents[key]
+        delete cellDisplays[key]
+      } else {
+        cellContents[key] = cell.value
+        cellDisplays[key] = cell.display
       }
-      cellContents = contents
-      cellDisplays = displays
-      cellFormats = formats
-      cellNumericValues = numericValuesFromCells(data)
-    } catch (e) {
-      console.error('Failed to refresh sheet data:', e)
+      if (cell.format) cellFormats[key] = cell.format
+      else delete cellFormats[key]
+      if (cell.numeric_value !== undefined && cell.cell_type !== 'empty') {
+        cellNumericValues[key] = evaluatedCellValue(cell)
+      } else {
+        delete cellNumericValues[key]
+      }
     }
   }
 
-  async function doUndo() {
-    if (!commitActiveDrafts()) return
+  function refreshSheetData(
+    sheet: SheetContext = currentSheetContext(),
+    selection?: number,
+    beforeApply?: () => void,
+  ): Promise<void> {
+    const canApply = () => isCurrentSheet(sheet) && (selection === undefined || selection === sheetSelectionGeneration)
+    return queueSheetDataUpdate(async () => {
+      if (!canApply()) return
+      try {
+        const data = await invoke<CellData[]>('get_sheet_data', { sheetId: sheet.sheetId })
+        if (!canApply()) return
+        const contents: Record<string, string> = {}
+        const displays: Record<string, string> = {}
+        const formats: CellFormatMap = {}
+        const numericValues: typeof cellNumericValues = {}
+        for (const cell of data) {
+          const key = cellKey(cell.row, cell.col)
+          contents[key] = cell.value
+          displays[key] = cell.display
+          if (cell.format) formats[key] = cell.format
+          if (cell.numeric_value !== undefined && cell.cell_type !== 'empty') {
+            numericValues[key] = evaluatedCellValue(cell)
+          }
+        }
+        beforeApply?.()
+        cellContents = contents
+        cellDisplays = displays
+        cellFormats = formats
+        cellNumericValues = numericValues
+        loadedSheet = sheet
+        sheetRefreshError = ''
+        for (const [key, pending] of pendingCellChanges) {
+          if (!isCurrentSheet(pending.sheet)) continue
+          pending.confirmed.value = contents[key]
+          pending.confirmed.display = displays[key]
+          showPendingCellChange(key, pending)
+        }
+      } catch (error) {
+        if (!canApply()) return
+        loadedSheet = null
+        sheetRefreshError = `Unable to refresh sheet data: ${describeError(error)}. Reselect the sheet to retry.`
+        console.error('Unable to refresh sheet data', error)
+      }
+    })
+  }
+
+  const doUndo = gridChange(async () => {
     try {
-      await flushPendingMutations()
       saveActiveSheetFeatureState()
       const previousStableId = activeSheetStableId
       const result = await invoke<TransactionRestoreResult>('undo_workbook_transaction')
@@ -1845,12 +2036,10 @@
     } catch (error) {
       setError(error, 'Unable to undo transaction')
     }
-  }
+  })
 
-  async function doRedo() {
-    if (!commitActiveDrafts()) return
+  const doRedo = gridChange(async () => {
     try {
-      await flushPendingMutations()
       saveActiveSheetFeatureState()
       const previousStableId = activeSheetStableId
       const result = await invoke<TransactionRestoreResult>('redo_workbook_transaction')
@@ -1864,12 +2053,13 @@
     } catch (error) {
       setError(error, 'Unable to redo transaction')
     }
-  }
+  })
 
   async function copySelection(isCut: boolean = false) {
     if (!commitActiveDrafts()) return
     const r = normalizeRange(currentRange)
     if (!allowDenseRange(r, isCut ? 'Cut selection' : 'Copy selection')) return
+    const sourceGrid = gridGeneration
     const sourceStableId = activeSheetStableId
     const sourceGeneration = sessionGeneration
     try {
@@ -1878,7 +2068,7 @@
       setError(error, 'Unable to copy cells')
       return
     }
-    if (sourceStableId !== activeSheetStableId || sourceGeneration !== sessionGeneration) return
+    if (sourceGrid !== gridGeneration || sourceStableId !== activeSheetStableId || sourceGeneration !== sessionGeneration) return
     const size = rangeSize(r)
     const cells: string[][] = []
     for (let row = 0; row < size.rows; row++) {
@@ -1901,9 +2091,13 @@
       return
     }
     const r = normalizeRange(destination)
+    const destinationGrid = gridGeneration
     const destinationStableId = activeSheetStableId
     const destinationGeneration = sessionGeneration
-    const changes: Array<{ row: number; col: number; value: string }> = []
+    const changes: CellValueChange[] = []
+    const cutCells: CellValueChange[] = []
+    const rowDelta = source ? r.startRow - source.range.startRow : 0
+    const colDelta = source ? r.startCol - source.range.startCol : 0
     try {
       if (source?.isCut) {
         if (source.sheetStableId !== destinationStableId || source.sessionGeneration !== destinationGeneration) {
@@ -1912,7 +2106,7 @@
         if (await invoke<boolean>('workbook_has_formulas')) {
           throw new Error('Cut cannot preserve formula dependencies yet. This workbook contains formulas; use Copy instead. Source cells have been kept.')
         }
-        if (destinationStableId !== activeSheetStableId || destinationGeneration !== sessionGeneration) return
+        if (destinationGrid !== gridGeneration || destinationStableId !== activeSheetStableId || destinationGeneration !== sessionGeneration) return
         for (let row = 0; row < cells.length; row++) {
           for (let col = 0; col < cells[row].length; col++) {
             const sourceRow = source.range.startRow + row
@@ -1922,10 +2116,12 @@
             }
             const validationError = validationMessageForValue(sourceRow, sourceCol, '')
             if (validationError) throw new Error(validationError)
+            cutCells.push({ row: sourceRow, col: sourceCol, value: cells[row][col] })
             changes.push({ row: sourceRow, col: sourceCol, value: '' })
           }
         }
       }
+      const hasValidation = validationRules.length > 0
       for (let row = 0; row < cells.length; row++) {
         for (let col = 0; col < cells[row].length; col++) {
           const targetRow = r.startRow + row
@@ -1934,16 +2130,18 @@
             throw new Error('The complete paste must fit inside the sheet. Choose an earlier destination cell.')
           }
           const newValue = source && !source.isCut
-            ? rebaseCopiedFormula(cells[row][col], r.startRow - source.range.startRow, r.startCol - source.range.startCol)
+            ? rebaseCopiedFormula(cells[row][col], rowDelta, colDelta)
             : cells[row][col]
-          const validationError = validationMessageForValue(targetRow, targetCol, newValue)
-          if (validationError) throw new Error(validationError)
+          if (hasValidation) {
+            const validationError = validationMessageForValue(targetRow, targetCol, newValue)
+            if (validationError) throw new Error(validationError)
+          }
           // Destination writes follow source clears so overlapping moves are safe.
           changes.push({ row: targetRow, col: targetCol, value: newValue })
         }
       }
       const moveSource = source?.isCut
-        ? { cells: cells.flatMap((values, row) => values.map((value, col) => ({ row: source.range.startRow + row, col: source.range.startCol + col, value }))), stableSheetId: source.sheetStableId }
+        ? { cells: cutCells, stableSheetId: source.sheetStableId }
         : undefined
       const pasted = await applyCellValueChanges(changes, 'Unable to paste cells', `${source?.isCut ? 'Moved' : 'Pasted'} ${clipboardArea} cell${clipboardArea === 1 ? '' : 's'}`, moveSource)
       if (pasted && source?.isCut && clipboard === source) clipboard = null
@@ -1954,6 +2152,7 @@
 
   async function pasteFromSystemClipboard() {
     if (!commitActiveDrafts()) return
+    const destinationGrid = gridGeneration
     const destination = normalizeRange(currentRange)
     const destinationStableId = activeSheetStableId
     const destinationGeneration = sessionGeneration
@@ -1965,7 +2164,7 @@
       } catch {
         // Desktop WebViews may deny system clipboard access; retain local copy semantics.
       }
-      if (destinationStableId !== activeSheetStableId || destinationGeneration !== sessionGeneration) return
+      if (destinationGrid !== gridGeneration || destinationStableId !== activeSheetStableId || destinationGeneration !== sessionGeneration) return
       if (clipboard && (text === null || text === clipboard.text)) {
         await pasteCells(clipboard.cells, destination, clipboard)
         return
@@ -1982,13 +2181,25 @@
   function deleteSelection() {
     if (editingCell) return
     const r = normalizeRange(currentRange)
-    const changes = Object.keys(cellContents).flatMap((key) => {
-      const { row, col } = parseCellKey(key)
-      return rangeContains(r, row, col) ? [{ row, col, value: '' }] : []
-    })
-    if (changes.length > MAX_DENSE_SELECTION_CELLS) {
-      setError(`Delete is limited to ${MAX_DENSE_SELECTION_CELLS.toLocaleString()} populated cells at a time.`, 'Delete unavailable')
-      return
+    const changes: CellValueChange[] = []
+    const size = rangeSize(r)
+    if (size.rows * size.cols <= 4096) {
+      for (let row = r.startRow; row <= r.endRow; row++) {
+        for (let col = r.startCol; col <= r.endCol; col++) {
+          if (getCellValue(row, col) !== '') changes.push({ row, col, value: '' })
+        }
+      }
+    } else {
+      for (const key of Object.keys(cellContents)) {
+        if (cellContents[key] === '') continue
+        const { row, col } = parseCellKey(key)
+        if (row < r.startRow || row > r.endRow || col < r.startCol || col > r.endCol) continue
+        changes.push({ row, col, value: '' })
+        if (changes.length > MAX_DENSE_SELECTION_CELLS) {
+          setError(`Delete is limited to ${MAX_DENSE_SELECTION_CELLS.toLocaleString()} populated cells at a time.`, 'Delete unavailable')
+          return
+        }
+      }
     }
     void applyCellValueChanges(changes, 'Unable to delete cells', `Cleared ${changes.length} cell${changes.length === 1 ? '' : 's'}`)
   }
@@ -2015,10 +2226,12 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (replacementInProgress || closeInProgress) {
+    if (gridChangeInProgress || controlsPaused) {
+      if (sheetSelectionInProgress && e.key === 'Escape') renamingSheetId = null
       e.preventDefault()
       return
     }
+    if (sheetNeedsRetry) return
     if (editingCell) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
@@ -2298,7 +2511,15 @@
     if (replacementInProgress && !allowDuringReplacement) return Promise.resolve()
     if (saveInProgress && !(replacementInProgress && allowDuringReplacement)) return Promise.resolve()
     const generation = ++sheetSelectionGeneration
-    const selection = sheetSelectionTail.then(() => selectSheetInner(id, generation))
+    gridGeneration++
+    selectingSheetId = id
+    sheetSelectionSucceeded = false
+    renamingSheetId = null
+    const selection = sheetSelectionTail.then(() => selectSheetInner(id, generation)).finally(() => {
+      if (generation !== sheetSelectionGeneration) return
+      if (!sheetSelectionSucceeded || replacementInProgress || closeInProgress) renamingSheetId = null
+      selectingSheetId = null
+    })
     sheetSelectionTail = selection.catch(() => undefined)
     return selection
   }
@@ -2309,50 +2530,33 @@
     closeCommentPanelForContextChange()
     await flushPendingMutations()
     if (generation !== sheetSelectionGeneration) return
+    await invoke('set_active_sheet', { sheetId: id })
+    if (generation !== sheetSelectionGeneration) return
     closeCommentPanelForContextChange()
     saveActiveSheetFeatureState()
-    const previousSheetId = activeSheetId
-    const previousStableId = activeSheetStableId
     const selectedSheet = sheets.find((sheet) => sheet.id === id)
     activeSheetId = id
     activeSheetStableId = selectedSheet ? String(selectedSheet.stable_id) : ''
     restoreSheetFeatureState(activeSheetStableId)
-    try {
-      await invoke('set_active_sheet', { sheetId: id })
-    } catch (error) {
-      activeSheetId = previousSheetId
-      activeSheetStableId = previousStableId
-      restoreSheetFeatureState(previousStableId)
-      throw error
-    }
-    if (generation !== sheetSelectionGeneration) return
+    loadedSheet = null
+    sheetRefreshError = ''
     cellContents = {}
     cellDisplays = {}
     cellFormats = {}
     cellNumericValues = {}
-    try {
-      const data = await invoke<CellData[]>('get_sheet_data', { sheetId: id })
-      if (generation !== sheetSelectionGeneration) return
-      const contents: Record<string, string> = {}
-      const displays: Record<string, string> = {}
-      const formats: CellFormatMap = {}
-      for (const cell of data) {
-        const key = cellKey(cell.row, cell.col)
-        contents[key] = cell.value
-        displays[key] = cell.display
-        if (cell.format) formats[key] = cell.format
-      }
-      cellContents = contents
-      cellDisplays = displays
-      cellFormats = formats
-      cellNumericValues = numericValuesFromCells(data)
-    } catch (e) {
-      console.error('Failed to load sheet data:', e)
-    }
+    await refreshSheetData(currentSheetContext(), generation)
+    if (generation !== sheetSelectionGeneration) return
+    sheetNeedsRetry = !loadedSheet
     selectCell(0, 0)
+    sheetSelectionSucceeded = !sheetNeedsRetry
   }
 
-  async function handleAddSheet() {
+  function selectSheetTab(id: number) {
+    if (sheetSelectionInProgress) return
+    void selectSheet(id).catch((error) => setError(error, 'Unable to select sheet'))
+  }
+
+  const handleAddSheet = gridChange(async () => {
     try {
       const result = await runWorkbookTransaction(() => invoke<SheetInfo[]>('add_generated_sheet'))
       sheets = result
@@ -2362,17 +2566,13 @@
     } catch (e) {
       setError(e, 'Failed to add sheet')
     }
-  }
+  })
 
-  async function handleDeleteSheet(id: number) {
+  const handleDeleteSheet = gridChange(async (id: number) => {
     if (sheets.length <= 1) return
-    if (!commitActiveDrafts()) return
     const previousActiveSheetId = activeSheetId
     const previousActiveStableId = activeSheetStableId
-    const generation = sessionGeneration
     try {
-      await flushPendingMutations()
-      if (previousActiveStableId !== activeSheetStableId || generation !== sessionGeneration) return
       saveActiveSheetFeatureState()
       const deletedStableId = String(sheets.find((sheet) => sheet.id === id)?.stable_id ?? '')
       const remaining = sheets.filter((sheet) => sheet.id !== id)
@@ -2400,27 +2600,46 @@
       restoreSheetFeatureState(previousActiveStableId)
       setError(e, 'Failed to delete sheet')
     }
+  })
+
+  function requestSheetRename(sheet: SheetInfo) {
+    if (gridChangeInProgress || replacementInProgress || closeInProgress || saveInProgress) return
+    if (sheetSelectionInProgress) {
+      if (selectingSheetId !== sheet.id) return
+    } else if (!sheetSelectionSucceeded || sheetNeedsRetry || activeSheetId !== sheet.id) return
+    renamingSheetId = sheet.id
+    renameValue = sheet.name
   }
 
-  function startRenameSheet(id: number, currentName: string) {
-    renamingSheetId = id
-    renameValue = currentName
-  }
-
-  async function commitRename() {
-    if (renamingSheetId !== null && renameValue.trim()) {
-      try {
-        const result = await runWorkbookTransaction(() => invoke<SheetInfo[]>('rename_sheet', {
-          sheetId: renamingSheetId,
-          name: renameValue.trim(),
-        }))
-        sheets = result
-        markDirty()
+  const renameSheet = gridChange(async (sheetId: number, name: string) => {
+    try {
+      sheets = await runWorkbookTransaction(() => invoke<SheetInfo[]>('rename_sheet', { sheetId, name }))
     } catch (e) {
-        setError(e, 'Failed to rename sheet')
-      }
+      setError(e, 'Failed to rename sheet')
+      return
     }
+    markDirty()
+    // The native rename can rewrite formulas anywhere in the workbook.
+    loadedSheet = null
+    await refreshSheetData()
+    sheetNeedsRetry = !loadedSheet
+    formulaBarValue = sheetNeedsRetry ? '' : getCellValue(selectedRow, selectedCol)
+  })
+
+  function commitRename() {
+    const id = renamingSheetId
+    const name = renameValue.trim()
     renamingSheetId = null
+    if (id !== null && name && name !== sheets.find((sheet) => sheet.id === id)?.name) void renameSheet(id, name)
+  }
+
+  function handleRenameKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter' || e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.key === 'Enter') commitRename()
+      else renamingSheetId = null
+    }
   }
 
   async function handleNewWorkbook(confirmDiscard: boolean = true) {
@@ -2498,14 +2717,12 @@
     }
   }
 
-  async function handleImportCsv() {
-    if (!commitActiveDrafts()) return
+  const handleImportCsv = gridChange(async () => {
     const sheetId = activeSheetId
     const stableId = activeSheetStableId
     const generation = sessionGeneration
     try {
       await recoveryAutosave.cancelAndWait()
-      await flushPendingMutations()
       const path = selectedPath(await open({
         multiple: false,
         filters: [{ name: 'CSV', extensions: ['csv', 'tsv', 'txt'] }],
@@ -2531,7 +2748,7 @@
       resumeRecoveryIfDirty()
       setError(e, 'Failed to import CSV')
     }
-  }
+  })
 
   async function handleImportJson() {
     if (!await prepareWorkbookReplacement()) return
@@ -2560,30 +2777,43 @@
     }
   }
 
-  async function handleSaveNative() {
+  function handleSaveNative() {
+    if (replacementInProgress || gridChangeInProgress || closeInProgress) return
     if (saveInProgress) {
       setStatus('A workbook save is already in progress')
-      return
+      return saveCompletion
     }
+    saveCompletion = saveNativeWorkbook()
+    return saveCompletion
+  }
+
+  async function saveNativeWorkbook() {
     saveInProgress = true
+    const failureAtStart = latestCellEditFailure
+    const savedSessionGeneration = sessionGeneration
     try {
       if (!commitActiveDrafts()) return
       await sheetSelectionTail
       await recoveryAutosave.cancelAndWait()
-      await flushPendingMutations()
+      let savedGeneration = await flushPendingMutations()
+      if (savedSessionGeneration !== sessionGeneration) return
+      if (latestCellEditFailure && latestCellEditFailure !== failureAtStart) throw latestCellEditFailure.error
       let path = currentFilePath
       if (!path) {
         path = await save({
           defaultPath: 'Workbook.900sheets',
           filters: [{ name: '900Sheets Workbook', extensions: ['900sheets'] }],
         })
+        if (savedSessionGeneration !== sessionGeneration) return
+        if (!path) {
+          resumeRecoveryIfDirty()
+          return
+        }
+        // A first save can wait in the file chooser while another edit settles.
+        savedGeneration = await flushPendingMutations()
+        if (savedSessionGeneration !== sessionGeneration) return
+        if (latestCellEditFailure && latestCellEditFailure !== failureAtStart) throw latestCellEditFailure.error
       }
-      if (!path) {
-        resumeRecoveryIfDirty()
-        return
-      }
-      const savedGeneration = mutationGeneration
-      const savedSessionGeneration = sessionGeneration
       const result = await invoke<NativeSaveResult>('export_native_file', {
         filePath: path,
         metadata: nativeMetadata(),
@@ -2673,11 +2903,8 @@
     return true
   }
 
-  async function handleSaveXlsx() {
+  const handleSaveXlsx = gridChange(async () => {
     try {
-      if (!commitActiveDrafts()) return
-      await sheetSelectionTail
-      await flushPendingMutations()
       if (!await approveExport('xlsx')) return
       const path = await save({
         defaultPath: '900Sheets.xlsx',
@@ -2692,13 +2919,10 @@
     } catch (e) {
       setError(e, 'Failed to save XLSX')
     }
-  }
+  })
 
-  async function handleExportCsv() {
+  const handleExportCsv = gridChange(async () => {
     try {
-      if (!commitActiveDrafts()) return
-      await sheetSelectionTail
-      await flushPendingMutations()
       if (!await approveExport('csv', activeSheetId)) return
       const path = await save({
         defaultPath: `${sheets.find((sheet) => sheet.id === activeSheetId)?.name ?? 'Sheet'}.csv`,
@@ -2717,13 +2941,10 @@
     } catch (e) {
       setError(e, 'Failed to export CSV')
     }
-  }
+  })
 
-  async function handleExportJson() {
+  const handleExportJson = gridChange(async () => {
     try {
-      if (!commitActiveDrafts()) return
-      await sheetSelectionTail
-      await flushPendingMutations()
       if (!await approveExport('json')) return
       const path = await save({
         defaultPath: '900Sheets.json',
@@ -2738,13 +2959,10 @@
     } catch (e) {
       setError(e, 'Failed to export JSON')
     }
-  }
+  })
 
-  async function handleExportPdf() {
+  const handleExportPdf = gridChange(async () => {
     try {
-      if (!commitActiveDrafts()) return
-      await sheetSelectionTail
-      await flushPendingMutations()
       const config = defaultPrintConfig()
       const printArea = config.print_area as [number, number, number, number] | null
       if (!await approveExport('pdf', activeSheetId, printArea)) return
@@ -2765,7 +2983,7 @@
     } catch (e) {
       setError(e, 'Failed to export PDF')
     }
-  }
+  })
 
   function formatStorageSize(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`
@@ -2952,18 +3170,13 @@
     }
   }
 
-  async function runReplace() {
+  const runReplace = gridChange(async () => {
     const find = findQuery
     const replace = replaceValue
     const matchCase = findMatchCase
     if (!find.trim()) return
-    if (!commitActiveDrafts()) return
     const sheetId = activeSheetId
-    const stableId = activeSheetStableId
-    const generation = sessionGeneration
     try {
-      await flushPendingMutations()
-      if (stableId !== activeSheetStableId || generation !== sessionGeneration) return
       const count = await runWorkbookTransaction(() => invoke<number>('replace_in_sheet_cmd', {
         sheetId,
         find,
@@ -2979,7 +3192,7 @@
     } catch (e) {
       setError(e, 'Replace failed')
     }
-  }
+  })
 
   function jumpToResult(result: SearchResultData | ValidationErrorData | { row: number; col: number }) {
     selectCell(result.row, result.col)
@@ -3103,7 +3316,7 @@
     }
   }
 
-  async function runPivotSheet() {
+  const runPivotSheet = gridChange(async () => {
     const r = normalizeRange(currentRange)
     if (!allowDenseRange(r, 'Create pivot table')) return
     if (r.startRow === r.endRow || r.startCol === r.endCol) {
@@ -3143,7 +3356,7 @@
     } catch (e) {
       setError(e, 'Pivot failed')
     }
-  }
+  })
 
   function filterMatches(row: number, col: number): boolean {
     const raw = getCellValue(row, col)
@@ -3361,16 +3574,11 @@
     editValue = editValue.endsWith('=') || editValue.endsWith('(') ? `${editValue}${ref}` : `${editValue}${ref}`
   }
 
-  async function insertRowAbove() {
+  const insertRowAbove = gridChange(async () => {
     const rowIndex = selectedRow
     const sheetId = activeSheetId
-    const stableId = activeSheetStableId
-    const generation = sessionGeneration
     try {
       assertStructuralMetadataSupported()
-      if (!commitActiveDrafts()) return
-      await flushPendingMutations()
-      if (stableId !== activeSheetStableId || generation !== sessionGeneration) return
       await runWorkbookTransaction(async () => {
         assertStructuralMetadataSupported()
         await invoke('edit_sheet_structure', { sheetId, operation: 'insert_row', index: rowIndex })
@@ -3383,18 +3591,13 @@
       setError(e, 'Insert row failed')
     }
     selectCell(rowIndex, selectedCol)
-  }
+  })
 
-  async function deleteSelectedRow() {
+  const deleteSelectedRow = gridChange(async () => {
     const rowIndex = selectedRow
     const sheetId = activeSheetId
-    const stableId = activeSheetStableId
-    const generation = sessionGeneration
     try {
       assertStructuralMetadataSupported()
-      if (!commitActiveDrafts()) return
-      await flushPendingMutations()
-      if (stableId !== activeSheetStableId || generation !== sessionGeneration) return
       await runWorkbookTransaction(async () => {
         assertStructuralMetadataSupported()
         await invoke('edit_sheet_structure', { sheetId, operation: 'delete_row', index: rowIndex })
@@ -3407,18 +3610,13 @@
       setError(e, 'Delete row failed')
     }
     selectCell(Math.min(rowIndex, ROWS - 1), selectedCol)
-  }
+  })
 
-  async function insertColumnLeft() {
+  const insertColumnLeft = gridChange(async () => {
     const colIndex = selectedCol
     const sheetId = activeSheetId
-    const stableId = activeSheetStableId
-    const generation = sessionGeneration
     try {
       assertStructuralMetadataSupported()
-      if (!commitActiveDrafts()) return
-      await flushPendingMutations()
-      if (stableId !== activeSheetStableId || generation !== sessionGeneration) return
       await runWorkbookTransaction(async () => {
         assertStructuralMetadataSupported()
         await invoke('edit_sheet_structure', { sheetId, operation: 'insert_column', index: colIndex })
@@ -3431,18 +3629,13 @@
       setError(e, 'Insert column failed')
     }
     selectCell(selectedRow, colIndex)
-  }
+  })
 
-  async function deleteSelectedColumn() {
+  const deleteSelectedColumn = gridChange(async () => {
     const colIndex = selectedCol
     const sheetId = activeSheetId
-    const stableId = activeSheetStableId
-    const generation = sessionGeneration
     try {
       assertStructuralMetadataSupported()
-      if (!commitActiveDrafts()) return
-      await flushPendingMutations()
-      if (stableId !== activeSheetStableId || generation !== sessionGeneration) return
       await runWorkbookTransaction(async () => {
         assertStructuralMetadataSupported()
         await invoke('edit_sheet_structure', { sheetId, operation: 'delete_column', index: colIndex })
@@ -3455,7 +3648,7 @@
       setError(e, 'Delete column failed')
     }
     selectCell(selectedRow, Math.min(colIndex, COLS - 1))
-  }
+  })
 
   async function freezePanesAtSelection() {
     const scale = zoomPercent / 100
@@ -4017,6 +4210,10 @@
   async function handleAppClose(event: { preventDefault: () => void }) {
     event.preventDefault()
     if (closeInProgress) return
+    if (gridChangeInProgress) {
+      setStatus('Wait for the sheet update to finish before closing')
+      return
+    }
     if (replacementInProgress || saveInProgress) {
       setStatus(replacementInProgress
         ? 'Wait for the workbook replacement to finish before closing'
@@ -4084,6 +4281,7 @@
       }
     })
     return () => {
+      progress.dispose()
       window.removeEventListener('beforeunload', warnBeforeClose)
       resizeObserver.disconnect()
       removeCloseListener?.()
@@ -4094,7 +4292,14 @@
 
 <svelte:window onkeydown={handleKeydown} onmouseup={handleMouseUp} onclick={closePopovers} />
 
-<div class="app" class:compact={compactControls} class:no-gridlines={!showGridlines}>
+{#if progressLabel}
+  <div class="operation-progress" role="status" aria-live="polite">
+    <progress aria-label={progressLabel}></progress>
+    {progressLabel}…
+  </div>
+{/if}
+
+<div class="app" inert={gridChangeInProgress} class:compact={compactControls} class:no-gridlines={!showGridlines}>
   {#if replacementInProgress || closeInProgress}
     <div class="modal-backdrop" role="status" aria-live="assertive" aria-label={closeInProgress ? 'Workbook close in progress' : 'Workbook replacement in progress'}>
       <div class="panel" aria-busy="true">
@@ -4102,7 +4307,7 @@
       </div>
     </div>
   {/if}
-  <header class="workbook-header" inert={replacementInProgress || closeInProgress} aria-hidden={replacementInProgress || closeInProgress}>
+  <header class="workbook-header" inert={controlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
     <div class="brand-lockup">
       <svg class="app-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect width="28" height="28" rx="6" fill="currentColor"/><path d="M7 8.5h14M7 14h14M7 19.5h14M12 8.5v11M18 8.5v11" stroke="white" stroke-width="1.5"/></svg>
       <span class="app-title">900Sheets{isDirty ? ' •' : ''}</span>
@@ -4123,7 +4328,13 @@
       </button>
     </div>
   </header>
-  <div class="toolbar" inert={replacementInProgress || closeInProgress} aria-hidden={replacementInProgress || closeInProgress}>
+  {#if sheetNeedsRetry && !replacementInProgress && !closeInProgress}
+    <div class="recovery-warning" role="alert">
+      {sheetRefreshError}
+      <button type="button" class="document-btn" disabled={sheetSelectionInProgress} onclick={() => selectSheetTab(activeSheetId)}>Retry loading sheet</button>
+    </div>
+  {/if}
+  <div class="toolbar" inert={sheetControlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
     <nav class="menu-bar" aria-label="Application menus">
       {#each MENU_DEFINITIONS as menu}
         <div class="menu-wrapper">
@@ -4163,10 +4374,10 @@
       {/each}
     </nav>
     <div class="toolbar-divider"></div>
-    <button type="button" class="toolbar-btn" onclick={doUndo} disabled={!canUndo} title="Undo (Ctrl+Z)">↶</button>
-    <button type="button" class="toolbar-btn" onclick={doRedo} disabled={!canRedo} title="Redo (Ctrl+Y)">↷</button>
-    <div class="toolbar-status" class:error={!!errorMessage} title={errorMessage || statusMessage || 'Ready'} role="status" aria-live="polite">
-      {errorMessage || statusMessage || 'Ready'}
+    <button type="button" class="toolbar-btn" onclick={doUndo} disabled={!canUndo || saveInProgress} title="Undo (Ctrl+Z)">↶</button>
+    <button type="button" class="toolbar-btn" onclick={doRedo} disabled={!canRedo || saveInProgress} title="Redo (Ctrl+Y)">↷</button>
+    <div class="toolbar-status" class:error={!!toolbarError} title={toolbarError || statusMessage || 'Ready'} role="status" aria-live="polite">
+      {toolbarError || statusMessage || 'Ready'}
     </div>
   </div>
 
@@ -4174,7 +4385,7 @@
     <div class="recovery-warning" role="alert">{recoveryAutosaveFailureMessage}</div>
   {/if}
 
-  <div class="format-toolbar" inert={replacementInProgress || closeInProgress} aria-hidden={replacementInProgress || closeInProgress}>
+  <div class="format-toolbar" inert={sheetControlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
     <div class="ribbon-group" role="group" aria-label="Functions">
       <button type="button" class="fmt-btn fx-btn" onclick={(e) => { e.stopPropagation(); toggleFormulaMenu(e) }} title="Insert function">fx ▾</button>
       <button type="button" class="fmt-btn" onclick={() => openPanel('functions')} title="Function browser">Functions</button>
@@ -4293,6 +4504,7 @@
   {#if formulaMenuOpen}
     <div
       class="dropdown-menu formula-menu"
+      inert={sheetControlsPaused}
       style="left: {formulaMenuX}px; top: {formulaMenuY}px;"
       role="menu"
       tabindex="-1"
@@ -4309,7 +4521,7 @@
   {/if}
 
   {#if showFormulaBar}
-    <div class="formula-bar" inert={replacementInProgress || closeInProgress} aria-hidden={replacementInProgress || closeInProgress}>
+    <div class="formula-bar" inert={sheetControlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
       <input
         class="cell-ref go-to-input"
         type="text"
@@ -4335,7 +4547,7 @@
   <p id="grid-keyboard-help" class="sr-only">Use arrow keys to move, Shift plus arrow keys to extend the selection, Enter or F2 to edit, and Ctrl+G or F5 to go to an address.</p>
   <div
     class="grid-container"
-    inert={replacementInProgress || closeInProgress}
+    inert={sheetControlsPaused}
     aria-hidden={replacementInProgress || closeInProgress}
     style="--grid-zoom: {zoomPercent / 100};"
     role="grid"
@@ -4449,13 +4661,15 @@
     <div class="sheet-tab-list" role="group" aria-label="Worksheets">
     {#each sheets as sheet}
       <div class="sheet-tab-wrapper">
-        {#if renamingSheetId === sheet.id}
+        {#if renamingSheetId === sheet.id && !sheetSelectionInProgress}
           <input
             type="text"
             class="sheet-rename-input"
+            aria-label="Rename sheet"
+            use:focusInput
             bind:value={renameValue}
             onblur={commitRename}
-            onkeydown={(e) => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') renamingSheetId = null; }}
+            onkeydown={handleRenameKeydown}
           />
         {:else}
           <button
@@ -4464,8 +4678,13 @@
             class:active={activeSheetId === sheet.id}
             aria-pressed={activeSheetId === sheet.id}
             title={`${sheet.name} · Double-click to rename`}
-            onclick={() => selectSheet(sheet.id)}
-            ondblclick={() => startRenameSheet(sheet.id, sheet.name)}
+            disabled={sheetSelectionInProgress && selectingSheetId !== sheet.id}
+            onclick={(e) => {
+              // Return keystrokes to the grid after a pointer selection. Keep keyboard navigation on the tab.
+              if (e.detail > 0) e.currentTarget.blur()
+              if (e.detail < 2) selectSheetTab(sheet.id)
+            }}
+            ondblclick={() => requestSheetRename(sheet)}
           >
             {sheet.name}
           </button>
@@ -4473,6 +4692,7 @@
             <button
               type="button"
               class="sheet-tab-delete"
+              disabled={sheetSelectionInProgress}
               onclick={() => handleDeleteSheet(sheet.id)}
               title="Delete sheet"
             >×</button>
@@ -4481,11 +4701,11 @@
       </div>
     {/each}
     </div>
-    <button type="button" class="sheet-tab-add" onclick={handleAddSheet} title="Add sheet" aria-label="Add sheet">+</button>
+    <button type="button" class="sheet-tab-add" disabled={sheetSelectionInProgress} onclick={handleAddSheet} title="Add sheet" aria-label="Add sheet">+</button>
     <span class="sheet-count">{sheets.length} {sheets.length === 1 ? 'sheet' : 'sheets'}</span>
   </div>
 
-  <div class="status-bar" inert={replacementInProgress || closeInProgress} aria-hidden={replacementInProgress || closeInProgress}>
+  <div class="status-bar" inert={controlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
     <span class="status-sheet-name" title={activeSheetName()}>{activeSheetName()}</span>
     <span class="status-selection">{rangeLabel(currentRange)}</span>
     {#if activeFilterLabel}
@@ -4510,7 +4730,7 @@
   </div>
 
   {#if showFirstRun && !activePanel}
-    <div class="modal-backdrop" role="presentation">
+    <div class="modal-backdrop" inert={sheetSelectionInProgress} role="presentation">
       <div class="panel" role="dialog" aria-modal="true" aria-labelledby="first-run-title" tabindex="-1" bind:this={panelEl} onkeydown={handleFirstRunKeydown}>
         <header class="panel-header">
           <div>
@@ -4541,7 +4761,7 @@
   {/if}
 
   {#if activePanel}
-    <div class="modal-backdrop" role="presentation" onclick={closePanel}>
+    <div class="modal-backdrop" inert={sheetSelectionInProgress} role="presentation" onclick={closePanel}>
       <div
         class="panel"
         role="dialog"

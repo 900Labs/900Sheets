@@ -4,6 +4,7 @@
 
 ### Added
 
+- A progress indicator names slower operations such as opening a workbook, updating cells and exporting a file. A failed sheet load offers a retry button.
 - Clear workbook identity, save state and primary Open/Save controls; selection-aware formatting, direct font size, accessible alignment controls, sheet-tab scrolling and compact-screen zoom controls.
 - Product acceptance criteria, a primary-source comparison of six spreadsheet alternatives, and a dated audit/verification record.
 - Enforced frontend payload budgets in the local quality gate and CI; explicit Windows offline WebView2 installer configuration.
@@ -11,6 +12,8 @@
 
 ### Fixed
 
+- Ordinary edits, pastes and clears on large sheets can update just the changed cells and calculated results. Bulk edits stay together for Undo.
+- Save waits for queued edits. Switching workbooks waits for an active save, and editing pauses while the selected sheet loads.
 - Saving a workbook skips reading unrelated backup files when rotating its five saved versions.
 - Later edits can proceed if reporting an earlier edit failure also fails. The original error still blocks the next save attempt that encounters it.
 - Small edits to ordinary values reuse formula dependencies and compare only the edited cells for undo history, reducing work on large sheets.

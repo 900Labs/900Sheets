@@ -18,7 +18,7 @@ use sheets_i18n::{Locale, NavigationDirection, TranslationKey, TranslationProvid
 use sheets_pivot::{PivotConfig, PivotResult};
 use sheets_print::{PrintConfig, PrintPreview};
 use sheets_validation::{ConditionalFormat, DataValidation, ValidationRule};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,6 +107,9 @@ struct TransactionHistory {
 const MAX_TRANSACTION_HISTORY: usize = 100;
 const MAX_TRANSACTION_CELLS: usize = 200_000;
 const MAX_TRACKED_VALUE_EDITS: usize = 4_096;
+const MAX_CELL_REFRESH_COORDINATES: usize = MAX_TRACKED_VALUE_EDITS;
+const MAX_CELL_REFRESH_FORMULAS: usize = 16_384;
+const MAX_CELL_REFRESH_BYTES: usize = 1024 * 1024;
 const MAX_TRANSACTION_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -213,6 +216,7 @@ const MAX_EVALUATION_VALUE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 struct EvaluationSession {
+    evaluator: OnceCell<Evaluator>,
     cached: RefCell<HashMap<CellKey, CachedValue>>,
     visiting: RefCell<HashSet<CellKey>>,
     depth: Cell<usize>,
@@ -370,14 +374,16 @@ impl TauriProvider<'_> {
                             sheets_formula::error::FormulaError::CircularReference,
                         );
                     }
-                    let evaluator = Evaluator::new();
                     let value = if let Ok(expr) = Parser::parse_formula(&cell.raw) {
                         let provider = TauriProvider {
                             workbook: self.workbook,
                             current_sheet_id: sheet_id,
                             session: self.session,
                         };
-                        evaluator.evaluate(&expr, &provider)
+                        self.session
+                            .evaluator
+                            .get_or_init(Evaluator::new)
+                            .evaluate(&expr, &provider)
                     } else {
                         Value::Error(sheets_formula::error::FormulaError::ParseError(
                             "Invalid formula".into(),
@@ -420,7 +426,8 @@ impl TauriProvider<'_> {
 #[derive(serde::Serialize, Clone)]
 struct SheetInfo {
     id: u32,
-    stable_id: u64,
+    // Transport the exact identity even beyond JavaScript's safe integer range.
+    stable_id: String,
     name: String,
 }
 
@@ -449,7 +456,7 @@ fn sheet_infos(workbook: &Workbook) -> Vec<SheetInfo> {
         .enumerate()
         .map(|(i, s)| SheetInfo {
             id: i as u32,
-            stable_id: s.stable_id(),
+            stable_id: s.stable_id().to_string(),
             name: s.name().to_string(),
         })
         .collect()
@@ -1417,7 +1424,7 @@ fn transaction_status(history: &TransactionHistory) -> TransactionStatus {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn begin_workbook_transaction(
     metadata: serde_json::Value,
     state: State<AppState>,
@@ -1468,7 +1475,7 @@ fn begin_transaction(
     Ok(transaction_status(&history))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn commit_workbook_transaction(
     metadata: serde_json::Value,
     state: State<AppState>,
@@ -1927,7 +1934,7 @@ fn apply_workbook_delta(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn undo_workbook_transaction(
     state: State<AppState>,
     comments: State<'_, Mutex<SheetComments>>,
@@ -1935,7 +1942,7 @@ fn undo_workbook_transaction(
     restore_history_transaction(state.inner(), comments.inner(), false)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn redo_workbook_transaction(
     state: State<AppState>,
     comments: State<'_, Mutex<SheetComments>>,
@@ -2040,26 +2047,192 @@ fn replace_loaded_workbook(
     Ok(infos)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn batch_set_cells(
     sheet_id: u32,
+    sheet_stable_id: String,
     changes: Vec<CellChange>,
     state: State<AppState>,
-) -> Result<(), String> {
-    batch_set_cells_in_workbook(state.inner(), sheet_id, &changes)
+) -> Result<Option<Vec<CellData>>, String> {
+    batch_set_cells_in_workbook(state.inner(), sheet_id, &sheet_stable_id, &changes)
 }
 
 fn batch_set_cells_in_workbook(
     state: &AppState,
     sheet_id: u32,
+    sheet_stable_id: &str,
     changes: &[CellChange],
-) -> Result<(), String> {
+) -> Result<Option<Vec<CellData>>, String> {
     let mut history = state.history.lock().map_err(|error| error.to_string())?;
     let pending = history
         .pending
         .as_mut()
         .ok_or_else(|| "Mutating command requires an active workbook transaction".to_string())?;
-    apply_cell_changes(pending, sheet_id, changes)
+    let sheet = pending
+        .workbook
+        .sheet(sheet_id as usize)
+        .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
+    if sheet.stable_id().to_string() != sheet_stable_id {
+        return Err("The edit destination sheet has changed.".into());
+    }
+    // The caller can patch its pre-transaction snapshot with the response of
+    // a single batch. Prior writes may have changed other cells or sheets.
+    let starts_from_live = pending
+        .value_edit_keys
+        .as_ref()
+        .is_some_and(HashSet::is_empty);
+    apply_cell_changes(pending, sheet_id, changes)?;
+    if !starts_from_live
+        || pending.value_edit_keys.is_none()
+        || changes.len() > MAX_CELL_REFRESH_COORDINATES
+        || changes.iter().fold(0usize, |bytes, change| {
+            bytes.saturating_add(change.value.len())
+        }) > MAX_CELL_REFRESH_BYTES
+    {
+        return Ok(None);
+    }
+
+    Ok(cell_refresh_delta(
+        &state.workbook,
+        pending,
+        sheet_id,
+        changes,
+    ))
+}
+
+fn cell_refresh_delta(
+    live_workbook: &Mutex<Workbook>,
+    pending: &PendingTransaction,
+    sheet_id: u32,
+    changes: &[CellChange],
+) -> Option<Vec<CellData>> {
+    let sheet = pending.workbook.sheet(sheet_id as usize)?;
+    let graph = &pending.dep_graph;
+    if graph.has_volatile_formulas() {
+        return None;
+    }
+    let current_sheet_id = sheet.stable_id();
+    let mut keys: Vec<_> = changes
+        .iter()
+        .map(|change| CellKey::new(current_sheet_id, change.row, change.col))
+        .collect();
+    let depends_on_edit = keys
+        .iter()
+        .any(|key| graph.get_dependents_key(*key).is_some());
+    let live_workbook = if depends_on_edit {
+        let formulas = graph.formula_cells();
+        if formulas.len() > MAX_CELL_REFRESH_FORMULAS {
+            return None;
+        }
+        let live_workbook = live_workbook.lock().ok()?;
+        let before = live_workbook.sheet(sheet_id as usize)?;
+        if can_refresh_flat_formulas(graph, before, sheet, &keys) {
+            // A batch can write one input repeatedly. Visit each of its
+            // reverse edges only once, even for an input with many readers.
+            keys.sort_unstable();
+            keys.dedup();
+            let affected: Vec<_> = keys
+                .iter()
+                .filter_map(|key| graph.get_dependents_key(*key))
+                .flatten()
+                .copied()
+                .collect();
+            keys.extend(affected);
+        } else {
+            // An edit can change the evaluation cost and cache contents for
+            // later formulas. Compare both complete sequences in snapshot order.
+            keys.extend(formulas.filter(|key| key.sheet_id == current_sheet_id));
+        }
+        Some(live_workbook)
+    } else {
+        None
+    };
+    keys.sort_unstable();
+    keys.dedup();
+    let session = EvaluationSession::default();
+    let provider = TauriProvider {
+        workbook: &pending.workbook,
+        current_sheet_id,
+        session: &session,
+    };
+    let previous_session = EvaluationSession::default();
+    let previous_provider = live_workbook.as_deref().map(|workbook| TauriProvider {
+        workbook,
+        current_sheet_id,
+        session: &previous_session,
+    });
+    let mut data = Vec::with_capacity(changes.len());
+    let mut bytes_remaining = MAX_CELL_REFRESH_BYTES - 2; // JSON array brackets.
+    for CellKey { row, col, .. } in keys {
+        let source = sheet.cell(row, col);
+        let cell = if source.is_some_and(CellValue::is_formula) {
+            let previous = previous_provider.as_ref()?.snapshot_cell(row, col);
+            let current = provider.snapshot_cell(row, col);
+            let unchanged = match (&previous, &current) {
+                // Top-level numbers preserve the sign of zero in the snapshot.
+                (Value::Number(before), Value::Number(after)) => {
+                    before.to_bits() == after.to_bits()
+                }
+                _ => previous == current,
+            };
+            if unchanged {
+                continue;
+            }
+            render_cell_data(sheet, row, col, source, || current)
+        } else {
+            render_cell_data(sheet, row, col, source, || Value::Empty)
+        };
+        if data.len() == MAX_CELL_REFRESH_COORDINATES
+            || cell.value.len().saturating_add(cell.display.len()) > bytes_remaining
+        {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&cell).ok()?.len();
+        bytes_remaining = bytes_remaining.checked_sub(bytes + usize::from(!data.is_empty()))?;
+        data.push(cell);
+    }
+    Some(data)
+}
+
+fn can_refresh_flat_formulas(
+    graph: &DependencyGraph,
+    before: &Sheet,
+    after: &Sheet,
+    edits: &[CellKey],
+) -> bool {
+    // At most one root cell lookup, three expression nodes, and two input
+    // lookups per formula. No nesting beyond the binary expression and its
+    // operands, and no charged string or array copies for these cell types.
+    const MAX_FLAT_FORMULA_STEPS: usize = 6;
+    if graph
+        .formula_cells()
+        .len()
+        .saturating_mul(MAX_FLAT_FORMULA_STEPS)
+        > MAX_EVALUATION_STEPS
+        || MAX_EVALUATION_DEPTH < 2
+    {
+        return false;
+    }
+    let Some(inputs) = graph.flat_scalar_inputs() else {
+        return false;
+    };
+    let is_scalar_input = |sheet: &Sheet, key: CellKey| {
+        use sheets_core::cell::CellType;
+        sheet.cell(key.row, key.col).is_none_or(|cell| {
+            matches!(
+                cell.cell_type,
+                CellType::Number | CellType::Boolean | CellType::Empty
+            )
+        })
+    };
+    // Plain edits leave formula definitions and all unedited inputs unchanged.
+    inputs
+        .filter(|key| key.sheet_id == after.stable_id())
+        .all(|key| is_scalar_input(after, key))
+        && edits
+            .iter()
+            .filter(|key| graph.get_dependents_key(**key).is_some())
+            .all(|key| is_scalar_input(before, *key))
 }
 
 fn apply_cell_changes(
@@ -2083,29 +2256,33 @@ fn apply_cell_changes(
         ensure_pending_cell_edit(pending, sheet_id, change.row, change.col)?;
     }
     let stable_id = sheet.stable_id();
-    if let Some(keys) = &mut pending.value_edit_keys {
-        if keys.len() + changes.len() <= MAX_TRACKED_VALUE_EDITS
-            && changes.iter().all(|change| {
-                !change.value.starts_with('=')
-                    && !sheet
-                        .cell(change.row, change.col)
-                        .is_some_and(CellValue::is_formula)
-            })
-        {
-            // All validation that can fail has run. The set of formulas and
-            // their references are identical in both workbooks.
-            let sheet = pending
-                .workbook
-                .sheet_mut(sheet_id as usize)
-                .expect("validated sheet");
-            write_cell_changes(sheet, changes);
+    if pending.value_edit_keys.is_some()
+        && changes.iter().all(|change| {
+            !change.value.starts_with('=')
+                && !sheet
+                    .cell(change.row, change.col)
+                    .is_some_and(CellValue::is_formula)
+        })
+    {
+        // All validation that can fail has run. The set of formulas and
+        // their references are identical in both workbooks.
+        let sheet = pending
+            .workbook
+            .sheet_mut(sheet_id as usize)
+            .expect("validated sheet");
+        write_cell_changes(sheet, changes);
+        let keys = pending.value_edit_keys.as_mut().expect("tracking active");
+        if keys.len() + changes.len() <= MAX_TRACKED_VALUE_EDITS {
             keys.extend(
                 changes
                     .iter()
                     .map(|change| CellKey::new(stable_id, change.row, change.col)),
             );
-            return Ok(());
+        } else {
+            // Commit retains the full comparison and validation path.
+            pending.value_edit_keys = None;
         }
+        return Ok(());
     }
     let mut candidate = pending.workbook.clone();
     let sheet = candidate
@@ -2124,7 +2301,7 @@ fn write_cell_changes(sheet: &mut Sheet, changes: &[CellChange]) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn move_cells(
     sheet_id: u32,
     source_stable_sheet_id: String,
@@ -2187,7 +2364,7 @@ fn move_cells_in_workbook(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn batch_set_formats(
     sheet_id: u32,
     changes: Vec<FormatChange>,
@@ -2446,7 +2623,7 @@ fn clear_cell(sheet_id: u32, row: u32, col: u32, state: State<AppState>) -> Resu
     clear_cell_in_workbook(state.inner(), sheet_id, row, col)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_sheet_data(sheet_id: u32, state: State<AppState>) -> Result<Vec<CellData>, String> {
     let wb = state.workbook.lock().map_err(|e| e.to_string())?;
     sheet_data(&wb, sheet_id)
@@ -2470,64 +2647,73 @@ fn sheet_data(workbook: &Workbook, sheet_id: u32) -> Result<Vec<CellData>, Strin
     let mut data: Vec<_> = cells
         .into_iter()
         .map(|((row, col), cell)| {
-            let mut numeric_value = None;
-            let display = if cell.cell_type == sheets_core::cell::CellType::Formula {
-                match provider.snapshot_cell(row, col) {
-                    Value::Number(n) => {
-                        numeric_value = n.is_finite().then_some(n);
-                        if let Some(fmt) = sheet.get_format(row, col) {
-                            if let Some(nf_str) = &fmt.number_format {
-                                NumberFormat::from_pattern(nf_str).format(n)
-                            } else {
-                                n.to_string()
-                            }
-                        } else {
-                            n.to_string()
-                        }
-                    }
-                    v => v.to_display(),
-                }
-            } else if cell.cell_type == sheets_core::cell::CellType::Number {
-                numeric_value = cell.as_number().filter(|value| value.is_finite());
-                if let Some(fmt) = sheet.get_format(row, col) {
-                    if let Some(nf_str) = &fmt.number_format {
-                        NumberFormat::from_pattern(nf_str).format(cell.as_number().unwrap_or(0.0))
-                    } else {
-                        cell.display.clone()
-                    }
-                } else {
-                    cell.display.clone()
-                }
-            } else {
-                cell.display.clone()
-            };
-            CellData {
-                row,
-                col,
-                value: cell.raw.clone(),
-                display,
-                numeric_value,
-                cell_type: format!("{:?}", cell.cell_type).to_lowercase(),
-                format: sheet.get_format(row, col).cloned(),
-            }
+            render_cell_data(sheet, row, col, Some(cell), || {
+                provider.snapshot_cell(row, col)
+            })
         })
         .chain(
             sheet
                 .iter_formats()
                 .filter(|((row, col), _)| sheet.cell(*row, *col).is_none())
-                .map(|((row, col), format)| CellData {
-                    row,
-                    col,
-                    value: String::new(),
-                    display: String::new(),
-                    numeric_value: None,
-                    cell_type: "empty".into(),
-                    format: Some(format.clone()),
-                }),
+                .map(|((row, col), _)| render_cell_data(sheet, row, col, None, || Value::Empty)),
         )
         .collect();
     data.sort_unstable_by_key(|cell| (cell.row, cell.col));
     Ok(data)
+}
+
+fn render_cell_data(
+    sheet: &Sheet,
+    row: u32,
+    col: u32,
+    cell: Option<&CellValue>,
+    evaluate: impl FnOnce() -> Value,
+) -> CellData {
+    let format = sheet.get_format(row, col);
+    let Some(cell) = cell else {
+        return CellData {
+            row,
+            col,
+            value: String::new(),
+            display: String::new(),
+            numeric_value: None,
+            cell_type: "empty".into(),
+            format: format.cloned(),
+        };
+    };
+    let number_format = format.and_then(|format| format.number_format.as_deref());
+    let (display, numeric_value) = match cell.cell_type {
+        sheets_core::cell::CellType::Formula => match evaluate() {
+            Value::Number(number) => (
+                number_format.map_or_else(
+                    || number.to_string(),
+                    |pattern| NumberFormat::from_pattern(pattern).format(number),
+                ),
+                number.is_finite().then_some(number),
+            ),
+            value => (value.to_display(), None),
+        },
+        sheets_core::cell::CellType::Number => {
+            let number = cell.as_number();
+            (
+                number_format.map_or_else(
+                    || cell.display.clone(),
+                    |pattern| NumberFormat::from_pattern(pattern).format(number.unwrap_or(0.0)),
+                ),
+                number.filter(|value| value.is_finite()),
+            )
+        }
+        _ => (cell.display.clone(), None),
+    };
+    CellData {
+        row,
+        col,
+        value: cell.raw.clone(),
+        display,
+        numeric_value,
+        cell_type: format!("{:?}", cell.cell_type).to_lowercase(),
+        format: format.cloned(),
+    }
 }
 
 fn has_workbook_formulas(workbook: &Workbook) -> bool {
@@ -2805,7 +2991,7 @@ fn export_xlsx(metadata: serde_json::Value, state: State<AppState>) -> Result<Ve
     .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_xlsx_file(
     file_path: String,
     state: State<AppState>,
@@ -2817,7 +3003,7 @@ fn import_xlsx_file(
     import_xlsx(data, state, comments)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_xlsx_file(
     file_path: String,
     metadata: serde_json::Value,
@@ -2885,7 +3071,7 @@ fn export_csv(sheet_id: u32, delimiter: String, state: State<AppState>) -> Resul
     sheets_csv::export_sheet_csv(sheet, delim).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_csv_file(
     file_path: String,
     delimiter: String,
@@ -2898,7 +3084,7 @@ fn import_csv_file(
     import_csv_data(data, delimiter, sheet_id, state)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_csv_file(
     sheet_id: u32,
     delimiter: String,
@@ -2929,7 +3115,7 @@ fn export_json(state: State<AppState>) -> Result<String, String> {
     sheets_json::export_workbook_json(&wb).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_json_file(
     file_path: String,
     state: State<AppState>,
@@ -2941,7 +3127,7 @@ fn import_json_file(
     import_json_data(data, state, comments)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_json_file(file_path: String, state: State<AppState>) -> Result<(), String> {
     let path = checked_absolute_path(&file_path)?;
     ensure_allowed_extension(&path, &["json"])?;
@@ -3188,7 +3374,7 @@ fn import_native_contents(
     Ok(NativeOpenResult { sheets, metadata })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_native_file(
     file_path: String,
     state: State<AppState>,
@@ -3200,7 +3386,7 @@ fn import_native_file(
     import_native_contents(&data, state.inner(), comments.inner())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_native_file(
     file_path: String,
     metadata: serde_json::Value,
@@ -3297,7 +3483,7 @@ fn delete_recovery_snapshot(
     recovery.discard(&recovery_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_native_backup(
     file_path: String,
     backups: State<NativeBackupStore>,
@@ -3308,7 +3494,7 @@ fn create_native_backup(
     backups.write_for_path(&path, &data)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_native_backups(
     file_path: Option<String>,
     backups: State<NativeBackupStore>,
@@ -3398,7 +3584,7 @@ struct SortRange {
     end_col: u32,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sort_data(
     sheet_id: u32,
     range: SortRange,
@@ -3474,7 +3660,7 @@ fn find_in_sheet_cmd(
         .collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn replace_in_sheet_cmd(
     sheet_id: u32,
     find: String,
@@ -3563,7 +3749,7 @@ fn create_pivot_inner(
     sheets_pivot::build_pivot(sheet, config).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_pivot_sheet(
     sheet_id: u32,
     config: PivotConfig,
@@ -4012,7 +4198,7 @@ fn get_page_count(
     Ok(layout.total_pages)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_pdf_to_file(
     sheet_id: u32,
     config: PrintConfig,
@@ -5994,6 +6180,7 @@ mod tests {
             batch_set_cells_in_workbook(
                 &state,
                 0,
+                "1",
                 &[
                     CellChange {
                         row: 0,
@@ -6016,6 +6203,7 @@ mod tests {
             batch_set_cells_in_workbook(
                 &state,
                 1,
+                "2",
                 &[CellChange {
                     row: 0,
                     col: 1,
@@ -6095,6 +6283,7 @@ mod tests {
             assert!(batch_set_cells_in_workbook(
                 &state,
                 0,
+                "1",
                 &[
                     CellChange {
                         row: 0,
@@ -6117,6 +6306,7 @@ mod tests {
         batch_set_cells_in_workbook(
             &state,
             0,
+            "1",
             &[
                 CellChange {
                     row: 0,
@@ -6133,6 +6323,336 @@ mod tests {
         .unwrap();
         let status = commit_transaction(metadata, &state, &comments).unwrap();
         assert!(!status.can_undo);
+    }
+
+    #[test]
+    fn batch_edit_rejects_stale_sheet_position_before_pending_mutation() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        let metadata = serde_json::json!({});
+        state
+            .workbook
+            .lock()
+            .unwrap()
+            .add_sheet("Original")
+            .unwrap();
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        let replacement_id = 9_007_199_254_740_993;
+        let sheets = with_pending_mutation(&state, |pending| {
+            assert!(pending.workbook.delete_sheet(1));
+            let index = pending.workbook.add_sheet("Replacement").unwrap();
+            assert_eq!(index, 1);
+            assert!(pending.workbook.set_sheet_stable_id(index, replacement_id));
+            Ok(sheet_infos(&pending.workbook))
+        })
+        .unwrap();
+        let serialized = serde_json::to_value(sheets).unwrap();
+        let replacement_id_from_ipc = serialized[1]["stable_id"].as_str().unwrap();
+        assert_eq!(replacement_id_from_ipc, "9007199254740993");
+
+        let changes = [CellChange {
+            row: 0,
+            col: 0,
+            value: "kept".into(),
+        }];
+        assert_eq!(
+            batch_set_cells_in_workbook(&state, 1, "2", &changes)
+                .err()
+                .as_deref(),
+            Some("The edit destination sheet has changed.")
+        );
+        assert!(state
+            .history
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .unwrap()
+            .workbook
+            .sheet(1)
+            .unwrap()
+            .cell(0, 0)
+            .is_none());
+
+        batch_set_cells_in_workbook(&state, 1, replacement_id_from_ipc, &changes).unwrap();
+        commit_transaction(metadata, &state, &comments).unwrap();
+        let workbook = state.workbook.lock().unwrap();
+        let sheet = workbook.sheet(1).unwrap();
+        assert_eq!(sheet.stable_id(), replacement_id);
+        assert_eq!(sheet.cell_value(0, 0).as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn refresh_delta_matches_full_snapshot_with_cross_sheet_dependencies_and_clears() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        let metadata = serde_json::json!({});
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            workbook.rename_sheet(0, "Data").unwrap();
+            workbook.add_sheet("Calc").unwrap();
+            let data = workbook.sheet_mut(0).unwrap();
+            data.set_cell_value(0, 0, "2".into());
+            data.set_cell_value(1, 0, "=Calc!A1+1".into());
+            data.set_cell_value(2, 0, "=A2+1".into());
+            data.set_cell_value(3, 0, "clear with format".into());
+            data.set_cell_value(4, 0, "clear without format".into());
+            data.set_format(
+                1,
+                0,
+                CellFormat {
+                    number_format: Some("0.00".into()),
+                    ..CellFormat::default()
+                },
+            );
+            data.set_format(3, 0, CellFormat::new().bold(true));
+            workbook
+                .sheet_mut(1)
+                .unwrap()
+                .set_cell_value(0, 0, "=Data!A1*2".into());
+            *state.dep_graphs.lock().unwrap() = dependency_graphs_for_workbook(&workbook).unwrap();
+        }
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        let delta = batch_set_cells_in_workbook(
+            &state,
+            0,
+            "1",
+            &[
+                CellChange {
+                    row: 4,
+                    col: 0,
+                    value: String::new(),
+                },
+                CellChange {
+                    row: 0,
+                    col: 0,
+                    value: "9".into(),
+                },
+                CellChange {
+                    row: 3,
+                    col: 0,
+                    value: String::new(),
+                },
+                CellChange {
+                    row: 0,
+                    col: 0,
+                    value: "12".into(),
+                },
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        commit_transaction(metadata, &state, &comments).unwrap();
+
+        let workbook = state.workbook.lock().unwrap();
+        let full = sheet_data(&workbook, 0).unwrap();
+        assert_eq!(delta[1].numeric_value, Some(25.0));
+        assert_eq!(delta[1].display, "25.00");
+        assert_eq!(delta[2].numeric_value, Some(26.0));
+        assert_eq!(delta[3].cell_type, "empty");
+        assert_eq!(
+            delta[3].format.as_ref().and_then(|format| format.bold),
+            Some(true)
+        );
+        assert_eq!(delta[4].cell_type, "empty");
+        assert!(delta[4].format.is_none());
+        assert_eq!(
+            serde_json::to_value(&delta[..4]).unwrap(),
+            serde_json::to_value(full).unwrap()
+        );
+    }
+
+    #[test]
+    fn flat_refresh_checks_shape_and_input_types_in_both_versions() {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "2".into());
+        sheet.set_cell_value(0, 1, "=A1+1".into());
+        let before = sheet.clone();
+        let edited = CellKey::new(sheet.stable_id(), 0, 0);
+        let graph = dependency_graph_for_sheet(sheet).unwrap();
+        assert!(can_refresh_flat_formulas(&graph, &before, sheet, &[edited]));
+
+        sheet.set_cell_value(0, 0, "text".into());
+        assert!(!can_refresh_flat_formulas(
+            &graph,
+            &before,
+            sheet,
+            &[edited]
+        ));
+        assert!(!can_refresh_flat_formulas(
+            &graph,
+            sheet,
+            &before,
+            &[edited]
+        ));
+
+        sheet.set_cell_value(0, 0, "2".into());
+        sheet.set_cell_value(0, 2, "=B1+1".into());
+        let chain = dependency_graph_for_sheet(sheet).unwrap();
+        assert!(chain.flat_scalar_inputs().is_some());
+        assert!(!can_refresh_flat_formulas(&chain, sheet, sheet, &[edited]));
+        sheet.set_cell_value(0, 2, "=SUM(A1:A9)".into());
+        let range = dependency_graph_for_sheet(sheet).unwrap();
+        assert!(range.flat_scalar_inputs().is_none());
+        assert!(!can_refresh_flat_formulas(&range, sheet, sheet, &[edited]));
+    }
+
+    #[test]
+    fn refresh_delta_preserves_transitions_into_and_out_of_shared_value_budget() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        let metadata = serde_json::json!({});
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            let sheet = workbook.sheet_mut(0).unwrap();
+            sheet.set_cell_value(0, 0, "0".into());
+            sheet.set_cell_value(0, 2, "x".repeat(1024 * 1024));
+            for row in 0..32 {
+                sheet.set_cell_value(row, 1, "=IF(A1=1,LEN(C1),0)".into());
+            }
+            // This later formula has no reference to A1, but shares the byte budget.
+            sheet.set_cell_value(32, 1, "=LEN(C1)".into());
+            let graph = dependency_graphs_for_workbook(&workbook).unwrap();
+            assert!(graph.flat_scalar_inputs().is_none());
+            *state.dep_graphs.lock().unwrap() = graph;
+        }
+        for (input, expected) in [("1", None), ("0", Some(1_048_576.0))] {
+            begin_transaction(metadata.clone(), &state, &comments).unwrap();
+            let delta = batch_set_cells_in_workbook(
+                &state,
+                0,
+                "1",
+                &[CellChange {
+                    row: 0,
+                    col: 0,
+                    value: input.into(),
+                }],
+            )
+            .unwrap()
+            .unwrap();
+            commit_transaction(metadata.clone(), &state, &comments).unwrap();
+
+            let workbook = state.workbook.lock().unwrap();
+            let mut snapshot = sheet_data(&workbook, 0).unwrap();
+            snapshot.retain(|cell| cell.col != 2);
+            let final_cell = delta.last().unwrap();
+            assert_eq!(final_cell.numeric_value, expected);
+            if expected.is_none() {
+                assert!(final_cell.display.starts_with("#"));
+            }
+            assert_eq!(
+                serde_json::to_value(delta).unwrap(),
+                serde_json::to_value(snapshot).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_delta_bounds_work_with_100000_values_and_10000_formulas() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        let metadata = serde_json::json!({});
+        {
+            let mut workbook = state.workbook.lock().unwrap();
+            let sheet = workbook.sheet_mut(0).unwrap();
+            for row in 0..100_000 {
+                sheet.set_cell_value(row, 0, row.to_string());
+            }
+            for row in 0..10_000 {
+                sheet.set_cell_value(row, 1, format!("=A{}+1", row + 1));
+            }
+            *state.dep_graphs.lock().unwrap() = dependency_graphs_for_workbook(&workbook).unwrap();
+        }
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        let delta = batch_set_cells_in_workbook(
+            &state,
+            0,
+            "1",
+            &[CellChange {
+                row: 99_999,
+                col: 0,
+                value: "42".into(),
+            }],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].numeric_value, Some(42.0));
+        commit_transaction(metadata.clone(), &state, &comments).unwrap();
+
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        let delta = batch_set_cells_in_workbook(
+            &state,
+            0,
+            "1",
+            &[CellChange {
+                row: 0,
+                col: 0,
+                value: "42".into(),
+            }],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(delta.len(), 2);
+        assert_eq!(delta[1].numeric_value, Some(43.0));
+        commit_transaction(metadata.clone(), &state, &comments).unwrap();
+        {
+            let workbook = state.workbook.lock().unwrap();
+            let full = sheet_data(&workbook, 0).unwrap();
+            assert_eq!(full[1].numeric_value, Some(43.0));
+        }
+
+        let changes: Vec<_> = (0..1000)
+            .map(|row| CellChange {
+                row,
+                col: 0,
+                value: "77777".into(),
+            })
+            .collect();
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        let delta = batch_set_cells_in_workbook(&state, 0, "1", &changes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta.len(), 2000);
+        assert!(delta.iter().all(|cell| {
+            cell.row < 1000 && cell.numeric_value == Some(77777.0 + f64::from(cell.col))
+        }));
+        commit_transaction(metadata, &state, &comments).unwrap();
+        assert!(
+            restore_history_transaction(&state, &comments, false)
+                .unwrap()
+                .can_redo
+        );
+        let workbook = state.workbook.lock().unwrap();
+        let sheet = workbook.sheet(0).unwrap();
+        assert_eq!(sheet.cell_value(0, 0).as_deref(), Some("42"));
+        assert!(
+            (1..1000).all(|row| sheet.cell(row, 0).unwrap().as_number() == Some(f64::from(row)))
+        );
+    }
+
+    #[test]
+    fn refresh_delta_falls_back_for_volatile_formulas_and_oversized_payloads() {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        let metadata = serde_json::json!({});
+        for (row, value) in [
+            (0, "x".repeat(MAX_CELL_REFRESH_BYTES / 2)),
+            (1, "=1+rand()".into()),
+            (2, "7".into()),
+        ] {
+            begin_transaction(metadata.clone(), &state, &comments).unwrap();
+            assert!(batch_set_cells_in_workbook(
+                &state,
+                0,
+                "1",
+                &[CellChange { row, col: 0, value }],
+            )
+            .unwrap()
+            .is_none());
+            commit_transaction(metadata.clone(), &state, &comments).unwrap();
+        }
     }
 
     #[test]
@@ -6158,7 +6678,9 @@ mod tests {
                 .collect(),
         ] {
             begin_transaction(metadata.clone(), &state, &comments).unwrap();
-            batch_set_cells_in_workbook(&state, 0, &changes).unwrap();
+            assert!(batch_set_cells_in_workbook(&state, 0, "1", &changes)
+                .unwrap()
+                .is_none());
             assert!(state
                 .history
                 .lock()
@@ -6354,6 +6876,7 @@ mod tests {
         batch_set_cells_in_workbook(
             &state,
             0,
+            "1",
             &[CellChange {
                 row: 0,
                 col: 0,
@@ -6539,6 +7062,7 @@ mod tests {
         batch_set_cells_in_workbook(
             &state,
             0,
+            "1",
             &[CellChange {
                 row: 0,
                 col: 0,

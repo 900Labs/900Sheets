@@ -50,7 +50,7 @@ For the primary physical target, use these provisional acceptance thresholds:
 | Working-dataset open/save | ≤ 5 seconds each | Five repetitions with identical fixture and storage |
 | Idle total app memory | ≤ 250 MiB | Include webview/helper processes after 60 seconds |
 | Working-dataset total app memory | ≤ 500 MiB | Include helper processes; record peak and post-idle use |
-| Long operation behavior | No unexplained freeze or partial mutation | Record operations exceeding one second; progress/cancel work remains a follow-up |
+| Long operation behavior | No unexplained freeze or partial mutation | Record operations exceeding one second and check that progress identifies the task and clears on completion or failure. Cancellation remains a follow-up. |
 
 Record power mode, other active applications, warm/cold cache and any OS paging. Lowering the test machine's resolution or throttling a modern CPU alone does not prove these targets. If a target fails, record the failure, fix the bottleneck or explicitly narrow the supported workload. Do not silently raise the budget.
 

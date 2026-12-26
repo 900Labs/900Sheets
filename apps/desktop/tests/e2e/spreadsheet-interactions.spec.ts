@@ -6,7 +6,7 @@ interface MockOptions {
   discardFailures?: number
   discardFailuresAfter?: number
   populatedCellCount?: number
-  nativeSaveDelayMs?: number
+  gateNativeSave?: boolean
   nativeOpenDelayMs?: number
   dialogOpenResult?: string | null
   sheetDataById?: Record<string, Record<string, string>>
@@ -16,6 +16,12 @@ interface MockOptions {
   recoveryRestoreFails?: boolean
   showFirstRun?: boolean
   cellEvaluations?: Record<string, { numeric_value: number | null; display: string }>
+  initialCells?: Record<string, string>
+  incrementalBatch?: boolean
+  batchDelayMs?: number
+  batchFailures?: number
+  gateFirstBatch?: boolean
+  gateEveryBatch?: boolean
 }
 
 async function installTauriMock(page: Page, options: MockOptions = {}) {
@@ -45,12 +51,17 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
     const comments = new Map<string, { row: number; col: number; text: string; author: string }>()
     const callbacks = new Map<number, (data: unknown) => unknown>()
     const initialSheets = [
-      { id: 0, stable_id: 1, name: 'Sheet1' },
-      { id: 1, stable_id: 2, name: 'Sheet2' },
+      { id: 0, stable_id: '1', name: 'Sheet1' },
+      { id: 1, stable_id: '2', name: 'Sheet2' },
     ]
     for (let index = 0; index < (options.populatedCellCount ?? 0); index++) {
       cells.set(`${Math.floor(index / 100)}:${index % 100}`, { value: String(index), display: String(index) })
     }
+    for (const [key, value] of Object.entries(options.initialCells ?? {})) {
+      cells.set(key, { value, display: value })
+    }
+    const calls: Record<string, number> = {}
+    ;(window as Window & { __COMMAND_COUNTS__?: typeof calls }).__COMMAND_COUNTS__ = calls
     const sheets = structuredClone(initialSheets)
     comments.set('0:0:1', { row: 0, col: 1, text: 'existing B1 comment', author: 'tester' })
     let callbackId = 1
@@ -58,12 +69,14 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
       cells: Array<[string, CellRecord]>
       formats: Array<[string, Record<string, unknown>]>
       comments: Array<[string, { row: number; col: number; text: string; author: string }]>
-      sheets: Array<{ id: number; stable_id: number; name: string }>
+      sheets: Array<{ id: number; stable_id: string; name: string }>
       metadata: Record<string, unknown>
     }
     let pending: MockSnapshot | null = null
     let savedNative: MockSnapshot | null = null
     let discardFailures = options.discardFailures ?? 0
+    let batchFailures = options.batchFailures ?? 0
+    let firstBatch = true
     const recoveryEvents = {
       discardAttempts: [] as string[],
       restored: [] as string[],
@@ -123,6 +136,7 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
       },
       runCallback: (id: number, data: unknown) => callbacks.get(id)?.(data),
       invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+        calls[cmd] = (calls[cmd] ?? 0) + 1
         switch (cmd) {
           case 'plugin:dialog|open':
             return options.dialogOpenResult === undefined ? '/tmp/mock-workbook.900sheets' : options.dialogOpenResult
@@ -220,6 +234,9 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
             for (let index = 0; index < (options.populatedCellCount ?? 0); index++) {
               cells.set(`${Math.floor(index / 100)}:${index % 100}`, { value: String(index), display: String(index) })
             }
+            for (const [key, value] of Object.entries(options.initialCells ?? {})) {
+              cells.set(key, { value, display: value })
+            }
             formats.clear()
             sheets.splice(0, sheets.length, ...cloneJson(initialSheets))
             undoStack.length = 0
@@ -230,12 +247,27 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
               await new Promise((resolve) => setTimeout(resolve, options.setActiveSheetDelayMs))
             }
             return null
+          case 'rename_sheet': {
+            const sheet = sheets[Number(args.sheetId)]
+            const name = String(args.name)
+            // Model the backend rewrite for the simple unquoted references used in these tests.
+            for (const source of [cells, ...sheetCells.values()]) {
+              for (const cell of source.values()) {
+                if (cell.value.startsWith('=')) {
+                  cell.value = cell.value.replaceAll(`${sheet.name}!`, `${name}!`)
+                  cell.display = cell.value
+                }
+              }
+            }
+            sheet.name = name
+            return cloneJson(sheets)
+          }
           case 'add_generated_sheet': {
             const nextId = sheets.length
             const usedNames = new Set(sheets.map((sheet) => sheet.name.toLowerCase()))
             let suffix = sheets.length + 1
             while (usedNames.has(`sheet${suffix}`)) suffix++
-            sheets.push({ id: nextId, stable_id: nextId + 1, name: `Sheet${suffix}` })
+            sheets.push({ id: nextId, stable_id: String(nextId + 1), name: `Sheet${suffix}` })
             return sheets
           }
           case 'delete_sheet': {
@@ -250,8 +282,10 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
           case 'export_native_file':
             {
               const captured = snapshot((args.metadata as Record<string, unknown>) ?? {})
-              if ((options.nativeSaveDelayMs ?? 0) > 0) {
-                await new Promise((resolve) => setTimeout(resolve, options.nativeSaveDelayMs))
+              if (options.gateNativeSave) {
+                await new Promise<void>((resolve) => {
+                  ;(window as Window & { __FINISH_SAVE__?: () => void }).__FINISH_SAVE__ = resolve
+                })
               }
               savedNative = captured
               recoveryEvents.nativeSaves.push(cloneJson(savedNative.metadata))
@@ -288,7 +322,7 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
                 row,
                 col,
                 value: cell.value,
-                display: cell.display,
+                display: cell.value === '=A1*2' ? String(Number(source.get('0:0')?.value ?? 0) * 2) : cell.display,
                 cell_type: cell.value.startsWith('=') ? 'formula' : 'text',
                 format: formats.get(key) ?? null,
                 ...(options.cellEvaluations?.[key] ?? {}),
@@ -303,12 +337,32 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
           }
           case 'move_cells':
           case 'batch_set_cells': {
+            if (cmd === 'batch_set_cells' && args.sheetStableId !== sheets[Number(args.sheetId)]?.stable_id) {
+              throw new Error('The edit destination sheet has changed.')
+            }
+            if (cmd === 'batch_set_cells' && (options.gateEveryBatch || (firstBatch && options.gateFirstBatch))) {
+              firstBatch = false
+              await new Promise<void>((resolve) => {
+                ;(window as Window & { __RELEASE_BATCH__?: () => void }).__RELEASE_BATCH__ = () => {
+                  delete (window as Window & { __RELEASE_BATCH__?: () => void }).__RELEASE_BATCH__
+                  resolve()
+                }
+              })
+            }
+            if (cmd === 'batch_set_cells' && (options.batchDelayMs ?? 0) > 0) {
+              await new Promise((resolve) => setTimeout(resolve, options.batchDelayMs))
+            }
+            if (cmd === 'batch_set_cells' && batchFailures > 0) {
+              batchFailures--
+              throw new Error('injected batch failure')
+            }
+            const sheet = sheetCells.get(String(args.sheetId ?? 0)) ?? cells
             if (cmd === 'move_cells') {
               if ([cells, ...sheetCells.values()].some((source) => Array.from(source.values()).some((cell) => cell.value.startsWith('=')))) {
                 throw new Error('Cut cannot preserve formula dependencies yet; use Copy instead')
               }
               const source = args.source as Array<{ row: number; col: number; value: string }>
-              if (source.some((cell) => (cells.get(keyFor(cell.row, cell.col))?.value ?? '') !== cell.value)) {
+              if (source.some((cell) => (sheet.get(keyFor(cell.row, cell.col))?.value ?? '') !== cell.value)) {
                 throw new Error('The cut source changed; source cells have been kept')
               }
             }
@@ -316,10 +370,25 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
             for (const change of changes) {
               const key = keyFor(change.row, change.col)
               if (change.value) {
-                cells.set(key, { value: change.value, display: change.value })
+                sheet.set(key, { value: change.value, display: change.value })
               } else {
-                cells.delete(key)
+                sheet.delete(key)
               }
+            }
+            if (cmd === 'batch_set_cells' && options.incrementalBatch) {
+              const keys = new Set(changes.map((change) => keyFor(change.row, change.col)))
+              if (keys.has('0:0') && sheet.get('0:1')?.value === '=A1*2') keys.add('0:1')
+              return Array.from(keys, (key) => {
+                const [row, col] = key.split(':').map(Number)
+                const value = sheet.get(key)?.value ?? ''
+                return {
+                  row, col, value,
+                  display: value === '=A1*2' ? String(Number(sheet.get('0:0')?.value ?? 0) * 2) : value,
+                  numeric_value: value === '=A1*2' ? Number(sheet.get('0:0')?.value ?? 0) * 2 : (value && Number.isFinite(Number(value)) ? Number(value) : null),
+                  cell_type: !value ? 'empty' : value.startsWith('=') ? 'formula' : Number.isFinite(Number(value)) ? 'number' : 'text',
+                  format: formats.get(key) ?? null,
+                }
+              })
             }
             return null
           }
@@ -435,14 +504,16 @@ test('first run offers local templates and records completion without an account
 })
 
 test('an edit committed during a slow save remains dirty and recoverable', async ({ page }) => {
-  await installTauriMock(page, { nativeSaveDelayMs: 1_500 })
+  await installTauriMock(page, { gateNativeSave: true })
   await page.goto('/')
   await expect(cell(page, 'A1')).toBeVisible()
   await enterCellText(page, 'A1', 'before save')
 
   await page.keyboard.press('Control+S')
-  await page.waitForTimeout(50)
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__FINISH_SAVE__)).toBe('function')
   await enterCellText(page, 'B1', 'newer edit')
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.commit_workbook_transaction)).toBe(2)
+  await page.evaluate(() => (window as any).__FINISH_SAVE__())
 
   await expect(page.locator('.toolbar-status')).toContainText('newer edits pending')
   await expect(page.locator('.app-title')).toContainText('•')
@@ -454,34 +525,60 @@ test('an edit committed during a slow save remains dirty and recoverable', async
   await expect(cell(page, 'B1')).toHaveText('newer edit')
 })
 
-test('a slow save cannot take ownership of a replacement workbook session', async ({ page }) => {
-  await installTauriMock(page, { nativeSaveDelayMs: 1_500 })
-  await page.goto('/')
-  await expect(cell(page, 'A1')).toBeVisible()
+test('New waits for a slow save to capture the original workbook', async ({ page }) => {
+  await openWorkbook(page)
   await enterCellText(page, 'A1', 'old workbook')
-  const cleanupCountBefore = await page.evaluate(() => {
-    const events = (window as Window & { __RECOVERY_TEST__?: { discardAttempts: string[] } })
-      .__RECOVERY_TEST__
-    return events?.discardAttempts.length ?? 0
+  const baseline = await page.evaluate(() => {
+    const state = window as any
+    const runtime = state.__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    runtime.invoke = async (command: string, args: unknown) => {
+      if (command === 'export_native_file') {
+        await new Promise<void>((resolve) => { state.__FINISH_SAVE__ = resolve })
+      }
+      return invoke(command, args)
+    }
+    return { creations: state.__COMMAND_COUNTS__.new_workbook, cleanups: state.__RECOVERY_TEST__.discardAttempts.length }
   })
 
   await page.keyboard.press('Control+S')
-  await page.waitForTimeout(50)
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__FINISH_SAVE__)).toBe('function')
   await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
-  const confirmation = page.waitForEvent('dialog')
-  const newWorkbook = page.getByRole('button', { name: 'New Workbook' }).click()
-  const dialog = await confirmation
-  await dialog.accept()
-  await newWorkbook
+  await page.getByRole('button', { name: 'New Workbook' }).click()
+  await expect(page.getByRole('status', { name: 'Workbook replacement in progress' })).toBeVisible()
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.new_workbook)).toBe(baseline.creations)
+  await page.evaluate(() => (window as any).__FINISH_SAVE__())
 
   await expect(cell(page, 'A1')).toHaveText('')
-  await expect(page.locator('.toolbar-status')).toContainText('previous workbook finished saving')
+  await expect(page.locator('.workbook-name')).toHaveText('Untitled workbook')
   await expect(page.locator('.app-title')).not.toContainText('•')
-  await expect.poll(() => page.evaluate(() => {
-    const events = (window as Window & { __RECOVERY_TEST__?: { discardAttempts: string[] } })
-      .__RECOVERY_TEST__
-    return events?.discardAttempts.length ?? 0
-  })).toBe(cleanupCountBefore + 1)
+  await expect.poll(() => page.evaluate(() => (window as any).__RECOVERY_TEST__.discardAttempts.length)).toBe(baseline.cleanups + 2)
+  await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+  await page.getByRole('button', { name: 'Open 900Sheets Workbook...' }).click()
+  await expect(cell(page, 'A1')).toHaveText('old workbook')
+})
+
+test('formatting committed during Save stays dirty even while its refresh is blocked', async ({ page }) => {
+  await openWorkbook(page)
+  await page.evaluate(() => {
+    const state = window as any
+    const runtime = state.__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    runtime.invoke = async (command: string, args: unknown) => {
+      const result = await invoke(command, args)
+      if (command === 'export_native_file') await new Promise<void>((resolve) => { state.__FINISH_SAVE__ = resolve })
+      if (command === 'get_sheet_data') await new Promise<void>((resolve) => { state.__FINISH_REFRESH__ = resolve })
+      return result
+    }
+  })
+  await page.keyboard.press('Control+S')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__FINISH_SAVE__)).toBe('function')
+  await page.getByRole('button', { name: 'Bold', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__FINISH_REFRESH__)).toBe('function')
+  await page.evaluate(() => (window as any).__FINISH_SAVE__())
+  await expect(page.locator('.toolbar-status')).toContainText('newer edits pending')
+  await expect(page.locator('.app-title')).toContainText('•')
+  await page.evaluate(() => (window as any).__FINISH_REFRESH__())
 })
 
 test('new sheet uses the backend generated name path', async ({ page }) => {
@@ -552,10 +649,45 @@ test('sheet switching never writes a stale formula bar value into the destinatio
 
   await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
   await expect(cell(page, 'A1')).toHaveText('two')
+  await page.keyboard.press('ArrowRight')
+  await expect(cell(page, 'B1')).toHaveAttribute('aria-selected', 'true')
   await page.getByRole('button', { name: 'Sheet1', exact: true }).click()
   await expect(cell(page, 'A1')).toHaveText('one')
   await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
   await expect(cell(page, 'A1')).toHaveText('two')
+})
+
+test('typing cannot overwrite hidden cells during a switch or after a failed sheet load', async ({ page }) => {
+  await installTauriMock(page, { sheetDataById: { 0: { '0:0': 'one' }, 1: { '0:0': 'two' } } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('one')
+  await page.evaluate(() => {
+    const state = window as any
+    const runtime = state.__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    let firstRead = true
+    runtime.invoke = async (command: string, args: unknown) => {
+      if (command === 'get_sheet_data' && firstRead) {
+        firstRead = false
+        await new Promise<void>((resolve) => { state.__FAIL_READ__ = resolve })
+        throw new Error('injected load failure')
+      }
+      return invoke(command, args)
+    }
+  })
+  await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__FAIL_READ__)).toBe('function')
+  await page.keyboard.press('x')
+  await page.keyboard.press('Enter')
+  await page.evaluate(() => (window as any).__FAIL_READ__())
+  await expect(page.getByRole('alert')).toContainText('injected load failure')
+  await page.keyboard.press('y')
+  await page.keyboard.press('Enter')
+  await page.getByRole('button', { name: 'Retry loading sheet' }).click()
+  await expect(cell(page, 'A1')).toHaveText('two')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells ?? 0)).toBe(0)
+  await enterCellText(page, 'A1', 'three')
+  await expect(cell(page, 'A1')).toHaveText('three')
 })
 
 test('canceling Open after a delayed sheet switch keeps tab and cells paired', async ({ page }) => {
@@ -863,6 +995,252 @@ test('copy paste undo and redo update visible cells', async ({ page }) => {
 
   await page.keyboard.press('Control+Y')
   await expect(b1).toHaveText('copy-me')
+})
+
+test('incremental single edit updates dependent display without fetching the sheet again', async ({ page }) => {
+  await installTauriMock(page, {
+    populatedCellCount: 500,
+    initialCells: { '0:0': '3', '0:1': '=A1*2' },
+    incrementalBatch: true,
+  })
+  await page.goto('/')
+  await expect(cell(page, 'B1')).toHaveText('6')
+  const before = await page.evaluate(() => (window as any).__COMMAND_COUNTS__.get_sheet_data)
+  await enterCellText(page, 'A1', '7')
+  await expect(cell(page, 'B1')).toHaveText('14')
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.commit_workbook_transaction)).toBe(1)
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.get_sheet_data)).toBe(before)
+})
+
+test('a rejected commit never publishes its calculated results', async ({ page }) => {
+  await installTauriMock(page, { incrementalBatch: true, initialCells: { '0:0': '3', '0:1': '=A1*2' } })
+  await page.goto('/')
+  await expect(cell(page, 'B1')).toHaveText('6')
+  await page.evaluate(() => {
+    const state = window as any
+    const runtime = state.__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    runtime.invoke = async (command: string, args: unknown) => {
+      if (command === 'commit_workbook_transaction') {
+        await new Promise<void>((resolve) => { state.__REJECT_COMMIT__ = resolve })
+        throw new Error('injected commit failure')
+      }
+      return invoke(command, args)
+    }
+  })
+  await enterCellText(page, 'A1', '7')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__REJECT_COMMIT__)).toBe('function')
+  await expect(cell(page, 'B1')).toHaveText('6')
+  await page.evaluate(() => (window as any).__REJECT_COMMIT__())
+  await expect(page.locator('.toolbar-status')).toContainText('injected commit failure')
+  await expect(cell(page, 'A1')).toHaveText('3')
+  await expect(cell(page, 'B1')).toHaveText('6')
+  await expect(page.getByTitle('Undo (Ctrl+Z)', { exact: true })).toBeDisabled()
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.abort_workbook_transaction)).toBe(1)
+})
+
+test('incremental bulk paste clears cells and undoes as one transaction without a refresh', async ({ page }) => {
+  await installTauriMock(page, {
+    initialCells: { '0:0': 'old A', '0:1': 'old B', '1:0': 'old C', '1:1': 'old D' },
+    incrementalBatch: true,
+  })
+  await page.goto('/')
+  await expect(cell(page, 'B2')).toHaveText('old D')
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    configurable: true, value: { readText: async () => 'new A\t\nnew C\tnew D' },
+  }))
+  const before = await page.evaluate(() => (window as any).__COMMAND_COUNTS__.get_sheet_data)
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Pasted 4 cells')
+  await expect(cell(page, 'A1')).toHaveText('new A')
+  await expect(cell(page, 'B1')).toHaveText('')
+  await expect(cell(page, 'A2')).toHaveText('new C')
+  await expect(cell(page, 'B2')).toHaveText('new D')
+  const counts = await page.evaluate(() => (window as any).__COMMAND_COUNTS__)
+  expect(counts.get_sheet_data).toBe(before)
+  expect(counts.batch_set_cells).toBe(1)
+  expect(counts.commit_workbook_transaction).toBe(1)
+  await page.keyboard.press('Control+Z')
+  await expect(cell(page, 'A1')).toHaveText('old A')
+  await expect(cell(page, 'B1')).toHaveText('old B')
+  await expect(cell(page, 'A2')).toHaveText('old C')
+  await expect(cell(page, 'B2')).toHaveText('old D')
+  await expect(page.getByTitle('Undo (Ctrl+Z)', { exact: true })).toBeDisabled()
+})
+
+for (const fails of [false, true]) {
+  test(`slow bulk update shows progress and cleans up after ${fails ? 'failure' : 'success'}`, async ({ page }) => {
+    await installTauriMock(page, {
+      initialCells: { '0:0': 'before' }, incrementalBatch: true,
+      batchDelayMs: 1500, batchFailures: fails ? 1 : 0,
+    })
+    await page.goto('/')
+    await expect(cell(page, 'A1')).toHaveText('before')
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { readText: async () => 'after\tsecond' },
+    }))
+    await cell(page, 'A1').click()
+    await page.keyboard.press('Control+V')
+    const progress = page.getByRole('progressbar', { name: 'Updating cells' })
+    await expect(progress).toBeVisible()
+    await expect(progress).toHaveCount(0)
+    if (fails) {
+      await expect(page.locator('.toolbar-status')).toContainText('Unable to paste cells')
+      await expect(cell(page, 'A1')).toHaveText('before')
+      await expect(cell(page, 'B1')).toHaveText('')
+    } else {
+      await expect(page.locator('.toolbar-status')).toContainText('Pasted 2 cells')
+      await expect(cell(page, 'A1')).toHaveText('after')
+      await expect(cell(page, 'B1')).toHaveText('second')
+    }
+  })
+}
+
+test('slow native save shows progress and clears it after saving', async ({ page }) => {
+  await installTauriMock(page, { gateNativeSave: true })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toBeVisible()
+  await enterCellText(page, 'A1', '7')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  const progress = page.getByRole('progressbar', { name: 'Saving workbook' })
+  await expect(progress).toBeVisible()
+  await expect(page.getByTitle('Undo (Ctrl+Z)', { exact: true })).toBeDisabled()
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+Z')
+  await page.evaluate(() => (window as any).__FINISH_SAVE__())
+  await expect(progress).toHaveCount(0)
+  await expect(page.locator('.toolbar-status')).toContainText('Saved')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.undo_workbook_transaction ?? 0)).toBe(0)
+  await page.keyboard.press('Control+Z')
+  await expect(cell(page, 'A1')).toHaveText('')
+})
+
+test('save includes a second edit queued while the first commit is pending', async ({ page }) => {
+  await installTauriMock(page, { gateEveryBatch: true, incrementalBatch: true })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Saved')
+  await enterCellText(page, 'A1', '1')
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells)).toBe(1)
+  await page.keyboard.press('Control+S')
+  await expect(page.locator('.save-state')).toHaveText('Saving…')
+  await enterCellText(page, 'B1', '2')
+  await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells)).toBe(2)
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.export_native_file)).toBe(1)
+  await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+  await expect(page.locator('.save-state')).toHaveText('Saved to this computer')
+  await page.getByRole('button', { name: 'Open', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await expect(cell(page, 'B1')).toHaveText('2')
+})
+
+test('a pending sheet deletion cannot redirect typing into the surviving sheet', async ({ page }) => {
+  await openWorkbook(page)
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    runtime.invoke = async (command: string, args: unknown) => {
+      if (command === 'commit_workbook_transaction') {
+        await new Promise<void>((resolve) => { (window as any).__FINISH_DELETE__ = resolve })
+      }
+      return invoke(command, args)
+    }
+  })
+  await page.locator('button.sheet-tab-delete[title="Delete sheet"]').click()
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__FINISH_DELETE__)).toBe('function')
+  await page.keyboard.press('x')
+  await page.keyboard.press('Enter')
+  await page.evaluate(() => (window as any).__FINISH_DELETE__())
+  await expect(page.getByRole('button', { name: 'Sheet2', exact: true })).toHaveClass(/active/)
+  await expect(cell(page, 'A1')).toHaveText('')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells ?? 0)).toBe(0)
+})
+
+test('a save overlapping a failed paste cannot report success and paste can retry immediately', async ({ page }) => {
+  await installTauriMock(page, { gateFirstBatch: true, batchFailures: 1, incrementalBatch: true })
+  await page.goto('/')
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    configurable: true, value: { readText: async () => 'first\tsecond' },
+  }))
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+V')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_BATCH__)).toBe('function')
+  await page.keyboard.press('Control+S')
+  await expect(page.locator('.save-state')).toHaveText('Saving…')
+  await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+  await expect(page.locator('.toolbar-status')).toContainText('Failed to save workbook')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.export_native_file ?? 0)).toBe(0)
+  await expect(cell(page, 'B1')).toHaveText('')
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Pasted 2 cells')
+  await expect(cell(page, 'B1')).toHaveText('second')
+})
+
+test('a failed snapshot forces the next patch to reload the entire sheet', async ({ page }) => {
+  await installTauriMock(page, { incrementalBatch: true, initialCells: { '0:1': '=A1*2' } })
+  await page.goto('/')
+  await expect(cell(page, 'B1')).toHaveText('0')
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    let firstBatch = true
+    let firstRead = true
+    runtime.invoke = async (command: string, args: unknown) => {
+      if (command === 'get_sheet_data' && firstRead) {
+        firstRead = false
+        throw new Error('injected read failure')
+      }
+      const result = await invoke(command, args)
+      if (command === 'batch_set_cells' && firstBatch) {
+        firstBatch = false
+        return null
+      }
+      return result
+    }
+  })
+  await enterCellText(page, 'A1', '7')
+  await expect(page.locator('.toolbar-status')).toContainText('injected read failure')
+  await enterCellText(page, 'C1', '5')
+  await expect(cell(page, 'B1')).toHaveText('14')
+  await expect(page.locator('.toolbar-status')).not.toContainText('injected read failure')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.get_sheet_data)).toBe(2)
+})
+
+test('save waits for a rejected pending edit and succeeds after retry', async ({ page }) => {
+  await installTauriMock(page, { gateFirstBatch: true, batchFailures: 1, incrementalBatch: true })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toBeVisible()
+  await cell(page, 'A1').click()
+  await cell(page, 'A1').press('7')
+  await page.locator('input.cell-input').press('Enter')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_BATCH__)).toBe('function')
+  await page.keyboard.press('Control+S')
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.export_native_file ?? 0)).toBe(0)
+  await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+  await expect(page.locator('.toolbar-status')).toContainText('Failed to save workbook')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.export_native_file ?? 0)).toBe(0)
+  await expect(cell(page, 'A1')).toHaveText('')
+  await enterCellText(page, 'A1', '7')
+  await page.keyboard.press('Control+S')
+  await expect(page.locator('.toolbar-status')).toContainText('Saved')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.export_native_file)).toBe(1)
+})
+
+test('a later edit remains visible while an earlier delta resolves', async ({ page }) => {
+  await installTauriMock(page, { gateEveryBatch: true, incrementalBatch: true })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toBeVisible()
+  await enterCellText(page, 'A1', '1')
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells)).toBe(1)
+  await enterCellText(page, 'A1', '2')
+  await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells)).toBe(2)
+  await expect(cell(page, 'A1')).toHaveText('2')
+  await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.commit_workbook_transaction)).toBe(2)
+  await expect(cell(page, 'A1')).toHaveText('2')
 })
 
 test('compact toolbar menus stay inside the viewport', async ({ page }) => {
@@ -1255,6 +1633,109 @@ async function useClipboardReadback(page: Page) {
   })
 }
 
+test('renaming refreshes the selected formula and copied references after an unrelated edit', async ({ page }) => {
+  await installTauriMock(page, {
+    incrementalBatch: true,
+    initialCells: { '0:0': '=Sheet1!B1', '0:1': '1', '1:1': '2' },
+  })
+  await page.goto('/')
+  const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
+  await expect(formula).toHaveValue('=Sheet1!B1')
+  await useClipboardReadback(page)
+  await page.getByRole('button', { name: 'Sheet1', exact: true }).dblclick({ delay: 80 })
+  const rename = page.locator('.sheet-rename-input')
+  await expect(rename).toBeVisible()
+  await rename.fill('Renamed')
+  await rename.press('Enter')
+  await expect(page.getByRole('button', { name: 'Renamed', exact: true })).toBeVisible()
+  await expect(formula).toHaveValue('=Renamed!B1')
+
+  const reads = await page.evaluate(() => (window as any).__COMMAND_COUNTS__.get_sheet_data)
+  await enterCellText(page, 'D1', '5')
+  await cell(page, 'A1').click()
+  await expect(formula).toHaveValue('=Renamed!B1')
+  await page.keyboard.press('Control+C')
+  await expect(page.locator('.toolbar-status')).toContainText('Copied A1')
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('=Renamed!B1')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.get_sheet_data)).toBe(reads)
+  await cell(page, 'A2').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Pasted 1 cell')
+  await expect(cell(page, 'A2')).toHaveText('=Renamed!B2')
+})
+
+test('a failed read after rename can be retried without losing rewritten formulas', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': '=Sheet1!B1', '0:1': '1' } })
+  await page.goto('/')
+  const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
+  await expect(formula).toHaveValue('=Sheet1!B1')
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    let failNextRead = false
+    runtime.invoke = async (command: string, args: unknown) => {
+      if (command === 'get_sheet_data' && failNextRead) {
+        failNextRead = false
+        throw new Error('injected rename refresh failure')
+      }
+      const result = await invoke(command, args)
+      if (command === 'rename_sheet') failNextRead = true
+      return result
+    }
+  })
+  await page.getByRole('button', { name: 'Sheet1', exact: true }).dblclick({ delay: 80 })
+  const rename = page.locator('.sheet-rename-input')
+  await expect(rename).toBeVisible()
+  await rename.fill('Renamed')
+  await rename.press('Enter')
+  await expect(page.getByRole('button', { name: 'Renamed', exact: true })).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('injected rename refresh failure')
+  await page.keyboard.press('x')
+  await page.keyboard.press('Enter')
+  await page.getByRole('button', { name: 'Retry loading sheet' }).click()
+  await expect(formula).toHaveValue('=Renamed!B1')
+  const counts = await page.evaluate(() => (window as any).__COMMAND_COUNTS__)
+  expect(counts.rename_sheet).toBe(1)
+  expect(counts.batch_set_cells ?? 0).toBe(0)
+})
+
+for (const [sheet, other] of [['Sheet1', 'Sheet2'], ['Sheet2', 'Sheet1']]) {
+  test(`double-click renames ${sheet} during a slow sheet read`, async ({ page }) => {
+    await installTauriMock(page, { sheetDataDelayMsById: { 0: 400, 1: 400 } })
+    await page.goto('/')
+    await expect(page.locator('.toolbar-status')).toContainText('New workbook')
+    await page.getByRole('button', { name: sheet, exact: true }).dblclick({ delay: 80 })
+    const rename = page.getByRole('textbox', { name: 'Rename sheet' })
+    await expect(rename).toBeFocused()
+    await rename.fill('Renamed')
+    await rename.press('Enter')
+    await expect(page.getByRole('button', { name: 'Renamed', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByRole('button', { name: other, exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: sheet, exact: true })).toHaveCount(0)
+    expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.rename_sheet)).toBe(1)
+  })
+}
+
+for (const delay of [0, 400]) {
+  test(`double-click near the right edge of a tab opens rename without deleting it (${delay} ms read)`, async ({ page }) => {
+    await installTauriMock(page, { sheetDataDelayMsById: { 1: delay } })
+    await page.goto('/')
+    await expect(page.locator('.toolbar-status')).toContainText('New workbook')
+    const tab = page.getByRole('button', { name: 'Sheet2', exact: true })
+    const box = await tab.boundingBox()
+    if (!box) throw new Error('Second tab is missing')
+    await page.mouse.dblclick(box.x + box.width - 7, box.y + box.height / 2, { delay: 80 })
+    const rename = page.getByRole('textbox', { name: 'Rename sheet' })
+    await expect(rename).toBeFocused()
+    await expect(rename).toHaveValue('Sheet2')
+    await rename.press('Escape')
+    await expect(tab).toHaveAttribute('aria-pressed', 'true')
+    const counts = await page.evaluate(() => (window as any).__COMMAND_COUNTS__)
+    expect(counts.delete_sheet ?? 0).toBe(0)
+    expect(counts.rename_sheet ?? 0).toBe(0)
+  })
+}
+
 test('formula copy rebases mixed references even when system clipboard reads succeed', async ({ page }) => {
   await openWorkbook(page)
   await useClipboardReadback(page)
@@ -1488,7 +1969,7 @@ test('deleting the active sheet commits its draft before sheet indexes change', 
   await expect(page.getByRole('button', { name: 'Sheet1', exact: true })).toHaveCount(0)
   const edits = await page.evaluate(() => (window as any).__DELETE_ORDER__)
   expect(edits.map((entry: { command: string }) => entry.command)).toEqual(['batch_set_cells', 'delete_sheet'])
-  expect(edits[0].args).toEqual({ sheetId: 0, changes: [{ row: 0, col: 0, value: 'draft belongs to deleted sheet' }] })
+  expect(edits[0].args).toEqual({ sheetId: 0, sheetStableId: '1', changes: [{ row: 0, col: 0, value: 'draft belongs to deleted sheet' }] })
 })
 
 test('selection statistics and numeric conditional rules use evaluated values before display formatting', async ({ page }) => {

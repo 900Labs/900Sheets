@@ -540,6 +540,40 @@ body {
   color: #ac2929;
 }
 
+.operation-progress {
+  position: fixed;
+  right: 16px;
+  bottom: 76px;
+  z-index: 1600;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  box-shadow: 0 3px 14px rgb(22 56 42 / 14%);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.operation-progress progress {
+  width: 64px;
+  height: 8px;
+  accent-color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .operation-progress progress {
+    appearance: none;
+    background: var(--accent);
+    width: 8px;
+    border-radius: 50%;
+  }
+}
+
 .recovery-warning {
   padding: 6px 12px;
   border-bottom: 1px solid #f59e0b;
@@ -878,6 +912,7 @@ body {
   font-size: 12px;
   cursor: pointer;
   font-family: inherit;
+  font-weight: 600;
   white-space: nowrap;
   max-width: 200px;
   overflow: hidden;
@@ -892,13 +927,13 @@ body {
   background: var(--accent-bg);
   color: var(--accent);
   border-color: var(--accent-border);
-  font-weight: 600;
 }
 
 .sheet-tab-wrapper {
-  display: flex;
+  /* Selecting a tab must never move Delete under the second click of a rename. */
+  display: grid;
+  grid-template-columns: auto 22px;
   align-items: center;
-  gap: 0;
   flex-shrink: 0;
 }
 

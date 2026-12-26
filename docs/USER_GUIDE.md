@@ -8,6 +8,12 @@ Open 900Sheets and select a cell. Type text, a number, `TRUE`, `FALSE`, or a for
 
 The workbook header shows the document name and save state. Use the visible **Open** and **Save** controls for native workbooks; other formats remain in the File menu. Unsaved changes and saving progress are shown separately from the filename. The bottom zoom controls change the view without changing your data.
 
+For slower operations, a progress bar names the current task. You can keep typing during a native save. If the header still shows unsaved changes afterward, save again to include the newer edits. New and Open wait for the save to finish.
+
+Editing pauses during sheet switches, sorting, structural changes and file exports. If a sheet fails to load, choose **Retry loading sheet** or select another sheet. If a refresh fails after an edit, reselect the sheet to check the latest values before repeating the edit.
+
+Paste and Delete each group the changes to a selection into one undo step. If a paste fails, check the message in the toolbar and retry after correcting the problem.
+
 Useful shortcuts:
 
 | Action | Shortcut |

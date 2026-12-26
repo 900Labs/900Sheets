@@ -1,4 +1,4 @@
-use crate::ast::MAX_EXPANDED_REFERENCES;
+use crate::ast::{BinOp, Expr, MAX_EXPANDED_REFERENCES};
 use crate::parser::Parser;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -19,6 +19,8 @@ impl CellKey {
 pub struct DependencyGraph {
     deps: HashMap<CellKey, HashSet<CellKey>>,
     dependents: HashMap<CellKey, HashSet<CellKey>>,
+    volatile_formulas: HashSet<CellKey>,
+    non_flat_formulas: HashSet<CellKey>,
 }
 
 impl DependencyGraph {
@@ -29,6 +31,8 @@ impl DependencyGraph {
     pub fn clear(&mut self) {
         self.deps.clear();
         self.dependents.clear();
+        self.volatile_formulas.clear();
+        self.non_flat_formulas.clear();
     }
 
     pub fn set_formula(&mut self, row: u32, col: u32, formula: &str) -> Result<(), String> {
@@ -74,6 +78,16 @@ impl DependencyGraph {
             ));
         }
 
+        if contains_volatile_function(&expr) {
+            self.volatile_formulas.insert(cell);
+        } else {
+            self.volatile_formulas.remove(&cell);
+        }
+        if is_flat_scalar_formula(&expr) {
+            self.non_flat_formulas.remove(&cell);
+        } else {
+            self.non_flat_formulas.insert(cell);
+        }
         Ok(())
     }
 
@@ -103,6 +117,25 @@ impl DependencyGraph {
 
     pub fn clear_cell_key(&mut self, cell: CellKey) {
         self.remove_formula_edges(cell);
+        self.volatile_formulas.remove(&cell);
+        self.non_flat_formulas.remove(&cell);
+    }
+
+    pub fn formula_cells(&self) -> impl ExactSizeIterator<Item = CellKey> + '_ {
+        self.deps.keys().copied()
+    }
+
+    pub fn has_volatile_formulas(&self) -> bool {
+        !self.volatile_formulas.is_empty()
+    }
+
+    /// Returns unique referenced coordinates when every formula uses at most
+    /// two scalar literals or local cell references. The caller must check
+    /// the actual cell types at those references, including formula chains.
+    pub fn flat_scalar_inputs(&self) -> Option<impl Iterator<Item = CellKey> + '_> {
+        self.non_flat_formulas
+            .is_empty()
+            .then(|| self.dependents.keys().copied())
     }
 
     pub fn get_dependencies(&self, row: u32, col: u32) -> Option<&HashSet<CellKey>> {
@@ -212,9 +245,60 @@ impl DependencyGraph {
     }
 }
 
+fn is_flat_scalar_formula(expr: &Expr) -> bool {
+    let is_operand = |expr: &Expr| {
+        matches!(
+            expr,
+            Expr::Number(_) | Expr::Boolean(_) | Expr::CellRef { sheet: None, .. }
+        )
+    };
+    match expr {
+        Expr::BinOp {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow | BinOp::Mod,
+            left,
+            right,
+        } => is_operand(left) && is_operand(right),
+        _ => is_operand(expr),
+    }
+}
+
+fn contains_volatile_function(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, args } => {
+            matches!(name.as_str(), "RAND" | "RANDBETWEEN" | "NOW" | "TODAY")
+                || args.iter().any(contains_volatile_function)
+        }
+        Expr::BinOp { left, right, .. } => {
+            contains_volatile_function(left) || contains_volatile_function(right)
+        }
+        Expr::UnaryOp { operand, .. } => contains_volatile_function(operand),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volatile_formula_index_follows_successful_graph_changes() {
+        let mut graph = DependencyGraph::new();
+        graph.set_formula(0, 0, "IF(B1,rand(),0)").unwrap();
+        assert!(graph.has_volatile_formulas());
+        assert_eq!(graph.formula_cells().len(), 1);
+        assert!(graph.set_formula(0, 0, "A1+1").is_err());
+        assert!(graph.has_volatile_formulas());
+        graph.set_formula(0, 0, "B1+1").unwrap();
+        assert!(!graph.has_volatile_formulas());
+        graph.set_formula(1, 0, "TODAY()").unwrap();
+        graph.clear_cell(1, 0);
+        assert!(!graph.has_volatile_formulas());
+        assert_eq!(graph.formula_cells().len(), 1);
+        graph.set_formula(1, 0, "NOW()").unwrap();
+        graph.clear();
+        assert!(!graph.has_volatile_formulas());
+        assert_eq!(graph.formula_cells().len(), 0);
+    }
 
     #[test]
     fn stable_sheet_ids_are_part_of_dependency_keys() {
