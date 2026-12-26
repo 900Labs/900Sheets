@@ -37,7 +37,7 @@ If you move A1 to B1, a total such as `=$A$1+C1` becomes `=$B$1+C1`. Formulas on
 
 In the School Budget template, moving all of B3:B6 to E3:E6 updates the total to `=SUM(E3:E6)`. Moving only B4 would split the total's range, so Paste stops and keeps the original cells. Select the whole range or use **Copy**. Formatting, comments and validation rules stay at their original addresses.
 
-If you edit the source, change the row or column layout, reorder rows with Sort, undo or redo before pasting, select the cells and cut again.
+If you edit the source, change the row or column layout, reorder rows with Sort, remove duplicates, undo or redo before pasting, select the cells and cut again.
 
 If you start another **Copy**, **Cut** or **Paste** while the app is reading the clipboard, the earlier paste stops. A new edit also cancels a pending paste and keeps your typing intact. To retry, finish the edit, select the destination and choose **Paste** again.
 
@@ -93,7 +93,7 @@ The editor covers rows 1 through 1,000,000 and columns A through XFD. It renders
 
 Use the address field or press Ctrl+G, Command+G, or F5. Enter one cell, such as `B25000`, or one range, such as `A1:F20`, and press Enter. Addresses outside `A1:XFD1000000` are rejected. Arrow keys, Home, Page Up, and Page Down continue from the selected location. Tab and Shift+Tab leave the grid so keyboard users can reach the surrounding controls. Frozen panes are limited to the first 20 rows and first 20 columns.
 
-Operations that must visit every coordinate, such as formatting, copy, cut, paste, sort, charts, pivots, filters, duplicate removal, validation, conditional formatting, and range locking, accept at most 200,000 selected cells. Sparse deletion accepts at most 200,000 populated cells. Break larger work into smaller ranges.
+Operations that must visit every coordinate, such as formatting, copy, cut, paste, sort, charts, pivots, duplicate removal, validation, conditional formatting, and range locking, accept at most 200,000 selected cells. Filter checks a single column for up to 200,000 selected rows. Sparse deletion accepts at most 200,000 populated cells. Break larger work into smaller ranges.
 
 ## Save, open, import, and export
 
@@ -139,7 +139,7 @@ If a sparse workbook contains one cell at a very high coordinate, CSV or JSON ma
 
 ## Undo and redo
 
-Undo and redo cover cell edits, clear and paste, formatting, sheet changes, structural edits, CSV import, sort, replace, pivot output, comments, protection, locks, and sheet-scoped feature metadata.
+Undo and redo cover cell edits, clear and paste, formatting, sheet changes, structural edits, CSV import, sort, duplicate removal, filters, replace, pivot output, comments, protection, locks, and sheet-scoped feature metadata.
 
 If an edit fails, later edits can still go through. If Save reports a failed edit, check the affected cell, re-enter the value if needed, and save again. A later successful edit does not erase the earlier error.
 
@@ -181,11 +181,28 @@ Only selected cells and their direct formatting move. A formula such as `=B6-C6`
 
 If a sort would break a link between rows or change a value used to order the records, the app leaves the workbook unchanged. Check the [supported references](COMPATIBILITY.md#sorting) and choose a different range or column. If sorting succeeds but the view fails to load, choose **Retry loading sheet**.
 
+## Remove duplicate rows
+
+1. Select the records, including every column that should move. Leave totals outside the selection. If your selection contains hidden rows, choose **Data > Clear Filter** first.
+2. Choose **Data > Remove Duplicates**. Check **My data has headers** to protect the first selected row.
+3. Under **Compare**, keep **All selected columns**, pick one column, or choose **Choose columns by letter…** and enter a list such as `A,C`. For selections wider than 256 columns, use letters to pick individual columns.
+4. Choose **Preview**. Check the count, then choose **Remove duplicates** or **Cancel**. Changing the header or columns requires a new preview.
+
+The first matching record stays. Comparing just an invoice number will remove later records with that number even if their amounts differ. The app shifts the remaining cells up within the selected columns and clears the unused cells at the bottom. **Undo** restores the whole operation in one step.
+
+Text ignores capitalization and surrounding spaces. Formulas match by their exact expression. A number, text containing those digits and a formula returning that number are distinct. See [matching and reference rules](COMPATIBILITY.md#duplicate-removal-and-filtering) before working with linked records.
+
+## Filter rows
+
+Select your range and choose **Data > Filter...**. Set **First row is headers**, choose the column and condition, enter a value if needed, then select **Apply Filter**. The match count excludes the header. **Clear Filter** shows all rows again.
+
+For **Greater than** and **Less than**, enter a plain number such as `100` or `0.5`. A cell displaying `$1,200.00` matches **Greater than** `100`. A cell displaying `50%` has the value `0.5`. Actual zero matches **Less than** `0.5`, while blanks, errors, booleans and text stay out of both numeric comparisons.
+
+Filtering hides whole rows. A native save remembers which rows were hidden. Apply the filter again after changing the data to update the matches.
+
 ## Data tools and advanced features
 
 - Find and Replace searches the active sheet and supports Unicode text in case-insensitive mode. **Replace All** changes every occurrence in matching cells as one undoable edit. The status shows how many cells changed.
-- Filters hide nonmatching rows and are stored in native metadata.
-- Remove Duplicates operates on the selected range.
 - Named ranges are saved bookmarks. Formula name evaluation is not implemented.
 - Opening Chart Builder restores a saved preview from its source range and settings. If an older workbook asks you to rebuild its preview, select the source range and choose **Create Chart**. If the preview exceeds a chart limit, choose a smaller source range or shorten its labels. Imported native Excel charts (bar, column, line, area, pie, doughnut) are preserved through XLSX round trips. Chart Builder previews stay in the native workbook workflow.
 - **Create Pivot Sheet** writes the results to a new sheet. You can undo this step. **Grand Total** uses the source values that pass the pivot filter. For example, if group A contains 10 and 20 and group B contains 30, the overall **Average** is 20.

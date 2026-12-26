@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Remove Duplicates** previews the number of matches and lets you choose comparison columns and exclude a header. **Filter Rows** shows how many data rows match.
 - **Data > Sort Range...** lets you choose the column, direction and whether the first selected row contains headers.
 - A progress indicator names slower operations such as opening a workbook, updating cells and exporting a file. A failed sheet load offers a retry button.
 - Clear workbook identity, save state and primary Open/Save controls; selection-aware formatting, direct font size, accessible alignment controls, sheet-tab scrolling and compact-screen zoom controls.
@@ -13,6 +14,8 @@
 
 ### Fixed
 
+- Removing duplicate rows keeps cell types, direct formatting and supported formulas together. Ambiguous changes stop before any rows move.
+- **Greater than** and **Less than** use the underlying numbers for currencies, percentages and calculated values. Blank cells no longer count as zero.
 - Sort keeps row formulas with their records and compares calculated values. It stops before changing the workbook when it cannot keep the selected records linked correctly.
 - Sort uses the same text order as `VLOOKUP` and preserves the save status when rows are already in order.
 - Ordinary edits, pastes and clears on large sheets can update just the changed cells and calculated results. Bulk edits stay together for Undo.

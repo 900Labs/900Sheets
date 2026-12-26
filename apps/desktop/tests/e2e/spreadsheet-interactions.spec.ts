@@ -2796,3 +2796,260 @@ test('unchanged sort preserves dirty history and a pending Cut', async ({ page }
   await expect(cell(page, 'A1')).toHaveText('')
   await expect(cell(page, 'A2')).toHaveText('first')
 })
+
+async function openNumericFilterFixture(page: Page, address = 'A1:A9', failEdit = false) {
+  await installTauriMock(page, {
+    gateFirstBatch: failEdit, batchFailures: failEdit ? 1 : 0,
+    initialCells: {
+      '0:0': 'Amount', '1:0': '=600*2', '2:0': '0.5', '3:0': '100.4',
+      '4:0': '0', '5:0': '', '6:0': '=1/0', '7:0': 'TRUE', '8:0': '0012',
+      '9:0': '=""',
+    },
+    cellEvaluations: {
+      '1:0': { numeric_value: 1200, display: '$1,200.00' },
+      '2:0': { numeric_value: 0.5, display: '50%' },
+      '3:0': { numeric_value: 100.4, display: '100' },
+      '4:0': { numeric_value: 0, display: '0' },
+      '5:0': { numeric_value: null, display: '' },
+      '6:0': { numeric_value: null, display: '#DIV/0!' },
+      '7:0': { numeric_value: null, display: 'TRUE' },
+      '8:0': { numeric_value: null, display: '0012' },
+      '9:0': { numeric_value: null, display: '' },
+    },
+  })
+  await page.goto('/')
+  await expect(cell(page, 'A2')).toHaveText('$1,200.00')
+  if (failEdit) {
+    await enterCellText(page, 'B1', '7')
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_BATCH__)).toBe('function')
+  }
+  const nameBox = page.getByRole('textbox', { name: 'Go to cell or range' })
+  await nameBox.fill(address)
+  await nameBox.press('Enter')
+  await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+  await page.getByRole('button', { name: 'Filter...', exact: true }).click()
+}
+
+async function expectFilterRows(page: Page, visible: number[], hidden: number[]) {
+  for (const row of visible) await expect(cell(page, `A${row}`)).toBeVisible()
+  for (const row of hidden) await expect(cell(page, `A${row}`)).toHaveCount(0)
+}
+
+test('numeric filters use evaluated numbers and preserve header through undo, redo, save and reopen', async ({ page }) => {
+  await openNumericFilterFixture(page)
+  await page.getByLabel('First row is headers').check()
+  await page.getByLabel('Condition').selectOption('GreaterThan')
+  await page.getByLabel('Value', { exact: true }).fill('100')
+  await page.getByRole('button', { name: 'Apply Filter' }).click()
+  await expectFilterRows(page, [1, 2, 4], [3, 5, 6, 7, 8, 9])
+  await expect(page.getByRole('dialog')).toContainText('2 of 8 data rows matched')
+  await expect(page.getByRole('dialog')).toContainText('Greater than "100"')
+
+  await page.getByRole('button', { name: 'Close' }).click()
+  await page.keyboard.press('Control+Z')
+  await expectFilterRows(page, [1, 2, 3, 4, 5, 6, 7, 8, 9], [])
+  await page.keyboard.press('Control+Y')
+  await expectFilterRows(page, [1, 2, 4], [3, 5, 6, 7, 8, 9])
+  await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+  await page.getByRole('button', { name: 'Save Workbook' }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Saved mock-workbook.900sheets')
+  await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+  await page.getByRole('button', { name: 'New Workbook' }).click()
+  await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+  await page.getByRole('button', { name: 'Open 900Sheets Workbook...' }).click()
+  await expectFilterRows(page, [1, 2, 4], [3, 5, 6, 7, 8, 9])
+  await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+  await page.getByRole('button', { name: 'Filter...', exact: true }).click()
+  await page.getByRole('button', { name: 'Clear Filter' }).click()
+  await expectFilterRows(page, [1, 2, 3, 4, 5, 6, 7, 8, 9], [])
+})
+
+test('numeric filters distinguish zero from blank and reject invalid thresholds without changing the filter', async ({ page }) => {
+  await openNumericFilterFixture(page)
+  await page.getByLabel('First row is headers').check()
+  await page.getByLabel('Condition').selectOption('LessThan')
+  const value = page.getByLabel('Value', { exact: true })
+  await value.fill('1')
+  await page.getByRole('button', { name: 'Apply Filter' }).click()
+  await expectFilterRows(page, [1, 3, 5], [2, 4, 6, 7, 8, 9])
+  for (const invalid of ['', 'not a number', '1e999', '0x10']) {
+    await value.fill(invalid)
+    await page.getByRole('button', { name: 'Apply Filter' }).click()
+    await expect(page.getByRole('dialog').getByRole('alert')).toContainText('finite number')
+    await expectFilterRows(page, [1, 3, 5], [2, 4, 6, 7, 8, 9])
+    await expect(page.getByText('Active filter:', { exact: false })).toContainText('"1"')
+  }
+  await value.fill('+.5')
+  await page.getByRole('button', { name: 'Apply Filter' }).click()
+  await expectFilterRows(page, [1, 5], [2, 3, 4, 6, 7, 8, 9])
+  await expect(page.getByRole('dialog').getByRole('alert')).toHaveCount(0)
+})
+
+test('Filter uses the displayed text for empty formulas and text comparisons', async ({ page }) => {
+  await openNumericFilterFixture(page, 'A1:A10')
+  const dialog = page.getByRole('dialog', { name: 'Filter Rows' })
+  const condition = dialog.getByLabel('Condition')
+  const apply = dialog.getByRole('button', { name: 'Apply Filter' })
+  await condition.selectOption({ label: 'Is empty' })
+  await expect(dialog.getByPlaceholder('Filter value')).toHaveCount(0)
+  await apply.click()
+  await expectFilterRows(page, [1, 6, 10], [2, 3, 4, 5, 7, 8, 9])
+  await condition.selectOption({ label: 'Starts with' })
+  await dialog.getByPlaceholder('Filter value').fill('$1,')
+  await apply.click()
+  await expectFilterRows(page, [1, 2], [3, 4, 5, 6, 7, 8, 9, 10])
+})
+
+test('Filter retries in the same dialog after a pending edit fails', async ({ page }) => {
+  await openNumericFilterFixture(page, 'A1:A9', true)
+  const dialog = page.getByRole('dialog', { name: 'Filter Rows' })
+  await dialog.getByLabel('Condition').selectOption({ label: 'Greater than' })
+  await dialog.getByPlaceholder('Filter value').fill('100')
+  const apply = dialog.getByRole('button', { name: 'Apply Filter' })
+  await apply.click()
+  await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+  await expect(dialog.getByRole('alert')).toContainText('injected batch failure')
+  await expectFilterRows(page, [1, 2, 3, 4, 5, 6, 7, 8, 9], [])
+  await apply.click()
+  await expectFilterRows(page, [1, 2, 4], [3, 5, 6, 7, 8, 9])
+})
+
+test('Filter supports wide ranges and Remove Duplicates protects hidden rows', async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 500 })
+  await openNumericFilterFixture(page, 'A1:JA9')
+  const dialog = page.getByRole('dialog', { name: 'Filter Rows' })
+  const column = dialog.getByRole('textbox', { name: 'Column' })
+  await column.fill('JB')
+  await dialog.getByLabel('Condition').selectOption({ label: 'Less than' })
+  await dialog.getByPlaceholder('Filter value').fill('1e0')
+  const apply = dialog.getByRole('button', { name: 'Apply Filter' })
+  await apply.click()
+  await expect(dialog.getByRole('alert')).toContainText('column')
+  await column.fill('a')
+  await apply.click()
+  await expectFilterRows(page, [1, 3, 5], [2, 4, 6, 7, 8, 9])
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+  await page.getByRole('button', { name: 'Remove Duplicates', exact: true }).click()
+  const duplicates = page.getByRole('dialog', { name: 'Remove Duplicates' })
+  await expect(duplicates.getByRole('alert')).toContainText('hidden')
+  await expect(duplicates.getByRole('button', { name: 'Preview', exact: true })).toBeDisabled()
+})
+
+async function openDuplicateFixture(page: Page, mode: 'normal' | 'zero' | 'fail' | 'refresh' = 'normal') {
+  await installTauriMock(page, { initialCells: {
+    '0:0': 'Name', '0:1': 'Group', '0:2': 'Value',
+    '1:0': 'Ada', '1:1': 'A', '1:2': '1', '2:0': 'Ada', '2:1': 'A', '2:2': '1',
+    '3:0': 'Ben', '3:1': 'B', '3:2': '2',
+  } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Name')
+  await page.evaluate((mode) => {
+    const state = window as any
+    const invoke = state.__TAURI_INTERNALS__.invoke
+    state.__DUPLICATE_CALLS__ = []
+    let failRead = false
+    let failed = false
+    state.__TAURI_INTERNALS__.invoke = async (command: string, args: Record<string, unknown>) => {
+      if (command === 'get_sheet_data' && failRead) {
+        failRead = false
+        throw new Error('injected duplicate refresh failure')
+      }
+      if (command !== 'preview_duplicates' && command !== 'remove_duplicates') return invoke(command, args)
+      state.__DUPLICATE_CALLS__.push({ command, args })
+      if (command === 'preview_duplicates') return mode === 'zero' ? 0 : 1
+      if (mode === 'fail' && !failed) {
+        failed = true
+        throw new Error('injected duplicate removal failure')
+      }
+      failRead = mode === 'refresh'
+      await invoke('set_cell', { sheetId: args.sheetId, row: 2, col: 0, value: 'Ben' })
+      return 1
+    }
+  }, mode)
+}
+
+async function selectDuplicateRange(page: Page, compact = false) {
+  const nameBox = page.getByRole('textbox', { name: 'Go to cell or range' })
+  await nameBox.fill('A1:C4')
+  await nameBox.press('Enter')
+  if (compact) await page.getByTitle('Data tools', { exact: true }).click()
+  else await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+  await page.getByRole('button', { name: 'Remove Duplicates', exact: true }).click()
+  return page.getByRole('dialog', { name: 'Remove Duplicates' })
+}
+
+test('Remove Duplicates previews selected keys and sends the header-excluded range', async ({ page }) => {
+  await openDuplicateFixture(page)
+  const dialog = await selectDuplicateRange(page)
+  const remove = dialog.getByRole('button', { name: 'Remove duplicates', exact: true })
+  await expect(remove).toBeDisabled()
+  await dialog.getByLabel('My data has headers').check()
+  await dialog.getByRole('combobox', { name: 'Compare' }).selectOption('A')
+  await dialog.getByRole('button', { name: 'Preview', exact: true }).click()
+  await expect(dialog).toContainText('1 duplicate row will be removed.')
+  await expect(remove).toBeEnabled()
+  await dialog.getByRole('combobox', { name: 'Compare' }).selectOption('custom')
+  await expect(remove).toBeDisabled()
+  for (const keys of ['A,A', 'A,D', 'A,']) {
+    await dialog.getByLabel('Column letters').fill(keys)
+    await expect(dialog.getByRole('button', { name: 'Preview', exact: true })).toBeDisabled()
+  }
+  await dialog.getByLabel('Column letters').fill('A,C')
+  await dialog.getByRole('button', { name: 'Preview', exact: true }).click()
+  await expect(remove).toBeEnabled()
+  await remove.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('.toolbar-status')).toContainText('Removed 1 duplicate row from A1:C4')
+  await expect(cell(page, 'A3')).toHaveText('Ben')
+  await page.keyboard.press('Control+z')
+  await expect(cell(page, 'A3')).toHaveText('Ada')
+  await page.keyboard.press('Control+y')
+  await expect(cell(page, 'A3')).toHaveText('Ben')
+  const calls = await page.evaluate(() => (window as any).__DUPLICATE_CALLS__)
+  expect(calls).toEqual([
+    { command: 'preview_duplicates', args: { sheetId: 0, sheetStableId: '1', range: { start_row: 1, end_row: 3, start_col: 0, end_col: 2, key_columns: [0] } } },
+    { command: 'preview_duplicates', args: { sheetId: 0, sheetStableId: '1', range: { start_row: 1, end_row: 3, start_col: 0, end_col: 2, key_columns: [0, 2] } } },
+    { command: 'remove_duplicates', args: { sheetId: 0, sheetStableId: '1', range: { start_row: 1, end_row: 3, start_col: 0, end_col: 2, key_columns: [0, 2] }, expectedCount: 1 } },
+  ])
+})
+
+test('Remove Duplicates compact preview with no matches and cancellation does not mutate', async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 500 })
+  await openDuplicateFixture(page, 'zero')
+  const dialog = await selectDuplicateRange(page, true)
+  await dialog.getByRole('button', { name: 'Preview', exact: true }).click()
+  await expect(dialog).toContainText('No duplicate rows found.')
+  await expect(dialog.getByRole('button', { name: 'Remove duplicates', exact: true })).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  expect(await page.evaluate(() => (window as any).__DUPLICATE_CALLS__)).toEqual([
+    { command: 'preview_duplicates', args: { sheetId: 0, sheetStableId: '1', range: { start_row: 0, end_row: 3, start_col: 0, end_col: 2, key_columns: [] } } },
+  ])
+})
+
+test('Remove Duplicates requires a fresh preview after a failed removal', async ({ page }) => {
+  await openDuplicateFixture(page, 'fail')
+  const dialog = await selectDuplicateRange(page)
+  const preview = dialog.getByRole('button', { name: 'Preview', exact: true })
+  const remove = dialog.getByRole('button', { name: 'Remove duplicates', exact: true })
+  await preview.click()
+  await remove.click()
+  await expect(dialog.getByRole('alert')).toContainText('injected duplicate removal failure')
+  await expect(remove).toBeDisabled()
+  await preview.click()
+  await remove.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('.toolbar-status')).toContainText('Removed 1 duplicate row')
+})
+
+test('Remove Duplicates retries a failed refresh without removing twice', async ({ page }) => {
+  await openDuplicateFixture(page, 'refresh')
+  const dialog = await selectDuplicateRange(page)
+  await dialog.getByRole('button', { name: 'Preview', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Remove duplicates', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Duplicates removed.')
+  await page.getByRole('button', { name: 'Retry loading sheet' }).click()
+  await expect(cell(page, 'A3')).toHaveText('Ben')
+  const calls = await page.evaluate(() => (window as any).__DUPLICATE_CALLS__)
+  expect(calls.filter((call: { command: string }) => call.command === 'remove_duplicates')).toHaveLength(1)
+})

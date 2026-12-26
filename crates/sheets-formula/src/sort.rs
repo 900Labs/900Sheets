@@ -17,6 +17,35 @@ pub fn rebase_sorted_formula(
     block: SortBlock,
     sheet_name: &str,
 ) -> Result<String, String> {
+    rebase_reordered_formula(formula, block, sheet_name, false)
+}
+
+/// Rebase consecutive kept rows, rejecting mixed ranges whose relative and
+/// fixed endpoints would no longer describe the same set of records.
+pub fn rebase_compacted_formula(
+    formula: &str,
+    block: SortBlock,
+    sheet_name: &str,
+) -> Result<String, String> {
+    rebase_reordered_formula(formula, block, sheet_name, true)
+}
+
+fn rebase_reordered_formula(
+    formula: &str,
+    block: SortBlock,
+    sheet_name: &str,
+    compacting: bool,
+) -> Result<String, String> {
+    let (operation, unsupported_formula, formula_too_large, split_range) = if compacting {
+        (
+            "Remove duplicates",
+            "Remove duplicates couldn't read a formula's references.",
+            "A formula exceeds the size limit for Remove duplicates.",
+            "Removing duplicates would split a formula range. Select the entire referenced range.",
+        )
+    } else {
+        ("Sort", UNSUPPORTED_FORMULA, FORMULA_TOO_LARGE, SPLIT_RANGE)
+    };
     let SortBlock {
         selection,
         first_row,
@@ -27,7 +56,7 @@ pub fn rebase_sorted_formula(
         return Ok(formula.to_owned());
     }
     if !formula.starts_with('=') {
-        return Err(UNSUPPORTED_FORMULA.into());
+        return Err(unsupported_formula.into());
     }
     if selection.start_row > selection.end_row
         || selection.start_col > selection.end_col
@@ -37,7 +66,11 @@ pub fn rebase_sorted_formula(
         || last_row > selection.end_row
         || first_row > last_row
     {
-        return Err("The sorted area is outside the sheet bounds.".into());
+        return Err(if compacting {
+            "The selected area is outside the sheet bounds.".into()
+        } else {
+            "The sorted area is outside the sheet bounds.".into()
+        });
     }
     let area = Rectangle::between(
         (selection.start_row, selection.start_col),
@@ -55,28 +88,37 @@ pub fn rebase_sorted_formula(
             row
         } else {
             if !(first_row..=last_row).contains(&row) {
-                return Err("The formula and its referenced rows would not move together. Sort a different range or use fixed row references.".into());
+                let action = if compacting {
+                    "Select a different range"
+                } else {
+                    "Sort a different range"
+                };
+                return Err(format!("The formula and its referenced rows would not move together. {action} or use fixed row references."));
             }
             i64::from(row)
                 .checked_add(row_delta)
                 .and_then(|row| u32::try_from(row).ok())
                 .filter(|&row| row < MAX_ROWS)
-                .ok_or(OUT_OF_BOUNDS)?
+                .ok_or(if compacting {
+                    "Removing duplicates would move a formula reference outside the sheet bounds."
+                } else {
+                    OUT_OF_BOUNDS
+                })?
         };
         if !(selection.start_row..=selection.end_row).contains(&new_row) {
-            return Err(
-                "Sort would shift a formula reference outside the selected data rows.".into(),
-            );
+            return Err(format!(
+                "{operation} would shift a formula reference outside the selected data rows."
+            ));
         }
         reference.write_moved(output, (new_row, col));
         Ok(())
     };
 
-    let rewritten = rewrite_references(formula, UNSUPPORTED_FORMULA, FORMULA_TOO_LARGE, |token| {
+    let rewritten = rewrite_references(formula, unsupported_formula, formula_too_large, |token| {
         let mut replacement = String::new();
         match token {
             Token::CellRef(text) => {
-                let reference = CellReference::parse(text).map_err(|_| UNSUPPORTED_FORMULA)?;
+                let reference = CellReference::parse(text).map_err(|_| unsupported_formula)?;
                 if reference.abs_row
                     || !on_sorted_sheet(reference.sheet.as_deref())
                     || !area.contains(reference.position)
@@ -86,9 +128,9 @@ pub fn rebase_sorted_formula(
                 write_endpoint(&mut replacement, &reference)?;
             }
             Token::RangeRef(text) => {
-                let (first, last) = text.split_once(':').ok_or(UNSUPPORTED_FORMULA)?;
-                let first = CellReference::parse(first).map_err(|_| UNSUPPORTED_FORMULA)?;
-                let last = CellReference::parse(last).map_err(|_| UNSUPPORTED_FORMULA)?;
+                let (first, last) = text.split_once(':').ok_or(unsupported_formula)?;
+                let first = CellReference::parse(first).map_err(|_| unsupported_formula)?;
+                let last = CellReference::parse(last).map_err(|_| unsupported_formula)?;
                 let sheet = first.sheet.as_deref().or(last.sheet.as_deref());
                 if (first.abs_row && last.abs_row)
                     || !on_sorted_sheet(sheet)
@@ -97,7 +139,15 @@ pub fn rebase_sorted_formula(
                     return Ok(None);
                 }
                 if !area.contains(first.position) || !area.contains(last.position) {
-                    return Err(SPLIT_RANGE.into());
+                    return Err(split_range.into());
+                }
+                if compacting
+                    && first.abs_row != last.abs_row
+                    && (row_delta != 0
+                        || !(first_row..=last_row).contains(&first.position.0)
+                        || !(first_row..=last_row).contains(&last.position.0))
+                {
+                    return Err("The fixed and relative endpoints of a formula range would not move together.".into());
                 }
                 write_endpoint(&mut replacement, &first)?;
                 replacement.push(':');
@@ -110,7 +160,7 @@ pub fn rebase_sorted_formula(
                 ) =>
             {
                 return Err(format!(
-                    "Sort can't translate references calculated by {name}."
+                    "{operation} can't translate references calculated by {name}."
                 ));
             }
             _ => return Ok(None),

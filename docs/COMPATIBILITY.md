@@ -88,6 +88,16 @@ Inside sorted formulas, relative row references follow cells in the same record 
 
 Sort requires a single, stable value for each row in the chosen column. Errors, arrays, dependencies on volatile functions such as `RAND()` and values that change during recalculation block the operation. Cycles, protection, calculation limits and transaction limits also apply. A rejected sort leaves the original rows and undo history intact.
 
+## Duplicate removal and filtering
+
+[Remove Duplicates](USER_GUIDE.md#remove-duplicate-rows) compares the selected keys and keeps the first row in each group. It ignores case and surrounding whitespace in text, compares numeric cells by value and compares formulas by exact source. A blank key can match another blank key. Completely empty, unformatted space after the last record does not increase the count. The preview counts matches. The write step also checks whether the retained formulas can move safely.
+
+Only the selected cells and their direct formats move. The command clears the unused tail of the rectangle. Relative references inside a retained formula follow selected rows that move together. Fixed rows, other sheets and inputs outside the rectangle stay at their addresses. A formula outside the selection such as `=B4` still reads B4 even if that cell was cleared. Comments, locks, named ranges, validation and conditional formatting remain at their original coordinates.
+
+The operation stops for protected sheets, selections containing filtered-out rows, ambiguous relative links, unsafe mixed fixed and relative ranges, translation errors and dependency cycles. A rejected operation leaves the records and history unchanged.
+
+[Filter Rows](USER_GUIDE.md#filter-rows) checks one selected column and hides nonmatching rows across the sheet. **Greater than** and **Less than** use the finite numeric result before display formatting. The threshold may include a sign, decimal point or exponent. Invalid thresholds leave the last applied filter intact. Other conditions compare displayed text. Native workbooks retain the resulting row visibility and label. Reapply after editing to refresh the results.
+
 ## Recovery and rotating backups
 
 Recovery snapshots use the native workbook representation and are stored in the operating system's per-user app data directory, separate from source and saved workbook files.
@@ -152,7 +162,7 @@ There is no automated Microsoft Excel desktop runner in v0.5.0. Deterministic OO
 
 The workbook engine and virtualized desktop grid accept 1,000,000 rows and 16,384 columns, from `A1` through `XFD1000000`. Only a bounded viewport window is rendered at once. **Go To** accepts one cell or one normalized range inside those bounds. Frozen panes are limited to the first 20 rows and first 20 columns.
 
-Operations that must enumerate every coordinate in a selection are limited to 200,000 cells. This applies to range formatting, copy or cut, paste, sort, chart and pivot input, filters, duplicate removal, validation, conditional formatting, and range locks. The Rust lock and unlock commands enforce the same grid bounds, ordering, and 200,000-cell limit as the UI. Sort checks the selection area, including blanks, before the backend allocates sort rows and cells. Sparse deletion is limited to 200,000 populated cells.
+Operations that must enumerate every coordinate in a selection are limited to 200,000 cells. This applies to range formatting, copy or cut, paste, sort, chart and pivot input, duplicate removal, validation, conditional formatting, and range locks. Filter scans a single column for up to 200,000 selected rows. The Rust lock and unlock commands enforce the same grid bounds, ordering, and 200,000-cell limit as the UI. Sort checks the selection area, including blanks, before the backend allocates sort rows and cells. Sparse deletion is limited to 200,000 populated cells.
 
 CSV, JSON, and print output reject dense areas above 5,000,000 cells. Before export, preflight reports the estimated dense work and warns when it reaches 1,000,000 cells. This prevents a sparse high-coordinate cell from causing an unexpectedly large export. XLSX stays sparse, so its preflight reports stored cell and format coordinates instead of applying the dense-grid limit.
 

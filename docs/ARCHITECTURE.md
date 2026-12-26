@@ -73,6 +73,16 @@ The [core sorter](../crates/sheets-core/src/data_tools.rs) orders typed keys sta
 
 Rust callers of `sort_sheet`, `apply_sort` and `apply_sort_range` must now handle `Result`. These helpers lack a calculation provider and reject requests that require formula handling. Use `SortRange::apply_with_formulas` on a candidate with a workbook evaluator and reference translator. An unchanged order returns `Ok(None)`. A reorder returns `Ok(Some(keys))` with the formula results to validate, even if the list is empty because every key was a literal.
 
+## Duplicate removal and row filters
+
+The [desktop editor](../apps/desktop/src/App.svelte) captures the sheet identity and range when a dialog opens. Preview and Apply wait for queued edits. Only the data portion of the selection goes to the [duplicate commands](../apps/desktop/src-tauri/src/duplicates.rs). Key columns are absolute, with an empty list meaning all selected columns.
+
+Preview counts matches in the committed workbook without a history entry. Changing the header or keys invalidates that preview. The write command validates the sheet, range, protection, keys and expected count against the pending workbook. It builds typed keys using normalized text, finite numbers with a common zero, booleans, exact formula source or the corresponding empty or error value.
+
+Each uninterrupted run of retained rows has a common vertical offset. The [reference translator](../crates/sheets-formula/src/sort.rs) checks those runs, including the stationary prefix. The command copies typed cells and direct formats to a candidate, clears the tail and rebuilds dependencies before publishing the candidate to the transaction. A successful write and Sort share the same refresh and retry path.
+
+Filter uses the current sheet projection. Numeric comparisons require a finite `numeric_value` whose source still matches the cell. Text comparisons use the display string, including a formula that displays an empty string. The editor builds the hidden row set and its label locally, then saves them together as sheet metadata. Changing cell values later does not recompute the set.
+
 ## Candidate transactions
 
 Every user mutation begins a workbook transaction. The backend clones the current workbook, dependency graph, protection state, cell locks, and comments into a pending candidate. Mutating commands operate only on that candidate.

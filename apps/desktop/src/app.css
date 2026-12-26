@@ -1430,4 +1430,13 @@ textarea.panel-input {
 .sort-range-fields label,
 .sort-range-fields .panel-input { min-width: 0; }
 .sort-range-error { color: #a32626; overflow-wrap: anywhere; }
-.sort-range-body .primary-btn:disabled { opacity: 0.5; cursor: default; }
+.sort-range-body { grid-template-columns: minmax(0, 1fr); }
+.sort-range-body .panel-note { overflow-wrap: anywhere; }
+.sort-range-body .panel-actions button:disabled { opacity: 0.5; cursor: default; }
+
+.duplicate-preview {
+  padding: 9px 10px;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-bg);
+  font-weight: 600;
+}

@@ -96,6 +96,8 @@
     move_cells: 'Moving cells',
     batch_set_formats: 'Formatting cells',
     sort_data: 'Sorting cells',
+    preview_duplicates: 'Checking for duplicates',
+    remove_duplicates: 'Removing duplicates',
     replace_in_sheet_cmd: 'Replacing values',
     create_pivot_sheet: 'Building pivot table',
     undo_workbook_transaction: 'Undoing changes',
@@ -201,7 +203,7 @@
   type MenuKey = 'file' | 'edit' | 'view' | 'insert' | 'format' | 'data' | 'tools' | 'help'
   type ToolbarMenuKey = 'data' | 'analyze' | 'output'
   type PanelKey =
-    | 'sortRange' | 'functions' | 'find' | 'chart' | 'pivot' | 'validation' | 'conditional' | 'print' | 'protection'
+    | 'sortRange' | 'duplicates' | 'functions' | 'find' | 'chart' | 'pivot' | 'validation' | 'conditional' | 'print' | 'protection'
     | 'comment' | 'goalSeek' | 'filter' | 'namedRanges' | 'structure' | 'templates' | 'shortcuts' | 'storage' | 'locale' | 'about'
   type MenuAction =
     | 'newWorkbook' | 'templates' | 'openNative' | 'openXlsx' | 'importCsv' | 'importJson' | 'saveNative' | 'saveXlsx' | 'exportCsv' | 'exportJson' | 'exportPdf'
@@ -475,9 +477,23 @@
   let pivotFilterColumn: string = $state('')
   let pivotFilterValue: string = $state('')
   let filterColumn: string = $state('')
-  let filterCondition: string = $state('Contains')
+  const filterConditions = {
+    Contains: 'Contains', Equals: 'Equals', NotEquals: 'Does not equal',
+    StartsWith: 'Starts with', EndsWith: 'Ends with', GreaterThan: 'Greater than',
+    LessThan: 'Less than', Empty: 'Is empty', NotEmpty: 'Is not empty',
+  }
+  let filterCondition = $state<keyof typeof filterConditions>('Contains')
+  const numericFilter = $derived(filterCondition === 'GreaterThan' || filterCondition === 'LessThan')
+  const filterNeedsValue = $derived(filterCondition !== 'Empty' && filterCondition !== 'NotEmpty')
   let filterValue: string = $state('')
   let filterHasHeader: boolean = $state(true)
+  let filterRange: CellRange = $state({ startRow: 0, endRow: 0, startCol: 0, endCol: 0 })
+  const filterColumns = $derived(columnChoices(filterRange))
+  let filterSummary = $state('')
+  let filterSheet: SheetContext | null = null
+  let filterGridGeneration = 0
+  let filterColumnLetter = $state('')
+  let filterDialogError = $state('')
   let hiddenRows: Record<number, boolean> = $state({})
   let activeFilterLabel: string = $state('')
   let namedRangeName: string = $state('')
@@ -742,9 +758,29 @@
   const sortRowCount = $derived(sortRange.endRow - sortRange.startRow + 1 - (sortHeaders ? 1 : 0))
   const sortColumnIndex = $derived(colIndexFromLabel(sortColumn))
   const sortColumnValid = $derived(sortColumnIndex !== null && sortColumnIndex >= sortRange.startCol && sortColumnIndex <= sortRange.endCol)
-  const sortColumns = $derived(sortRange.endCol - sortRange.startCol < 256
-    ? Array.from({ length: sortRange.endCol - sortRange.startCol + 1 }, (_, i) => sortRange.startCol + i)
-    : [])
+  const sortColumns = $derived(columnChoices(sortRange))
+
+  let duplicateRange: CellRange = $state({ startRow: 0, endRow: 0, startCol: 0, endCol: 0 })
+  let duplicateSheet: SheetContext | null = null
+  let duplicateGridGeneration = 0
+  let duplicateCompare = $state('all')
+  let duplicateLetters = $state('')
+  let duplicateHeaders = $state(false)
+  let duplicateError = $state('')
+  let duplicatePreview = $state<{ count: number; generation: number; options: number } | null>(null)
+  let duplicateOptions = 0
+  const duplicateKeys = $derived(duplicateKeyColumns())
+  const duplicateRowCount = $derived(duplicateRange.endRow - duplicateRange.startRow + 1 - (duplicateHeaders ? 1 : 0))
+  const duplicateColumns = $derived(columnChoices(duplicateRange))
+  const duplicateWarning = $derived.by(() => {
+    if (rangeArea(duplicateRange) > MAX_DENSE_SELECTION_CELLS) return `Select at most ${MAX_DENSE_SELECTION_CELLS.toLocaleString()} cells.`
+    if (duplicateRowCount < 2) return 'Select at least two data rows.'
+    if (hiddenRowIndexes.some(row => row >= duplicateRange.startRow && row <= duplicateRange.endRow)) {
+      return 'Some selected rows are hidden. Clear the filter before removing duplicates.'
+    }
+    if (!duplicateKeys) return 'Enter each column letter once, using columns in the selected range.'
+    return ''
+  })
 
   let scrollTop: number = $state(0)
   let scrollLeft: number = $state(0)
@@ -864,6 +900,12 @@
   function formatStat(value: number): string {
     if (!Number.isFinite(value)) return ''
     return Number.isInteger(value) ? String(value) : value.toFixed(2)
+  }
+
+  // Wider selections use a letter input instead of thousands of options.
+  function columnChoices(range: CellRange): number[] {
+    const width = range.endCol - range.startCol + 1
+    return width <= 256 ? Array.from({ length: width }, (_, i) => range.startCol + i) : []
   }
 
   function colIndexFromLabel(label: string): number | null {
@@ -1595,10 +1637,14 @@
       setStatus('Rows are already in order')
       return
     }
-    // A committed sort must never be resubmitted to recover a failed sheet read.
+    if (fromDialog) activePanel = null
+    await refreshAfterRowChange(sheet, 'Rows sorted', `Sorted ${(r.endRow - startRow + 1).toLocaleString()} rows by ${colLabel(col)} ${ascending ? 'ascending' : 'descending'}`)
+  })
+
+  // Once rows have changed, a failed read must retry only the refresh.
+  async function refreshAfterRowChange(sheet: SheetContext, completed: string, success: string) {
     invalidateCut(sheet.stableId)
     markDirty()
-    if (fromDialog) activePanel = null
     loadedSheet = null
     await refreshSheetData(sheet)
     sheetNeedsRetry = !loadedSheet
@@ -1606,11 +1652,11 @@
     formulaBarDraftDirty = false
     if (sheetNeedsRetry) {
       errorMessage = ''
-      sheetRefreshError = `Rows sorted. ${sheetRefreshError}`
+      sheetRefreshError = `${completed}. ${sheetRefreshError}`
     } else {
-      setStatus(`Sorted ${(r.endRow - startRow + 1).toLocaleString()} rows by ${colLabel(col)} ${ascending ? 'ascending' : 'descending'}`)
+      setStatus(success)
     }
-  })
+  }
 
   async function submitSortRange() {
     if (gridChangeInProgress) return
@@ -1697,6 +1743,15 @@
       const firstControl = panelEl?.querySelector<HTMLElement>('input, select, textarea, button:not([disabled])')
       ;(firstControl ?? panelEl)?.focus()
     })
+    if (panel === 'duplicates') {
+      duplicateRange = { ...currentRange }
+      duplicateSheet = currentSheetContext()
+      duplicateGridGeneration = gridGeneration
+      duplicateCompare = 'all'
+      duplicateLetters = ''
+      duplicateHeaders = false
+      resetDuplicatePreview()
+    }
     if (panel === 'sortRange') {
       sortRange = { ...normalizeRange(currentRange) }
       sortDialogError = ''
@@ -1720,7 +1775,13 @@
     }
     if (panel === 'filter') {
       const r = normalizeRange(currentRange)
+      filterRange = { ...r }
+      filterSheet = currentSheetContext()
+      filterGridGeneration = gridGeneration
       filterColumn = String(selectedCol >= r.startCol && selectedCol <= r.endCol ? selectedCol : r.startCol)
+      filterColumnLetter = colLabel(Number(filterColumn))
+      filterDialogError = ''
+      filterSummary = ''
       filterValue = ''
     }
     if (panel === 'namedRanges') {
@@ -1741,7 +1802,7 @@
   }
 
   function closePanel() {
-    if (activePanel === 'sortRange' && gridChangeInProgress) return
+    if (gridChangeInProgress && (activePanel === 'sortRange' || activePanel === 'duplicates' || activePanel === 'filter')) return
     closeCommentPanelForContextChange()
     activePanel = null
     void tick().then(() => (lastFocusedElement?.isConnected ? lastFocusedElement : gridContainerEl)?.focus())
@@ -3504,119 +3565,185 @@
     }
   })
 
-  function filterMatches(row: number, col: number): boolean {
-    const raw = getCellValue(row, col)
-    const display = getCellDisplay(row, col)
-    const text = (display || raw).trim()
-    const needle = filterValue.trim()
-    const numeric = Number(text)
-    const numericNeedle = Number(needle)
+  function filterMatches(row: number, col: number, needle: string, threshold: number | null): boolean {
+    const key = cellKey(row, col)
+    if (threshold !== null) {
+      const evaluated = cellNumericValues[key]
+      const numeric = evaluated?.source === getCellValue(row, col) ? evaluated.value : null
+      return numeric !== null && (filterCondition === 'GreaterThan' ? numeric > threshold : numeric < threshold)
+    }
 
+    const text = (cellDisplays[key] ?? getCellValue(row, col)).trim()
     switch (filterCondition) {
       case 'Equals': return text.localeCompare(needle, undefined, { sensitivity: 'accent' }) === 0
       case 'NotEquals': return text.localeCompare(needle, undefined, { sensitivity: 'accent' }) !== 0
       case 'Contains': return text.toLowerCase().includes(needle.toLowerCase())
       case 'StartsWith': return text.toLowerCase().startsWith(needle.toLowerCase())
       case 'EndsWith': return text.toLowerCase().endsWith(needle.toLowerCase())
-      case 'GreaterThan': return Number.isFinite(numeric) && Number.isFinite(numericNeedle) && numeric > numericNeedle
-      case 'LessThan': return Number.isFinite(numeric) && Number.isFinite(numericNeedle) && numeric < numericNeedle
       case 'Empty': return text === ''
       case 'NotEmpty': return text !== ''
-      default: return true
+      default: return false
     }
   }
 
-  async function applyFilter() {
-    const r = normalizeRange(currentRange)
-    if (!allowDenseRange({ ...r, startCol: r.startCol, endCol: r.startCol }, 'Filter rows')) return
-    const col = Number(filterColumn || r.startCol)
-    if (!Number.isInteger(col) || col < r.startCol || col > r.endCol) {
-      setError('Choose a filter column inside the selected range', 'Filter failed')
+  const changeFilter = gridChange(async (clear: boolean, sheet: SheetContext, fromDialog: boolean) => {
+    const r = currentRange
+    if (!isCurrentSheet(sheet) || sheetControlsPaused || !loadedSheet || !isCurrentSheet(loadedSheet) ||
+        (fromDialog && (activePanel !== 'filter' || filterGridGeneration + 1 !== gridGeneration ||
+          !filterSheet || !isCurrentSheet(filterSheet) || rangeLabel(r) !== rangeLabel(filterRange)))) {
+      const message = 'The sheet or selection changed. Reopen Filter and try again.'
+      if (fromDialog) filterDialogError = message
+      else setError(message, 'Clear filter failed')
+      return
+    }
+    if (clear) {
+      if ((activeFilterLabel || hiddenRowIndexes.length) && !await applyMetadataChange(() => {
+        hiddenRows = {}
+        activeFilterLabel = ''
+      }, 'Clear filter failed')) {
+        filterDialogError = errorMessage
+        return
+      }
+      filterSummary = ''
+      setStatus('Filter cleared')
+      return
+    }
+    const rows = r.endRow - r.startRow + 1
+    if (rows > MAX_DENSE_SELECTION_CELLS) {
+      filterDialogError = `Select at most ${MAX_DENSE_SELECTION_CELLS.toLocaleString()} rows to filter.`
+      return
+    }
+    const col = filterColumns.length ? Number(filterColumn) : colIndexFromLabel(filterColumnLetter)
+    if (col === null || !Number.isInteger(col) || col < r.startCol || col > r.endCol) {
+      filterDialogError = 'Choose a filter column inside the selected range.'
+      return
+    }
+    const needle = filterValue.trim()
+    const threshold = numericFilter ? Number(needle) : null
+    if (threshold !== null && (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(needle) || !Number.isFinite(threshold))) {
+      filterDialogError = 'Enter a finite number for the filter value.'
       return
     }
     const nextHidden: Record<number, boolean> = {}
-    const firstDataRow = filterHasHeader ? r.startRow + 1 : r.startRow
-    let hidden = 0
+    const firstDataRow = r.startRow + (filterHasHeader ? 1 : 0)
+    const total = r.endRow - firstDataRow + 1
+    let matches = 0
     for (let row = firstDataRow; row <= r.endRow; row++) {
-      if (!filterMatches(row, col)) {
-        nextHidden[row] = true
-        hidden += 1
-      }
+      if (filterMatches(row, col, needle, threshold)) matches++
+      else nextHidden[row] = true
     }
+    const label = `${colLabel(col)} · ${filterConditions[filterCondition]}${filterNeedsValue ? ` "${needle}"` : ''}`
     const changed = await applyMetadataChange(() => {
       hiddenRows = nextHidden
-      activeFilterLabel = `${colLabel(col)} ${filterCondition}${filterCondition === 'Empty' || filterCondition === 'NotEmpty' ? '' : ` "${filterValue}"`}`
+      activeFilterLabel = label
     }, 'Filter failed')
-    if (changed) setStatus(`Filter applied to ${rangeLabel(r)}; ${hidden} row${hidden === 1 ? '' : 's'} hidden`)
-  }
-
-  async function clearFilter() {
-    const changed = await applyMetadataChange(() => {
-      hiddenRows = {}
-      activeFilterLabel = ''
-    }, 'Clear filter failed')
-    if (changed) setStatus('Filter cleared')
-  }
-
-  async function removeDuplicateRows() {
-    if (!commitActiveDrafts()) return
-    const r = normalizeRange(currentRange)
-    const stableId = activeSheetStableId
-    const generation = sessionGeneration
-    if (!allowDenseRange(r, 'Remove duplicates')) return
-    if (r.endRow <= r.startRow) {
-      setError('Select at least two rows before removing duplicates', 'Remove duplicates failed')
+    if (!changed) {
+      filterDialogError = errorMessage
       return
     }
+    filterSummary = `${matches.toLocaleString()} of ${total.toLocaleString()} data ${total === 1 ? 'row' : 'rows'} matched`
+    setStatus(`Filter applied to ${rangeLabel(r)}. ${filterSummary}.`)
+  })
 
+  async function submitFilter(clear: boolean) {
+    if (gridChangeInProgress) return
+    const fromDialog = activePanel === 'filter'
+    if (!clear && !fromDialog) return
+    filterDialogError = ''
+    await changeFilter(clear, currentSheetContext(), fromDialog)
+    if (!fromDialog || activePanel !== 'filter') return
+    // A failed pending edit advances the grid before the filter callback runs.
+    if (filterGridGeneration + 1 === gridGeneration) filterGridGeneration = gridGeneration
+    if (!filterDialogError && toolbarError) filterDialogError = toolbarError
+    await tick()
+    panelEl?.querySelector<HTMLElement>(clear ? '.secondary-btn' : '.primary-btn')?.focus()
+  }
+
+  function duplicateKeyColumns(): number[] | null {
+    if (duplicateCompare === 'all') return []
+    const labels = duplicateCompare === 'custom' ? duplicateLetters.split(',') : [duplicateCompare]
+    const columns = new Set<number>()
+    for (const label of labels) {
+      const col = colIndexFromLabel(label)
+      if (col === null || col < duplicateRange.startCol || col > duplicateRange.endCol || columns.has(col)) return null
+      columns.add(col)
+    }
+    return [...columns]
+  }
+
+  function resetDuplicatePreview() {
+    duplicateOptions++
+    duplicatePreview = null
+    duplicateError = ''
+  }
+
+  const checkOrRemoveDuplicates = gridChange(async (apply: boolean) => {
+    const sheet = duplicateSheet
+    const r = duplicateRange
+    const keys = duplicateKeys
+    if (activePanel !== 'duplicates' || sheetControlsPaused || !sheet || !isCurrentSheet(sheet) ||
+        !loadedSheet || !isCurrentSheet(loadedSheet) || duplicateGridGeneration + 1 !== gridGeneration ||
+        rangeLabel(currentRange) !== rangeLabel(r)) {
+      duplicateError = 'The sheet or selection changed. Reopen Remove Duplicates and try again.'
+      return
+    }
+    if (duplicateWarning || !keys) return
+    const args = {
+      sheetId: sheet.sheetId,
+      sheetStableId: sheet.stableId,
+      range: {
+        start_row: r.startRow + (duplicateHeaders ? 1 : 0), end_row: r.endRow,
+        start_col: r.startCol, end_col: r.endCol, key_columns: keys,
+      },
+    }
+    let count: number
     try {
-      await flushPendingMutations()
-      if (stableId !== activeSheetStableId || generation !== sessionGeneration) return
+      if (!apply) {
+        const options = duplicateOptions
+        const generation = mutationGeneration
+        count = await invoke<number>('preview_duplicates', args)
+        if (options !== duplicateOptions || generation !== mutationGeneration) {
+          duplicateError = 'The data or comparison changed. Preview the range again.'
+          return
+        }
+        duplicatePreview = { count, generation, options }
+        return
+      }
+      if (!duplicatePreview?.count || duplicatePreview.generation !== mutationGeneration || duplicatePreview.options !== duplicateOptions) {
+        duplicateError = 'The data changed. Preview the range again.'
+        return
+      }
+      const expectedCount = duplicatePreview.count
+      count = await runWorkbookTransaction(() => invoke<number>('remove_duplicates', { ...args, expectedCount }))
     } catch (error) {
-      setError(error, 'Remove duplicates failed')
+      duplicateError = describeError(error)
       return
     }
-    const seen = new Set<string>()
-    const keptRows: string[][] = []
-    let duplicateCount = 0
-
-    for (let row = r.startRow; row <= r.endRow; row++) {
-      const values: string[] = []
-      for (let col = r.startCol; col <= r.endCol; col++) {
-        values.push(getCellValue(row, col))
-      }
-      const signature = values.map((value) => value.trim().toLowerCase()).join('\u0000')
-      if (seen.has(signature)) {
-        duplicateCount += 1
-      } else {
-        seen.add(signature)
-        keptRows.push(values)
-      }
-    }
-
-    if (duplicateCount === 0) {
+    activePanel = null
+    if (count > 0) {
+      await refreshAfterRowChange(sheet, 'Duplicates removed', `Removed ${count} duplicate row${count === 1 ? '' : 's'} from ${rangeLabel(r)}`)
+    } else {
       setStatus('No duplicate rows found')
-      return
     }
+  })
 
-    const changes: Array<{ row: number; col: number; value: string }> = []
-    const width = r.endCol - r.startCol + 1
-    for (let rowOffset = 0; rowOffset <= r.endRow - r.startRow; rowOffset++) {
-      for (let colOffset = 0; colOffset < width; colOffset++) {
-        changes.push({
-          row: r.startRow + rowOffset,
-          col: r.startCol + colOffset,
-          value: keptRows[rowOffset]?.[colOffset] ?? '',
-        })
+  async function submitDuplicates(apply: boolean) {
+    if (gridChangeInProgress) return
+    duplicateError = ''
+    if (!apply) duplicatePreview = null
+    await checkOrRemoveDuplicates(apply)
+    if (activePanel === 'duplicates') {
+      // A failed flush also advances gridGeneration. Require a fresh preview on retry.
+      if (duplicateGridGeneration + 1 === gridGeneration) duplicateGridGeneration = gridGeneration
+      if (apply || !duplicatePreview) {
+        duplicatePreview = null
+        if (!duplicateError) duplicateError = toolbarError || 'Finish the pending edit before previewing.'
       }
+      await tick()
+      panelEl?.querySelector<HTMLElement>(duplicatePreview?.count ? '.primary-btn' : '.preview-btn')?.focus()
+    } else if (!activePanel && !sheetNeedsRetry) {
+      focusGrid()
     }
-
-    const changed = await applyCellValueChanges(
-      changes,
-      'Remove duplicates failed',
-      `Removed ${duplicateCount} duplicate row${duplicateCount === 1 ? '' : 's'} from ${rangeLabel(r)}`,
-    )
-    if (changed) invalidateCut(stableId)
   }
 
   function nextNamedRangeName(): string {
@@ -4297,8 +4424,8 @@
       case 'sortAsc': return handleSort(true)
       case 'sortDesc': return handleSort(false)
       case 'filter': return openPanel('filter')
-      case 'clearFilter': return clearFilter()
-      case 'removeDuplicates': return removeDuplicateRows()
+      case 'clearFilter': return submitFilter(true)
+      case 'removeDuplicates': return openPanel('duplicates')
       case 'namedRanges': return openPanel('namedRanges')
       case 'validation': return openPanel('validation')
       case 'protection': return openPanel('protection')
@@ -4640,7 +4767,7 @@
       <button type="button" class="fmt-btn" onclick={() => handleSort(true)} title="Sort ascending">↑ Sort</button>
       <button type="button" class="fmt-btn" onclick={() => handleSort(false)} title="Sort descending">↓ Sort</button>
       <button type="button" class="fmt-btn" onclick={() => openPanel('filter')} title="Filter selected range">Filter</button>
-      <button type="button" class="fmt-btn" onclick={removeDuplicateRows} title="Remove duplicate rows in selected range">Deduplicate</button>
+      <button type="button" class="fmt-btn" onclick={() => openPanel('duplicates')} title="Remove duplicate rows in selected range">Deduplicate</button>
       <button type="button" class="fmt-btn" onclick={() => openPanel('find')} title="Find and replace">Find</button>
       <button type="button" class="fmt-btn" onclick={() => openPanel('validation')} title="Validate selected range">Validate</button>
       <button type="button" class="fmt-btn" onclick={() => openPanel('namedRanges')} title="Manage named ranges">Names</button>
@@ -4928,7 +5055,7 @@
         <header class="panel-header">
           <div>
             <p class="panel-kicker">
-              {#if activePanel === 'sortRange'}Data
+              {#if activePanel === 'sortRange' || activePanel === 'duplicates'}Data
               {:else if activePanel === 'functions'}Insert
               {:else if activePanel === 'find'}Edit
               {:else if activePanel === 'chart'}Analyze
@@ -4949,6 +5076,7 @@
             </p>
             <h2 id="active-panel-title">
               {#if activePanel === 'sortRange'}Sort Range
+              {:else if activePanel === 'duplicates'}Remove Duplicates
               {:else if activePanel === 'functions'}Function Browser
               {:else if activePanel === 'find'}Find and Replace
               {:else if activePanel === 'chart'}Chart Builder
@@ -5013,6 +5141,44 @@
             <div class="panel-actions">
               <button type="button" class="secondary-btn" disabled={gridChangeInProgress} onclick={closePanel}>Cancel</button>
               <button type="button" class="primary-btn" disabled={gridChangeInProgress || saveInProgress || sortTooLarge || sortRowCount < 2 || !sortColumnValid} onclick={submitSortRange}>Sort</button>
+            </div>
+          </div>
+        {:else if activePanel === 'duplicates'}
+          <div class="panel-body form-grid sort-range-body">
+            <div class="sort-range-summary">
+              <span>Selected range</span><strong>{rangeLabel(duplicateRange)}</strong>
+              <span>{duplicateRowCount.toLocaleString()} data {duplicateRowCount === 1 ? 'row' : 'rows'}</span>
+            </div>
+            <label class="check-row"><input type="checkbox" bind:checked={duplicateHeaders} onchange={resetDuplicatePreview} disabled={gridChangeInProgress} /> My data has headers</label>
+            <label>Compare
+              <select class="panel-input" bind:value={duplicateCompare} onchange={resetDuplicatePreview} disabled={gridChangeInProgress}>
+                <option value="all">All selected columns</option>
+                {#each duplicateColumns as col}
+                  {@const header = duplicateHeaders && cellDisplays[cellKey(duplicateRange.startRow, col)]}
+                  <option value={colLabel(col)}>{colLabel(col)}{header ? ` · ${header.slice(0, 64)}${header.length > 64 ? '…' : ''}` : ''}</option>
+                {/each}
+                <option value="custom">Choose columns by letter…</option>
+              </select>
+            </label>
+            {#if duplicateCompare === 'custom'}
+              <label>Column letters
+                <input class="panel-input" bind:value={duplicateLetters} oninput={resetDuplicatePreview} disabled={gridChangeInProgress} autocomplete="off" aria-describedby="duplicate-column-help" />
+                <small id="duplicate-column-help">Separate letters with commas. Use columns {colLabel(duplicateRange.startCol)} to {colLabel(duplicateRange.endCol)}.</small>
+              </label>
+            {/if}
+            <p class="panel-note">The first match stays. All selected columns move together. Include the full record and leave out totals.</p>
+            {#if duplicateWarning || duplicateError}
+              <p class="sort-range-error" role="alert">{duplicateWarning || duplicateError}</p>
+            {/if}
+            <div aria-live="polite">
+              {#if duplicatePreview}
+                <p class="duplicate-preview">{duplicatePreview.count === 0 ? 'No duplicate rows found.' : `${duplicatePreview.count.toLocaleString()} duplicate row${duplicatePreview.count === 1 ? '' : 's'} will be removed.`}</p>
+              {/if}
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="secondary-btn" onclick={closePanel}>Cancel</button>
+              <button type="button" class="secondary-btn preview-btn" disabled={gridChangeInProgress || saveInProgress || !!duplicateWarning} onclick={() => submitDuplicates(false)}>Preview</button>
+              <button type="button" class="primary-btn" disabled={gridChangeInProgress || saveInProgress || !!duplicateWarning || !duplicatePreview?.count} onclick={() => submitDuplicates(true)}>Remove duplicates</button>
             </div>
           </div>
         {:else if activePanel === 'functions'}
@@ -5210,40 +5376,48 @@
             </div>
           </div>
         {:else if activePanel === 'filter'}
-          <div class="panel-body form-grid">
-            <p class="panel-note">Filters the current selected range: {rangeLabel(currentRange)}.</p>
-            <label class="check-row"><input type="checkbox" bind:checked={filterHasHeader} /> First row is headers</label>
-            <label>Column
-              <select class="panel-input" bind:value={filterColumn}>
-                {#each Array(currentRange.endCol - currentRange.startCol + 1) as _, offset}
-                  {@const col = currentRange.startCol + offset}
-                  <option value={String(col)}>{colLabel(col)} {getCellValue(currentRange.startRow, col) ? `- ${getCellValue(currentRange.startRow, col)}` : ''}</option>
-                {/each}
-              </select>
-            </label>
-            <label>Condition
-              <select class="panel-input" bind:value={filterCondition}>
-                <option>Contains</option>
-                <option>Equals</option>
-                <option>NotEquals</option>
-                <option>StartsWith</option>
-                <option>EndsWith</option>
-                <option>GreaterThan</option>
-                <option>LessThan</option>
-                <option>Empty</option>
-                <option>NotEmpty</option>
-              </select>
-            </label>
-            {#if filterCondition !== 'Empty' && filterCondition !== 'NotEmpty'}
-              <label>Value<input class="panel-input" bind:value={filterValue} placeholder="Filter value" /></label>
-            {/if}
-            <div class="panel-actions">
-              <button type="button" class="primary-btn" onclick={applyFilter}>Apply Filter</button>
-              <button type="button" class="secondary-btn" onclick={clearFilter}>Clear Filter</button>
+          <div class="panel-body form-grid sort-range-body">
+            <div class="sort-range-summary">
+              <span>Selected range</span><strong>{rangeLabel(filterRange)}</strong>
+              <span aria-live="polite">{filterSummary}</span>
             </div>
+            <label class="check-row"><input type="checkbox" bind:checked={filterHasHeader} disabled={gridChangeInProgress} /> First row is headers</label>
+            <div class="sort-range-fields">
+              <label>Column
+                {#if filterColumns.length}
+                  <select class="panel-input" bind:value={filterColumn} disabled={gridChangeInProgress}>
+                    {#each filterColumns as col}
+                      {@const header = filterHasHeader && cellDisplays[cellKey(filterRange.startRow, col)]}
+                      <option value={String(col)}>{colLabel(col)}{header ? ` · ${header.slice(0, 64)}${header.length > 64 ? '…' : ''}` : ''}</option>
+                    {/each}
+                  </select>
+                {:else}
+                  <input class="panel-input" bind:value={filterColumnLetter} disabled={gridChangeInProgress} maxlength="3" aria-label="Column" aria-describedby="filter-column-help" autocomplete="off" />
+                  <small id="filter-column-help">Enter a column letter from {colLabel(filterRange.startCol)} to {colLabel(filterRange.endCol)}.</small>
+                {/if}
+              </label>
+              <label>Condition
+                <select class="panel-input" bind:value={filterCondition} disabled={gridChangeInProgress}>
+                  {#each Object.entries(filterConditions) as [key, label]}
+                    <option value={key}>{label}</option>
+                  {/each}
+                </select>
+              </label>
+            </div>
+            {#if filterNeedsValue}
+              <label>Value<input class="panel-input" bind:value={filterValue} placeholder="Filter value" disabled={gridChangeInProgress} aria-describedby={numericFilter ? 'filter-value-help' : undefined} /></label>
+              {#if numericFilter}
+                <p class="panel-note" id="filter-value-help">Enter a number without formatting. For 50%, enter 0.5.</p>
+              {/if}
+            {/if}
+            {#if filterDialogError}<p class="sort-range-error" role="alert">{filterDialogError}</p>{/if}
             {#if activeFilterLabel}
               <p class="panel-note">Active filter: {activeFilterLabel}</p>
             {/if}
+            <div class="panel-actions">
+              <button type="button" class="secondary-btn" disabled={gridChangeInProgress || saveInProgress} onclick={() => submitFilter(true)}>Clear Filter</button>
+              <button type="button" class="primary-btn" disabled={gridChangeInProgress || saveInProgress} onclick={() => submitFilter(false)}>Apply Filter</button>
+            </div>
           </div>
         {:else if activePanel === 'namedRanges'}
           <div class="panel-body form-grid">
