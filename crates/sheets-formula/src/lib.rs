@@ -5,6 +5,7 @@ pub mod evaluator;
 pub mod functions;
 pub mod moves;
 pub mod parser;
+pub mod sort;
 pub mod tokenizer;
 
 pub use error::FormulaError;

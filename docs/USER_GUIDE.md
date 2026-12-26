@@ -37,7 +37,7 @@ If you move A1 to B1, a total such as `=$A$1+C1` becomes `=$B$1+C1`. Formulas on
 
 In the School Budget template, moving all of B3:B6 to E3:E6 updates the total to `=SUM(E3:E6)`. Moving only B4 would split the total's range, so Paste stops and keeps the original cells. Select the whole range or use **Copy**. Formatting, comments and validation rules stay at their original addresses.
 
-If you edit the source, change the row or column layout, sort, undo or redo before pasting, select the cells and cut again.
+If you edit the source, change the row or column layout, reorder rows with Sort, undo or redo before pasting, select the cells and cut again.
 
 If you start another **Copy**, **Cut** or **Paste** while the app is reading the clipboard, the earlier paste stops. A new edit also cancels a pending paste and keeps your typing intact. To retry, finish the edit, select the destination and choose **Paste** again.
 
@@ -165,9 +165,24 @@ Rotating backups protect previously saved native versions. After a `.900sheets` 
 
 Recovery follows dirty session state. Rotating backups are attempted after successful native saves, with any failure reported separately from the completed save. They are separate local safeguards, and neither replaces external backups for important files.
 
+## Sort rows
+
+1. Select the rows and all columns that belong together. Leave any total row outside the selection.
+2. Choose **Data > Sort Range...**. Check **My data has headers** to keep the first selected row in place.
+3. Pick **Sort by** and **Order**, check the data row count, then choose **Sort**. For selections wider than 256 columns, type the column letters.
+
+Try **School Budget**. Select `A2:D6`, check the header box and sort by **D · Remaining** in ascending order. Transport comes first with −40, followed by Meals with 35, Activities with 60 and Learning materials with 120. The total in D7 stays 175. **Undo** restores the original order in one step.
+
+**Sort Ascending** and **Sort Descending** use the first selected column and include every selected row. Exclude the header yourself when using these shortcuts. The 200,000-cell selection limit includes blanks.
+
+Sort compares calculated values. It ignores case in text, just like `VLOOKUP`. Equal values such as `item` and `ITEM` keep their original order in both directions. If the rows are already in order, Sort leaves the save status and Undo history alone.
+
+Only selected cells and their direct formatting move. A formula such as `=B6-C6` becomes `=B3-C3` when its record moves from row 6 to row 3. Fixed row references, inputs outside the sorted area and references to other sheets keep their addresses.
+
+If a sort would break a link between rows or change a value used to order the records, the app leaves the workbook unchanged. Check the [supported references](COMPATIBILITY.md#sorting) and choose a different range or column. If sorting succeeds but the view fails to load, choose **Retry loading sheet**.
+
 ## Data tools and advanced features
 
-- Sort moves values and formats inside the selected range. Empty cells count toward the 200,000-cell limit.
 - Find and Replace searches the active sheet and supports Unicode text in case-insensitive mode. **Replace All** changes every occurrence in matching cells as one undoable edit. The status shows how many cells changed.
 - Filters hide nonmatching rows and are stored in native metadata.
 - Remove Duplicates operates on the selected range.

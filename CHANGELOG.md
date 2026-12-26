@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Data > Sort Range...** lets you choose the column, direction and whether the first selected row contains headers.
 - A progress indicator names slower operations such as opening a workbook, updating cells and exporting a file. A failed sheet load offers a retry button.
 - Clear workbook identity, save state and primary Open/Save controls; selection-aware formatting, direct font size, accessible alignment controls, sheet-tab scrolling and compact-screen zoom controls.
 - Product acceptance criteria, a primary-source comparison of six spreadsheet alternatives, and a dated audit/verification record.
@@ -12,6 +13,8 @@
 
 ### Fixed
 
+- Sort keeps row formulas with their records and compares calculated values. It stops before changing the workbook when it cannot keep the selected records linked correctly.
+- Sort uses the same text order as `VLOOKUP` and preserves the save status when rows are already in order.
 - Ordinary edits, pastes and clears on large sheets can update just the changed cells and calculated results. Bulk edits stay together for Undo.
 - Save waits for queued edits. Switching workbooks waits for an active save, and editing pauses while the selected sheet loads.
 - Saving a workbook skips reading unrelated backup files when rotating its five saved versions.

@@ -9,6 +9,7 @@ The v0.5.0 baseline includes:
 - The v0.4.0 workbook-safety foundation: cross-sheet formulas, stable sheet identities, bounded atomic undo and redo, and serialized crash recovery
 - A virtualized editor covering the engine bounds of 1,000,000 rows and 16,384 columns
 - Bounded cell and range navigation through **Go To**
+- [Sorting by calculated values](USER_GUIDE.md#sort-rows) with column selection, optional headers and formula checks
 - Export preflight for XLSX, CSV, JSON, and PDF
 - A post-startup **Recovery and Backups** panel and configurable recovery timing
 - Private five-version native backup rotation, managed separately from crash recovery
