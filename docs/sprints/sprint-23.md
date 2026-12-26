@@ -19,6 +19,7 @@ Editing a value can now update just that cell and the results that changed. On t
 - **Bulk edits.** Paste and clear update the affected entries without copying the entire grid in the UI. Small clears visit just the selection. Large clears scan the stored cells. A successful batch creates one undo step.
 - **Progress.** A compact indicator names work that lasts over 200 ms. Overlapping operations share the indicator until the last one finishes. Failures clear progress and leave an error message. File pickers have no progress timer.
 - **Overlapping actions.** Review found that replacing a workbook while a save worker was starting could change which workbook it wrote. New and Open now wait for the worker. Save drains queued edits and keeps subsequent changes dirty. Sheet switches pause editing through the initial read, with a retry action on failure. Pivot creation waits for pending inputs.
+- **Renaming sheets.** Double-clicking a tab starts a rename even when the sheet takes time to load. Tabs keep their positions so the second click cannot land on Delete when the active sheet changes. After a rename, the editor reloads the sheet so the formula bar and copied cells use the new name. If that read fails, choose **Retry loading sheet** to resume editing.
 
 The [architecture notes](../ARCHITECTURE.md#incremental-sheet-refresh) describe when a small response is safe. The [compatibility matrix](../COMPATIBILITY_MATRIX.md) lists regression tests for these cases.
 
@@ -49,7 +50,9 @@ The browser used simulated desktop responses. Its timings exclude the real trans
 
 ## Verification
 
-The local `./scripts/verify-local.sh` run passed 636 Rust tests including the LibreOffice round trip, 41 frontend unit tests and 70 Chromium tests. The three opt-in Rust workloads and four browser timing cases also passed separately. Formatting, Clippy, Svelte, TypeScript and the production frontend build passed. The resource check measured 59,800 bytes of compressed JavaScript, 4,237 bytes of compressed CSS and 225,000 bytes of raw assets, all within the existing limits.
+The local `./scripts/verify-local.sh` run passed 636 Rust tests including the LibreOffice round trip, 41 frontend unit tests and 76 Chromium tests. The three opt-in Rust workloads and four browser timing cases passed separately before the rename fixes. Formatting, Clippy, Svelte, TypeScript and the production frontend build passed. The resource check measured 60,049 bytes of compressed JavaScript, 4,244 bytes of compressed CSS and 225,775 bytes of raw assets, all within the existing limits.
+
+Six browser cases cover copying formulas after a rename, retrying a failed reload and double-clicking tabs with fast and slow reads. The Save tests now hold the simulated write open until the overlapping action occurs, so typing speed cannot determine whether the test exercises the overlap.
 
 The regular suite checks changed-cell counts, calculation results, one-step undo, failed reads, delayed writes and progress cleanup. A delayed commit rejection verified that dependent values stay unchanged and Undo gains no entry. Timing workloads run separately to avoid machine-dependent pass thresholds.
 

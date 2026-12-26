@@ -122,7 +122,9 @@
   let sessionGeneration = 0
   let sheetSelectionGeneration = 0
   let sheetSelectionTail: Promise<void> = Promise.resolve()
-  let sheetSelectionInProgress = $state(false)
+  let selectingSheetId: number | null = $state(null)
+  const sheetSelectionInProgress = $derived(selectingSheetId !== null)
+  let sheetSelectionSucceeded = false
   let sheetNeedsRetry = $state(false)
   let saveInProgress: boolean = $state(false)
   let saveCompletion: Promise<void> = Promise.resolve()
@@ -130,6 +132,8 @@
   let gridGeneration = 0
   let replacementInProgress: boolean = $state(false)
   let closeInProgress: boolean = $state(false)
+  const controlsPaused = $derived(sheetSelectionInProgress || replacementInProgress || closeInProgress)
+  const sheetControlsPaused = $derived(controlsPaused || sheetNeedsRetry)
   let autosaveDelay: number = $state(750)
   let recoveryEntries: RecoveryEntry[] = $state([])
   let backupEntries: NativeBackupEntry[] = $state([])
@@ -2055,6 +2059,7 @@
     if (!commitActiveDrafts()) return
     const r = normalizeRange(currentRange)
     if (!allowDenseRange(r, isCut ? 'Cut selection' : 'Copy selection')) return
+    const sourceGrid = gridGeneration
     const sourceStableId = activeSheetStableId
     const sourceGeneration = sessionGeneration
     try {
@@ -2063,7 +2068,7 @@
       setError(error, 'Unable to copy cells')
       return
     }
-    if (sourceStableId !== activeSheetStableId || sourceGeneration !== sessionGeneration) return
+    if (sourceGrid !== gridGeneration || sourceStableId !== activeSheetStableId || sourceGeneration !== sessionGeneration) return
     const size = rangeSize(r)
     const cells: string[][] = []
     for (let row = 0; row < size.rows; row++) {
@@ -2221,7 +2226,8 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (gridChangeInProgress || sheetSelectionInProgress || replacementInProgress || closeInProgress) {
+    if (gridChangeInProgress || controlsPaused) {
+      if (sheetSelectionInProgress && e.key === 'Escape') renamingSheetId = null
       e.preventDefault()
       return
     }
@@ -2506,9 +2512,13 @@
     if (saveInProgress && !(replacementInProgress && allowDuringReplacement)) return Promise.resolve()
     const generation = ++sheetSelectionGeneration
     gridGeneration++
-    sheetSelectionInProgress = true
+    selectingSheetId = id
+    sheetSelectionSucceeded = false
+    renamingSheetId = null
     const selection = sheetSelectionTail.then(() => selectSheetInner(id, generation)).finally(() => {
-      if (generation === sheetSelectionGeneration) sheetSelectionInProgress = false
+      if (generation !== sheetSelectionGeneration) return
+      if (!sheetSelectionSucceeded || replacementInProgress || closeInProgress) renamingSheetId = null
+      selectingSheetId = null
     })
     sheetSelectionTail = selection.catch(() => undefined)
     return selection
@@ -2538,6 +2548,12 @@
     if (generation !== sheetSelectionGeneration) return
     sheetNeedsRetry = !loadedSheet
     selectCell(0, 0)
+    sheetSelectionSucceeded = !sheetNeedsRetry
+  }
+
+  function selectSheetTab(id: number) {
+    if (sheetSelectionInProgress) return
+    void selectSheet(id).catch((error) => setError(error, 'Unable to select sheet'))
   }
 
   const handleAddSheet = gridChange(async () => {
@@ -2586,25 +2602,44 @@
     }
   })
 
-  function startRenameSheet(id: number, currentName: string) {
-    renamingSheetId = id
-    renameValue = currentName
+  function requestSheetRename(sheet: SheetInfo) {
+    if (gridChangeInProgress || replacementInProgress || closeInProgress || saveInProgress) return
+    if (sheetSelectionInProgress) {
+      if (selectingSheetId !== sheet.id) return
+    } else if (!sheetSelectionSucceeded || sheetNeedsRetry || activeSheetId !== sheet.id) return
+    renamingSheetId = sheet.id
+    renameValue = sheet.name
   }
 
-  async function commitRename() {
-    if (renamingSheetId !== null && renameValue.trim()) {
-      try {
-        const result = await runWorkbookTransaction(() => invoke<SheetInfo[]>('rename_sheet', {
-          sheetId: renamingSheetId,
-          name: renameValue.trim(),
-        }))
-        sheets = result
-        markDirty()
+  const renameSheet = gridChange(async (sheetId: number, name: string) => {
+    try {
+      sheets = await runWorkbookTransaction(() => invoke<SheetInfo[]>('rename_sheet', { sheetId, name }))
     } catch (e) {
-        setError(e, 'Failed to rename sheet')
-      }
+      setError(e, 'Failed to rename sheet')
+      return
     }
+    markDirty()
+    // The native rename can rewrite formulas anywhere in the workbook.
+    loadedSheet = null
+    await refreshSheetData()
+    sheetNeedsRetry = !loadedSheet
+    formulaBarValue = sheetNeedsRetry ? '' : getCellValue(selectedRow, selectedCol)
+  })
+
+  function commitRename() {
+    const id = renamingSheetId
+    const name = renameValue.trim()
     renamingSheetId = null
+    if (id !== null && name && name !== sheets.find((sheet) => sheet.id === id)?.name) void renameSheet(id, name)
+  }
+
+  function handleRenameKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter' || e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.key === 'Enter') commitRename()
+      else renamingSheetId = null
+    }
   }
 
   async function handleNewWorkbook(confirmDiscard: boolean = true) {
@@ -4264,7 +4299,7 @@
   </div>
 {/if}
 
-<div class="app" inert={gridChangeInProgress || sheetSelectionInProgress} class:compact={compactControls} class:no-gridlines={!showGridlines}>
+<div class="app" inert={gridChangeInProgress} class:compact={compactControls} class:no-gridlines={!showGridlines}>
   {#if replacementInProgress || closeInProgress}
     <div class="modal-backdrop" role="status" aria-live="assertive" aria-label={closeInProgress ? 'Workbook close in progress' : 'Workbook replacement in progress'}>
       <div class="panel" aria-busy="true">
@@ -4272,7 +4307,7 @@
       </div>
     </div>
   {/if}
-  <header class="workbook-header" inert={replacementInProgress || closeInProgress} aria-hidden={replacementInProgress || closeInProgress}>
+  <header class="workbook-header" inert={controlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
     <div class="brand-lockup">
       <svg class="app-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect width="28" height="28" rx="6" fill="currentColor"/><path d="M7 8.5h14M7 14h14M7 19.5h14M12 8.5v11M18 8.5v11" stroke="white" stroke-width="1.5"/></svg>
       <span class="app-title">900Sheets{isDirty ? ' •' : ''}</span>
@@ -4296,10 +4331,10 @@
   {#if sheetNeedsRetry && !replacementInProgress && !closeInProgress}
     <div class="recovery-warning" role="alert">
       {sheetRefreshError}
-      <button type="button" class="document-btn" onclick={() => selectSheet(activeSheetId)}>Retry loading sheet</button>
+      <button type="button" class="document-btn" disabled={sheetSelectionInProgress} onclick={() => selectSheetTab(activeSheetId)}>Retry loading sheet</button>
     </div>
   {/if}
-  <div class="toolbar" inert={replacementInProgress || closeInProgress || sheetNeedsRetry} aria-hidden={replacementInProgress || closeInProgress}>
+  <div class="toolbar" inert={sheetControlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
     <nav class="menu-bar" aria-label="Application menus">
       {#each MENU_DEFINITIONS as menu}
         <div class="menu-wrapper">
@@ -4350,7 +4385,7 @@
     <div class="recovery-warning" role="alert">{recoveryAutosaveFailureMessage}</div>
   {/if}
 
-  <div class="format-toolbar" inert={replacementInProgress || closeInProgress || sheetNeedsRetry} aria-hidden={replacementInProgress || closeInProgress}>
+  <div class="format-toolbar" inert={sheetControlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
     <div class="ribbon-group" role="group" aria-label="Functions">
       <button type="button" class="fmt-btn fx-btn" onclick={(e) => { e.stopPropagation(); toggleFormulaMenu(e) }} title="Insert function">fx ▾</button>
       <button type="button" class="fmt-btn" onclick={() => openPanel('functions')} title="Function browser">Functions</button>
@@ -4469,6 +4504,7 @@
   {#if formulaMenuOpen}
     <div
       class="dropdown-menu formula-menu"
+      inert={sheetControlsPaused}
       style="left: {formulaMenuX}px; top: {formulaMenuY}px;"
       role="menu"
       tabindex="-1"
@@ -4485,7 +4521,7 @@
   {/if}
 
   {#if showFormulaBar}
-    <div class="formula-bar" inert={replacementInProgress || closeInProgress || sheetNeedsRetry} aria-hidden={replacementInProgress || closeInProgress}>
+    <div class="formula-bar" inert={sheetControlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
       <input
         class="cell-ref go-to-input"
         type="text"
@@ -4511,7 +4547,7 @@
   <p id="grid-keyboard-help" class="sr-only">Use arrow keys to move, Shift plus arrow keys to extend the selection, Enter or F2 to edit, and Ctrl+G or F5 to go to an address.</p>
   <div
     class="grid-container"
-    inert={replacementInProgress || closeInProgress || sheetNeedsRetry}
+    inert={sheetControlsPaused}
     aria-hidden={replacementInProgress || closeInProgress}
     style="--grid-zoom: {zoomPercent / 100};"
     role="grid"
@@ -4625,13 +4661,15 @@
     <div class="sheet-tab-list" role="group" aria-label="Worksheets">
     {#each sheets as sheet}
       <div class="sheet-tab-wrapper">
-        {#if renamingSheetId === sheet.id}
+        {#if renamingSheetId === sheet.id && !sheetSelectionInProgress}
           <input
             type="text"
             class="sheet-rename-input"
+            aria-label="Rename sheet"
+            use:focusInput
             bind:value={renameValue}
             onblur={commitRename}
-            onkeydown={(e) => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') renamingSheetId = null; }}
+            onkeydown={handleRenameKeydown}
           />
         {:else}
           <button
@@ -4640,8 +4678,13 @@
             class:active={activeSheetId === sheet.id}
             aria-pressed={activeSheetId === sheet.id}
             title={`${sheet.name} · Double-click to rename`}
-            onclick={() => selectSheet(sheet.id)}
-            ondblclick={() => startRenameSheet(sheet.id, sheet.name)}
+            disabled={sheetSelectionInProgress && selectingSheetId !== sheet.id}
+            onclick={(e) => {
+              // Return keystrokes to the grid after a pointer selection. Keep keyboard navigation on the tab.
+              if (e.detail > 0) e.currentTarget.blur()
+              if (e.detail < 2) selectSheetTab(sheet.id)
+            }}
+            ondblclick={() => requestSheetRename(sheet)}
           >
             {sheet.name}
           </button>
@@ -4649,6 +4692,7 @@
             <button
               type="button"
               class="sheet-tab-delete"
+              disabled={sheetSelectionInProgress}
               onclick={() => handleDeleteSheet(sheet.id)}
               title="Delete sheet"
             >×</button>
@@ -4657,11 +4701,11 @@
       </div>
     {/each}
     </div>
-    <button type="button" class="sheet-tab-add" onclick={handleAddSheet} title="Add sheet" aria-label="Add sheet">+</button>
+    <button type="button" class="sheet-tab-add" disabled={sheetSelectionInProgress} onclick={handleAddSheet} title="Add sheet" aria-label="Add sheet">+</button>
     <span class="sheet-count">{sheets.length} {sheets.length === 1 ? 'sheet' : 'sheets'}</span>
   </div>
 
-  <div class="status-bar" inert={replacementInProgress || closeInProgress} aria-hidden={replacementInProgress || closeInProgress}>
+  <div class="status-bar" inert={controlsPaused} aria-hidden={replacementInProgress || closeInProgress}>
     <span class="status-sheet-name" title={activeSheetName()}>{activeSheetName()}</span>
     <span class="status-selection">{rangeLabel(currentRange)}</span>
     {#if activeFilterLabel}
@@ -4686,7 +4730,7 @@
   </div>
 
   {#if showFirstRun && !activePanel}
-    <div class="modal-backdrop" role="presentation">
+    <div class="modal-backdrop" inert={sheetSelectionInProgress} role="presentation">
       <div class="panel" role="dialog" aria-modal="true" aria-labelledby="first-run-title" tabindex="-1" bind:this={panelEl} onkeydown={handleFirstRunKeydown}>
         <header class="panel-header">
           <div>
@@ -4717,7 +4761,7 @@
   {/if}
 
   {#if activePanel}
-    <div class="modal-backdrop" role="presentation" onclick={closePanel}>
+    <div class="modal-backdrop" inert={sheetSelectionInProgress} role="presentation" onclick={closePanel}>
       <div
         class="panel"
         role="dialog"

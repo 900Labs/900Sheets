@@ -6,7 +6,7 @@ interface MockOptions {
   discardFailures?: number
   discardFailuresAfter?: number
   populatedCellCount?: number
-  nativeSaveDelayMs?: number
+  gateNativeSave?: boolean
   nativeOpenDelayMs?: number
   dialogOpenResult?: string | null
   sheetDataById?: Record<string, Record<string, string>>
@@ -247,6 +247,21 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
               await new Promise((resolve) => setTimeout(resolve, options.setActiveSheetDelayMs))
             }
             return null
+          case 'rename_sheet': {
+            const sheet = sheets[Number(args.sheetId)]
+            const name = String(args.name)
+            // Model the backend rewrite for the simple unquoted references used in these tests.
+            for (const source of [cells, ...sheetCells.values()]) {
+              for (const cell of source.values()) {
+                if (cell.value.startsWith('=')) {
+                  cell.value = cell.value.replaceAll(`${sheet.name}!`, `${name}!`)
+                  cell.display = cell.value
+                }
+              }
+            }
+            sheet.name = name
+            return cloneJson(sheets)
+          }
           case 'add_generated_sheet': {
             const nextId = sheets.length
             const usedNames = new Set(sheets.map((sheet) => sheet.name.toLowerCase()))
@@ -267,8 +282,10 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
           case 'export_native_file':
             {
               const captured = snapshot((args.metadata as Record<string, unknown>) ?? {})
-              if ((options.nativeSaveDelayMs ?? 0) > 0) {
-                await new Promise((resolve) => setTimeout(resolve, options.nativeSaveDelayMs))
+              if (options.gateNativeSave) {
+                await new Promise<void>((resolve) => {
+                  ;(window as Window & { __FINISH_SAVE__?: () => void }).__FINISH_SAVE__ = resolve
+                })
               }
               savedNative = captured
               recoveryEvents.nativeSaves.push(cloneJson(savedNative.metadata))
@@ -487,14 +504,16 @@ test('first run offers local templates and records completion without an account
 })
 
 test('an edit committed during a slow save remains dirty and recoverable', async ({ page }) => {
-  await installTauriMock(page, { nativeSaveDelayMs: 1_500 })
+  await installTauriMock(page, { gateNativeSave: true })
   await page.goto('/')
   await expect(cell(page, 'A1')).toBeVisible()
   await enterCellText(page, 'A1', 'before save')
 
   await page.keyboard.press('Control+S')
-  await page.waitForTimeout(50)
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__FINISH_SAVE__)).toBe('function')
   await enterCellText(page, 'B1', 'newer edit')
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.commit_workbook_transaction)).toBe(2)
+  await page.evaluate(() => (window as any).__FINISH_SAVE__())
 
   await expect(page.locator('.toolbar-status')).toContainText('newer edits pending')
   await expect(page.locator('.app-title')).toContainText('•')
@@ -630,6 +649,8 @@ test('sheet switching never writes a stale formula bar value into the destinatio
 
   await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
   await expect(cell(page, 'A1')).toHaveText('two')
+  await page.keyboard.press('ArrowRight')
+  await expect(cell(page, 'B1')).toHaveAttribute('aria-selected', 'true')
   await page.getByRole('button', { name: 'Sheet1', exact: true }).click()
   await expect(cell(page, 'A1')).toHaveText('one')
   await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
@@ -1077,7 +1098,7 @@ for (const fails of [false, true]) {
 }
 
 test('slow native save shows progress and clears it after saving', async ({ page }) => {
-  await installTauriMock(page, { nativeSaveDelayMs: 2000 })
+  await installTauriMock(page, { gateNativeSave: true })
   await page.goto('/')
   await expect(cell(page, 'A1')).toBeVisible()
   await enterCellText(page, 'A1', '7')
@@ -1087,6 +1108,7 @@ test('slow native save shows progress and clears it after saving', async ({ page
   await expect(page.getByTitle('Undo (Ctrl+Z)', { exact: true })).toBeDisabled()
   await cell(page, 'A1').click()
   await page.keyboard.press('Control+Z')
+  await page.evaluate(() => (window as any).__FINISH_SAVE__())
   await expect(progress).toHaveCount(0)
   await expect(page.locator('.toolbar-status')).toContainText('Saved')
   expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.undo_workbook_transaction ?? 0)).toBe(0)
@@ -1608,6 +1630,109 @@ async function useClipboardReadback(page: Page) {
       writeText: async (value: string) => { text = value },
       readText: async () => text,
     } })
+  })
+}
+
+test('renaming refreshes the selected formula and copied references after an unrelated edit', async ({ page }) => {
+  await installTauriMock(page, {
+    incrementalBatch: true,
+    initialCells: { '0:0': '=Sheet1!B1', '0:1': '1', '1:1': '2' },
+  })
+  await page.goto('/')
+  const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
+  await expect(formula).toHaveValue('=Sheet1!B1')
+  await useClipboardReadback(page)
+  await page.getByRole('button', { name: 'Sheet1', exact: true }).dblclick({ delay: 80 })
+  const rename = page.locator('.sheet-rename-input')
+  await expect(rename).toBeVisible()
+  await rename.fill('Renamed')
+  await rename.press('Enter')
+  await expect(page.getByRole('button', { name: 'Renamed', exact: true })).toBeVisible()
+  await expect(formula).toHaveValue('=Renamed!B1')
+
+  const reads = await page.evaluate(() => (window as any).__COMMAND_COUNTS__.get_sheet_data)
+  await enterCellText(page, 'D1', '5')
+  await cell(page, 'A1').click()
+  await expect(formula).toHaveValue('=Renamed!B1')
+  await page.keyboard.press('Control+C')
+  await expect(page.locator('.toolbar-status')).toContainText('Copied A1')
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('=Renamed!B1')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.get_sheet_data)).toBe(reads)
+  await cell(page, 'A2').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Pasted 1 cell')
+  await expect(cell(page, 'A2')).toHaveText('=Renamed!B2')
+})
+
+test('a failed read after rename can be retried without losing rewritten formulas', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': '=Sheet1!B1', '0:1': '1' } })
+  await page.goto('/')
+  const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
+  await expect(formula).toHaveValue('=Sheet1!B1')
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    let failNextRead = false
+    runtime.invoke = async (command: string, args: unknown) => {
+      if (command === 'get_sheet_data' && failNextRead) {
+        failNextRead = false
+        throw new Error('injected rename refresh failure')
+      }
+      const result = await invoke(command, args)
+      if (command === 'rename_sheet') failNextRead = true
+      return result
+    }
+  })
+  await page.getByRole('button', { name: 'Sheet1', exact: true }).dblclick({ delay: 80 })
+  const rename = page.locator('.sheet-rename-input')
+  await expect(rename).toBeVisible()
+  await rename.fill('Renamed')
+  await rename.press('Enter')
+  await expect(page.getByRole('button', { name: 'Renamed', exact: true })).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('injected rename refresh failure')
+  await page.keyboard.press('x')
+  await page.keyboard.press('Enter')
+  await page.getByRole('button', { name: 'Retry loading sheet' }).click()
+  await expect(formula).toHaveValue('=Renamed!B1')
+  const counts = await page.evaluate(() => (window as any).__COMMAND_COUNTS__)
+  expect(counts.rename_sheet).toBe(1)
+  expect(counts.batch_set_cells ?? 0).toBe(0)
+})
+
+for (const [sheet, other] of [['Sheet1', 'Sheet2'], ['Sheet2', 'Sheet1']]) {
+  test(`double-click renames ${sheet} during a slow sheet read`, async ({ page }) => {
+    await installTauriMock(page, { sheetDataDelayMsById: { 0: 400, 1: 400 } })
+    await page.goto('/')
+    await expect(page.locator('.toolbar-status')).toContainText('New workbook')
+    await page.getByRole('button', { name: sheet, exact: true }).dblclick({ delay: 80 })
+    const rename = page.getByRole('textbox', { name: 'Rename sheet' })
+    await expect(rename).toBeFocused()
+    await rename.fill('Renamed')
+    await rename.press('Enter')
+    await expect(page.getByRole('button', { name: 'Renamed', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByRole('button', { name: other, exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: sheet, exact: true })).toHaveCount(0)
+    expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.rename_sheet)).toBe(1)
+  })
+}
+
+for (const delay of [0, 400]) {
+  test(`double-click near the right edge of a tab opens rename without deleting it (${delay} ms read)`, async ({ page }) => {
+    await installTauriMock(page, { sheetDataDelayMsById: { 1: delay } })
+    await page.goto('/')
+    await expect(page.locator('.toolbar-status')).toContainText('New workbook')
+    const tab = page.getByRole('button', { name: 'Sheet2', exact: true })
+    const box = await tab.boundingBox()
+    if (!box) throw new Error('Second tab is missing')
+    await page.mouse.dblclick(box.x + box.width - 7, box.y + box.height / 2, { delay: 80 })
+    const rename = page.getByRole('textbox', { name: 'Rename sheet' })
+    await expect(rename).toBeFocused()
+    await expect(rename).toHaveValue('Sheet2')
+    await rename.press('Escape')
+    await expect(tab).toHaveAttribute('aria-pressed', 'true')
+    const counts = await page.evaluate(() => (window as any).__COMMAND_COUNTS__)
+    expect(counts.delete_sheet ?? 0).toBe(0)
+    expect(counts.rename_sheet ?? 0).toBe(0)
   })
 }
 

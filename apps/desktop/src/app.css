@@ -912,6 +912,7 @@ body {
   font-size: 12px;
   cursor: pointer;
   font-family: inherit;
+  font-weight: 600;
   white-space: nowrap;
   max-width: 200px;
   overflow: hidden;
@@ -926,13 +927,13 @@ body {
   background: var(--accent-bg);
   color: var(--accent);
   border-color: var(--accent-border);
-  font-weight: 600;
 }
 
 .sheet-tab-wrapper {
-  display: flex;
+  /* Selecting a tab must never move Delete under the second click of a rename. */
+  display: grid;
+  grid-template-columns: auto 22px;
   align-items: center;
-  gap: 0;
   flex-shrink: 0;
 }
 

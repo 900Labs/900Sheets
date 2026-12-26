@@ -47,6 +47,8 @@ An input with no readers needs no recalculation. For edits with readers, the opt
 
 The UI applies a result only after commit against a loaded sheet in the same workbook session. Full reads and incremental responses share a queue. Newer pending edits remain visible over older results. A failed refresh invalidates the baseline, so the next update requires a full read. A failed initial load leaves cells read-only until a successful retry. Paste and clear update just the affected entries while pending, with one backend transaction per batch.
 
+Renaming a sheet rewrites qualified formula references throughout the workbook, including references on the renamed sheet itself. An unrelated value edit can return only the changed value. The editor therefore reloads the active sheet and updates the formula bar after the rename commits, before accepting edits or copies. If the read fails, the user can retry it without repeating the rename.
+
 Longer native commands run on Tauri workers. The UI shows an operation label after 200 ms of continuous work and clears it when the last operation finishes. Sheet changes and file exports hold the grid steady while they run. The native Save path allows later edits and keeps them dirty. Workbook replacement waits for the save worker and its cleanup.
 
 ## Candidate transactions

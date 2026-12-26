@@ -385,11 +385,19 @@ mod tests {
         workbook.rename_sheet(0, "Data").unwrap();
         let report = workbook.add_sheet("Report").unwrap();
         workbook
+            .sheet_mut(0)
+            .unwrap()
+            .set_cell_value(0, 0, "=Data!B1".into());
+        workbook
             .sheet_mut(report)
             .unwrap()
             .set_cell_value(0, 0, "=SUM(Data!A1:A2)".into());
 
         workbook.rename_sheet(0, "Annual Budget").unwrap();
+        assert_eq!(
+            workbook.sheet(0).unwrap().cell_value(0, 0),
+            Some("='Annual Budget'!B1".into())
+        );
         assert_eq!(
             workbook.sheet(report).unwrap().cell_value(0, 0),
             Some("=SUM('Annual Budget'!A1:A2)".into())
