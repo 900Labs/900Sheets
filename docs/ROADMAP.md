@@ -37,7 +37,7 @@ The [competitor comparison](COMPETITOR_RESEARCH.md) and [acceptance criteria](PR
 1. Preserve work and calculation correctness: recovery, atomic clipboard actions, supported structural edits and bounded formula evaluation.
 2. Make existing tools usable: visible workbook/save state, selection-aware formatting, practical menus and small-screen access without runtime dependencies.
 3. Prove the mission: packaged offline installation/use, physical 4 GiB older-computer measurements, and a declared Linux package/CPU baseline.
-4. Deepen everyday editing: reference-aware cut across formula workbooks and sheets; metadata-aware row/column edits; incremental sheet projection and long-operation progress/cancellation.
+4. Extend [same-sheet moves](USER_GUIDE.md#move-cells-with-cut-and-paste) to moves between sheets, preserve feature metadata during row and column edits, and add cancellation for long operations.
 5. Expand compatibility and accessibility using exact fixtures and observed target applications. Complete localization and native screen-reader checks remain explicit work.
 
 ## Next priorities

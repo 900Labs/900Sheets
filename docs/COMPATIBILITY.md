@@ -64,7 +64,13 @@ User mutations run against a candidate workbook and commit only after dependency
 
 Opening a native workbook, XLSX, or JSON starts a new workbook session and clears history. Export operations do not change history.
 
-Copying within 900Sheets rebases supported direct A1 formula references, including absolute/mixed references and quoted sheet names, while retaining string literals. Unsupported external, structured, or whole-row/whole-column reference forms are rejected when translation is required. A cut leaves its source intact until a successful same-sheet paste commits. Cut is rejected across sheets/sessions, after source changes, outside the grid, or when the workbook contains formulas whose move dependencies cannot yet be preserved. Use Copy for those cases. Clipboard data transfers cell values/formulas; it is not complete feature-object relocation.
+Copying within 900Sheets rebases supported direct A1 formula references, including absolute/mixed references and quoted sheet names, while retaining string literals. Unsupported external, structured, or whole-row/whole-column reference forms are rejected when translation is required.
+
+**Cut and Paste** moves typed cell contents within one sheet. Direct references in the workbook follow the moved cells, including references in the moved formulas themselves. Relative, mixed and absolute references keep their `$` markers. A range follows when the entire referenced rectangle moves. Formulas retain references to stationary cells. Formats, validation rules, comments, named ranges, chart sources and other position-based features stay at their existing coordinates.
+
+A surviving formula that uses `INDIRECT`, `OFFSET`, an external workbook reference or syntax the formula parser cannot resolve can block a move anywhere in the workbook. Moving only part of a referenced range also stops the move. Copying is an alternative when the original cells should stay in place. See the [worked example](USER_GUIDE.md#move-cells-with-cut-and-paste).
+
+Moves require the original sheet and workbook session, an unchanged source, a destination that fits and permission to edit every affected cell, including rewritten formulas on other sheets. The 200,000-coordinate move limit counts the union of the source and destination, including blanks, plus rewritten formulas outside that area. Rejection leaves the original cells and history intact.
 
 Row/column structural edits are rejected before mutation when the target sheet has comments or cell lock overrides, or when active-sheet validation, conditional formatting, named ranges, imported tables/charts, chart previews, frozen panes or filters cannot be safely shifted. Those features are retained, and a rejected edit leaves cells, metadata, and undo history unchanged. Supported simple-sheet structural edits commit active entry drafts before moving coordinates. Metadata-aware structural editing remains follow-up work.
 

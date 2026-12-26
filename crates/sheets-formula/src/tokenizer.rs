@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::error::FormulaError;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,15 +82,23 @@ impl Tokenizer {
 
     pub fn tokenize(&mut self) -> Result<Vec<Token>, FormulaError> {
         let mut tokens = Vec::new();
-        while self.pos < self.input.len() {
-            self.skip_whitespace();
-            if self.pos >= self.input.len() {
-                break;
-            }
-            let token = self.next_token()?;
+        while let Some((_, token)) = self.next_spanned_token()? {
             tokens.push(token);
         }
         Ok(tokens)
+    }
+
+    /// Return the next token and its character offsets, excluding surrounding whitespace.
+    pub(crate) fn next_spanned_token(
+        &mut self,
+    ) -> Result<Option<(Range<usize>, Token)>, FormulaError> {
+        self.skip_whitespace();
+        let start = self.pos;
+        if start >= self.input.len() {
+            return Ok(None);
+        }
+        let token = self.next_token()?;
+        Ok(Some((start..self.pos, token)))
     }
 
     fn skip_whitespace(&mut self) {
@@ -347,6 +357,11 @@ impl Tokenizer {
     }
 
     fn read_quoted_sheet_reference(&mut self) -> Result<Token, FormulaError> {
+        let sheet = self.read_quoted_sheet_name()?;
+        self.read_qualified_reference(sheet)
+    }
+
+    fn read_quoted_sheet_name(&mut self) -> Result<String, FormulaError> {
         let start = self.pos;
         self.advance();
         loop {
@@ -370,7 +385,7 @@ impl Tokenizer {
         }
         let sheet: String = self.input[start..self.pos].iter().collect();
         self.advance();
-        self.read_qualified_reference(sheet)
+        Ok(sheet)
     }
 
     fn read_qualified_reference(&mut self, sheet: String) -> Result<Token, FormulaError> {
@@ -406,15 +421,14 @@ impl Tokenizer {
         }
         self.advance();
         let second = if self.peek() == Some('\'') {
-            let token = self.read_quoted_sheet_reference()?;
-            match token {
-                Token::CellRef(reference) => reference,
-                _ => {
-                    return Err(FormulaError::ParseError(
-                        "Invalid range end reference".into(),
-                    ))
-                }
+            let sheet = self.read_quoted_sheet_name()?;
+            let cell = self.read_cell_component()?;
+            if self.peek() == Some(':') {
+                return Err(FormulaError::ParseError(
+                    "Invalid range end reference".into(),
+                ));
             }
+            format!("{sheet}!{cell}")
         } else {
             let start = self.pos;
             while self.pos < self.input.len() {

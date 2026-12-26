@@ -3,6 +3,7 @@ pub mod dependency;
 pub mod error;
 pub mod evaluator;
 pub mod functions;
+pub mod moves;
 pub mod parser;
 pub mod tokenizer;
 

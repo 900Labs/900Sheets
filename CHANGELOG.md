@@ -32,7 +32,8 @@
 - Sort rejects selections above 200,000 cells before allocating space or changing the workbook.
 - Startup recovery cancellation retains snapshots for later inspection and restore.
 - Successful workbook replacement clears stale Undo/Redo availability in the editor.
-- Cut retains source values until a successful atomic paste; copied formulas rebase supported relative/absolute references. Unsupported move dependencies and structural metadata changes are rejected before losing work.
+- Cut and Paste now works within a sheet in formula workbooks. Direct references and complete ranges follow moved cells, including references from other sheets. Undo restores the entire move in one step.
+- Cut keeps source values until Paste succeeds and detects changes to the source. Copied formulas still adjust supported relative references.
 - Active entry drafts commit before structural edits and sheet deletion.
 - Dependency cycle traversal and desktop formula evaluation avoid repeated exponential work; parser and calculation budgets bound unsafe inputs.
 - Text allocation, concatenation, numeric loops and integer arithmetic have explicit resource/overflow checks; `PERMUTATIONA` and its legacy `PERMUTA` alias now calculate permutations with repetition correctly.
@@ -43,7 +44,7 @@
 ### Known remaining gates
 
 - Physical older-computer performance, clean offline Windows installation, Linux distribution packaging, and native screen-reader verification remain unverified. See [product criteria](docs/PRODUCT_CRITERIA.md).
-- Cut in formula-containing workbooks and structural edits with coordinate-bound feature metadata remain explicitly limited pending reference/metadata-aware move support.
+- Cut remains limited to one sheet. Partial ranges, dynamic references and unsupported formula syntax can prevent a move. Position-based features stay in place. See the [clipboard limits](docs/COMPATIBILITY.md).
 - Upstream Tauri Linux dependency maintenance advisories are tracked in the audit; no unsupported major dependency override is applied.
 
 ## v0.5.0
