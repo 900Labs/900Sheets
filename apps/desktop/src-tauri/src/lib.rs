@@ -1,3 +1,4 @@
+mod duplicates;
 mod export_preflight;
 mod import_file;
 
@@ -4684,6 +4685,8 @@ pub fn run() {
             set_cell_format,
             get_cell_format,
             sort_data,
+            duplicates::preview_duplicates,
+            duplicates::remove_duplicates,
             find_in_sheet_cmd,
             replace_in_sheet_cmd,
             create_pivot,
@@ -4732,6 +4735,9 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    use super::duplicates::{preview_duplicates_inner, remove_duplicates_inner, DuplicateRange};
+
+    mod duplicates;
     mod moves;
     mod sort;
     mod workloads;
