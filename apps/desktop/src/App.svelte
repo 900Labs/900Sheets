@@ -70,7 +70,7 @@
   let formulaBarValue: string = $state('')
   let formulaBarDraftDirty: boolean = $state(false)
   let isSelecting: boolean = $state(false)
-  let clipboard: (ClipboardData & { sheetStableId: string; sessionGeneration: number; text: string }) | null = null
+  let clipboard: (ClipboardData & { sheetStableId: string; sessionGeneration: number; text: string; stale?: boolean }) | null = null
   let renamingSheetId: number | null = $state(null)
   let renameValue: string = $state('')
   let canUndo: boolean = $state(false)
@@ -130,6 +130,7 @@
   let saveCompletion: Promise<void> = Promise.resolve()
   let gridChangeInProgress = $state(false)
   let gridGeneration = 0
+  let clipboardActionGeneration = 0
   let replacementInProgress: boolean = $state(false)
   let closeInProgress: boolean = $state(false)
   const controlsPaused = $derived(sheetSelectionInProgress || replacementInProgress || closeInProgress)
@@ -1247,7 +1248,6 @@
     changes: CellValueChange[],
     context: string,
     delivery: 'queued' | 'awaited',
-    moveSource?: { cells: CellValueChange[]; stableSheetId: string },
   ): Promise<boolean> {
     const sheet = currentSheetContext()
     const pending = new Map<string, PendingCellChange>()
@@ -1284,11 +1284,10 @@
         try {
           const { sheetId } = sheet
           const data = await runWorkbookTransaction(() =>
-            moveSource
-              ? invoke<null>('move_cells', { sheetId, source: moveSource.cells, sourceStableSheetId: moveSource.stableSheetId, changes })
-              : invoke<CellData[] | null>('batch_set_cells', { sheetId, sheetStableId: sheet.stableId, changes })
+            invoke<CellData[] | null>('batch_set_cells', { sheetId, sheetStableId: sheet.stableId, changes })
           )
           committed = true
+          invalidateCut(sheet.stableId, changes)
           let needsFullRefresh = false
           await queueSheetDataUpdate(async () => {
             if (!isCurrentSheet(sheet)) {
@@ -1310,7 +1309,7 @@
           retirePendingChanges(!committed)
           if (isCurrentSheet(sheet)) setError(error, context)
           await refreshSheetData(sheet)
-          // A paste or move reports failure directly to its caller. The
+          // An awaited paste reports failure directly to its caller. The
           // failure marker stops an overlapping save without consuming a retry.
           if (delivery === 'queued') throw error
         } finally {
@@ -1328,22 +1327,14 @@
     changes: CellValueChange[],
     context: string,
     successMessage?: string,
-    moveSource?: { cells: CellValueChange[]; stableSheetId: string },
   ): Promise<boolean> {
-    // All callers except moves supply unique coordinates. For a move, destination writes
-    // replace overlapping source clears before checking whether a cell value changed.
-    if (moveSource) {
-      const byKey = new Map<string, CellValueChange>()
-      for (const change of changes) byKey.set(cellKey(change.row, change.col), change)
-      changes = Array.from(byKey.values())
-    }
     const backendChanges = changes.filter(({ row, col, value }) => {
       if (row < 0 || row >= ROWS || col < 0 || col >= COLS) return false
       const key = cellKey(row, col)
       return pendingCellChanges.has(key) || (cellContents[key] ?? '') !== value
     })
     const sheet = currentSheetContext()
-    const changed = backendChanges.length === 0 || await enqueueCellValueChanges(backendChanges, context, 'awaited', moveSource)
+    const changed = backendChanges.length === 0 || await enqueueCellValueChanges(backendChanges, context, 'awaited')
     if (changed && successMessage && isCurrentSheet(sheet) && loadedSheet && isCurrentSheet(loadedSheet)) setStatus(successMessage)
     return changed
   }
@@ -1567,6 +1558,7 @@
         },
         ascending,
       }))
+      invalidateCut(activeSheetStableId)
       await refreshSheetData()
       markDirty()
       setStatus(`Sorted ${ascending ? 'ascending' : 'descending'}`)
@@ -2026,6 +2018,7 @@
       saveActiveSheetFeatureState()
       const previousStableId = activeSheetStableId
       const result = await invoke<TransactionRestoreResult>('undo_workbook_transaction')
+      invalidateCut()
       restoreNativeMetadata(result.metadata)
       sheets = result.sheets
       activeSheetStableId = ''
@@ -2043,6 +2036,7 @@
       saveActiveSheetFeatureState()
       const previousStableId = activeSheetStableId
       const result = await invoke<TransactionRestoreResult>('redo_workbook_transaction')
+      invalidateCut()
       restoreNativeMetadata(result.metadata)
       sheets = result.sheets
       activeSheetStableId = ''
@@ -2055,10 +2049,22 @@
     }
   })
 
+  // An equal value may occupy the old address after a row edit, sort or undo.
+  // Keep the marker so Paste cannot fall back to treating the same TSV as a copy.
+  function invalidateCut(stableId?: string, edits?: { row: number; col: number }[]) {
+    const cut = clipboard
+    if (!cut?.isCut || (stableId !== undefined && cut.sheetStableId !== stableId)) return
+    if (!edits || edits.some(({ row, col }) => rangeContains(cut.range, row, col))) {
+      cut.stale = true
+    }
+  }
+
   async function copySelection(isCut: boolean = false) {
     if (!commitActiveDrafts()) return
     const r = normalizeRange(currentRange)
     if (!allowDenseRange(r, isCut ? 'Cut selection' : 'Copy selection')) return
+    // Supersede any pending paste before waiting for this Copy or Cut to finish.
+    clipboardActionGeneration++
     const sourceGrid = gridGeneration
     const sourceStableId = activeSheetStableId
     const sourceGeneration = sessionGeneration
@@ -2084,43 +2090,99 @@
     setStatus(isCut ? 'Cut ready. Source cells stay in place until a successful paste in this sheet.' : `Copied ${rangeLabel(r)}`)
   }
 
+  const moveCutCells = gridChange(async (cells: string[][], destination: CellRange, source: NonNullable<typeof clipboard>) => {
+    const sheet = currentSheetContext()
+    const sourceCells: CellValueChange[] = []
+    let submitted = false
+    let committed = false
+    try {
+      if (source.sheetStableId !== sheet.stableId || source.sessionGeneration !== sheet.session) {
+        throw new Error('Cut can move cells only within the original sheet and workbook. Use Copy to transfer cells between sheets.')
+      }
+      if (source.stale) {
+        throw new Error('The cut source changed. Cut the selection again before pasting.')
+      }
+      if (!loadedSheet || !isCurrentSheet(loadedSheet)) {
+        throw new Error('Sheet data is unavailable. Reselect the sheet to retry.')
+      }
+      const r = normalizeRange(destination)
+      const size = rangeSize(source.range)
+      const sameLocation = r.startRow === source.range.startRow && r.startCol === source.range.startCol
+      for (let row = 0; row < cells.length; row++) {
+        for (let col = 0; col < cells[row].length; col++) {
+          const sourceRow = source.range.startRow + row
+          const sourceCol = source.range.startCol + col
+          const targetRow = r.startRow + row
+          const targetCol = r.startCol + col
+          if (targetRow < 0 || targetRow >= ROWS || targetCol < 0 || targetCol >= COLS) {
+            throw new Error('The complete paste must fit inside the sheet. Choose an earlier destination cell.')
+          }
+          if (getCellValue(sourceRow, sourceCol) !== cells[row][col]) {
+            throw new Error('The cut source changed. Cut the selection again before pasting; source cells have been kept.')
+          }
+          sourceCells.push({ row: sourceRow, col: sourceCol, value: cells[row][col] })
+          if (!sameLocation && validationRules.length > 0) {
+            const destinationError = validationMessageForValue(targetRow, targetCol, cells[row][col])
+            if (destinationError) throw new Error(destinationError)
+            const sourceIsOverwritten = sourceRow >= r.startRow && sourceRow < r.startRow + size.rows
+              && sourceCol >= r.startCol && sourceCol < r.startCol + size.cols
+            if (!sourceIsOverwritten) {
+              const sourceError = validationMessageForValue(sourceRow, sourceCol, '')
+              if (sourceError) throw new Error(sourceError)
+            }
+          }
+        }
+      }
+      if (sameLocation) {
+        setStatus('Cut destination is unchanged')
+        return
+      }
+      submitted = true
+      await runWorkbookTransaction(() => invoke<null>('move_cells', {
+        sheetId: sheet.sheetId,
+        sourceStableSheetId: source.sheetStableId,
+        source: sourceCells,
+        destinationRow: r.startRow,
+        destinationCol: r.startCol,
+      }))
+      committed = true
+      markDirty()
+      if (clipboard === source) clipboard = null
+    } catch (error) {
+      setError(error, 'Paste unavailable. No cells changed')
+    }
+    // A native rejection can mean a source edit was missing from the projection.
+    // Read only after commit or abort, when the live state is authoritative.
+    if (!submitted) return
+    loadedSheet = null
+    await refreshSheetData(sheet)
+    sheetNeedsRetry = !loadedSheet
+    formulaBarValue = sheetNeedsRetry ? '' : getCellValue(selectedRow, selectedCol)
+    formulaBarDraftDirty = false
+    if (!committed) return
+    if (sheetNeedsRetry) {
+      errorMessage = ''
+      sheetRefreshError = `Cells moved. ${sheetRefreshError}`
+    } else {
+      setStatus(`Moved ${sourceCells.length} cell${sourceCells.length === 1 ? '' : 's'}`)
+    }
+  })
+
   async function pasteCells(cells: string[][], destination: CellRange, source: typeof clipboard = null) {
     const clipboardArea = cells.reduce((total, row) => total + row.length, 0)
     if (clipboardArea > MAX_DENSE_SELECTION_CELLS) {
       setError(`Paste is limited to ${MAX_DENSE_SELECTION_CELLS.toLocaleString()} cells at a time.`, 'Paste unavailable')
       return
     }
+    if (source?.isCut) {
+      await moveCutCells(cells, destination, source)
+      return
+    }
     const r = normalizeRange(destination)
-    const destinationGrid = gridGeneration
-    const destinationStableId = activeSheetStableId
-    const destinationGeneration = sessionGeneration
     const changes: CellValueChange[] = []
-    const cutCells: CellValueChange[] = []
     const rowDelta = source ? r.startRow - source.range.startRow : 0
     const colDelta = source ? r.startCol - source.range.startCol : 0
     try {
-      if (source?.isCut) {
-        if (source.sheetStableId !== destinationStableId || source.sessionGeneration !== destinationGeneration) {
-          throw new Error('Cut can move cells only within the original sheet and workbook. Use Copy to transfer cells between sheets.')
-        }
-        if (await invoke<boolean>('workbook_has_formulas')) {
-          throw new Error('Cut cannot preserve formula dependencies yet. This workbook contains formulas; use Copy instead. Source cells have been kept.')
-        }
-        if (destinationGrid !== gridGeneration || destinationStableId !== activeSheetStableId || destinationGeneration !== sessionGeneration) return
-        for (let row = 0; row < cells.length; row++) {
-          for (let col = 0; col < cells[row].length; col++) {
-            const sourceRow = source.range.startRow + row
-            const sourceCol = source.range.startCol + col
-            if (getCellValue(sourceRow, sourceCol) !== cells[row][col]) {
-              throw new Error('The cut source changed. Cut the selection again before pasting; source cells have been kept.')
-            }
-            const validationError = validationMessageForValue(sourceRow, sourceCol, '')
-            if (validationError) throw new Error(validationError)
-            cutCells.push({ row: sourceRow, col: sourceCol, value: cells[row][col] })
-            changes.push({ row: sourceRow, col: sourceCol, value: '' })
-          }
-        }
-      }
       const hasValidation = validationRules.length > 0
       for (let row = 0; row < cells.length; row++) {
         for (let col = 0; col < cells[row].length; col++) {
@@ -2129,44 +2191,57 @@
           if (targetRow >= ROWS || targetCol >= COLS) {
             throw new Error('The complete paste must fit inside the sheet. Choose an earlier destination cell.')
           }
-          const newValue = source && !source.isCut
-            ? rebaseCopiedFormula(cells[row][col], rowDelta, colDelta)
-            : cells[row][col]
+          const newValue = source ? rebaseCopiedFormula(cells[row][col], rowDelta, colDelta) : cells[row][col]
           if (hasValidation) {
             const validationError = validationMessageForValue(targetRow, targetCol, newValue)
             if (validationError) throw new Error(validationError)
           }
-          // Destination writes follow source clears so overlapping moves are safe.
           changes.push({ row: targetRow, col: targetCol, value: newValue })
         }
       }
-      const moveSource = source?.isCut
-        ? { cells: cutCells, stableSheetId: source.sheetStableId }
-        : undefined
-      const pasted = await applyCellValueChanges(changes, 'Unable to paste cells', `${source?.isCut ? 'Moved' : 'Pasted'} ${clipboardArea} cell${clipboardArea === 1 ? '' : 's'}`, moveSource)
-      if (pasted && source?.isCut && clipboard === source) clipboard = null
+      await applyCellValueChanges(changes, 'Unable to paste cells', `Pasted ${clipboardArea} cell${clipboardArea === 1 ? '' : 's'}`)
     } catch (error) {
       setError(error, 'Paste unavailable; no cells changed')
     }
   }
 
   async function pasteFromSystemClipboard() {
-    if (!commitActiveDrafts()) return
+    if (gridChangeInProgress || sheetControlsPaused || !commitActiveDrafts()) return
+    const action = ++clipboardActionGeneration
+    const sheet = currentSheetContext()
     const destinationGrid = gridGeneration
+    const destinationMutation = mutationGeneration
     const destination = normalizeRange(currentRange)
-    const destinationStableId = activeSheetStableId
-    const destinationGeneration = sessionGeneration
+    const isCurrentPaste = () => action === clipboardActionGeneration
+      && destinationGrid === gridGeneration && isCurrentSheet(sheet)
+      && !gridChangeInProgress && !sheetControlsPaused
+
+    function canApplyPaste() {
+      if (!isCurrentPaste()) return false
+      // The grid remains editable during a system clipboard read. Never commit
+      // a newer draft or overwrite an edit that arrived while we were waiting.
+      if (destinationMutation !== mutationGeneration || editingCell !== null || formulaBarDraftDirty) {
+        if (!errorMessage) setStatus('Paste canceled after a newer edit. Paste again to retry.')
+        return false
+      }
+      return true
+    }
+
     try {
       await flushPendingMutations()
+      if (!canApplyPaste()) return
+      const source = clipboard
       let text: string | null = null
       try {
         text = await navigator.clipboard.readText()
       } catch {
         // Desktop WebViews may deny system clipboard access; retain local copy semantics.
       }
-      if (destinationGrid !== gridGeneration || destinationStableId !== activeSheetStableId || destinationGeneration !== sessionGeneration) return
-      if (clipboard && (text === null || text === clipboard.text)) {
-        await pasteCells(clipboard.cells, destination, clipboard)
+      if (source !== clipboard || !canApplyPaste()) return
+      // Some system clipboards return CRLF for the newlines in our TSV.
+      if (source && (text === null || text === source.text
+        || text.replace(/\r\n/g, '\n') === source.text.replace(/\r\n/g, '\n'))) {
+        await pasteCells(source.cells, destination, source)
         return
       }
       if (!text) return
@@ -2174,7 +2249,7 @@
       if (rows[rows.length - 1] === '') rows.pop()
       await pasteCells(rows.map((row) => row.split('\t')), destination)
     } catch (error) {
-      setError(error, 'Unable to paste cells')
+      if (isCurrentPaste()) setError(error, 'Unable to paste cells')
     }
   }
 
@@ -2741,6 +2816,7 @@
         delimiter,
         sheetId,
       }))
+      invalidateCut(stableId)
       await loadSheetList(result, sheetId)
       markDirty()
       setStatus(`Imported ${filename(path)}`)
@@ -3184,6 +3260,7 @@
         matchCase,
       }))
       if (count > 0) {
+        invalidateCut(activeSheetStableId)
         await refreshSheetData()
         markDirty()
       }
@@ -3465,11 +3542,12 @@
       }
     }
 
-    await applyCellValueChanges(
+    const changed = await applyCellValueChanges(
       changes,
       'Remove duplicates failed',
       `Removed ${duplicateCount} duplicate row${duplicateCount === 1 ? '' : 's'} from ${rangeLabel(r)}`,
     )
+    if (changed) invalidateCut(stableId)
   }
 
   function nextNamedRangeName(): string {
@@ -3583,6 +3661,7 @@
         assertStructuralMetadataSupported()
         await invoke('edit_sheet_structure', { sheetId, operation: 'insert_row', index: rowIndex })
       })
+      invalidateCut(activeSheetStableId)
       closeCommentPanelForContextChange()
       await refreshSheetData()
       markDirty()
@@ -3602,6 +3681,7 @@
         assertStructuralMetadataSupported()
         await invoke('edit_sheet_structure', { sheetId, operation: 'delete_row', index: rowIndex })
       })
+      invalidateCut(activeSheetStableId)
       closeCommentPanelForContextChange()
       await refreshSheetData()
       markDirty()
@@ -3621,6 +3701,7 @@
         assertStructuralMetadataSupported()
         await invoke('edit_sheet_structure', { sheetId, operation: 'insert_column', index: colIndex })
       })
+      invalidateCut(activeSheetStableId)
       closeCommentPanelForContextChange()
       await refreshSheetData()
       markDirty()
@@ -3640,6 +3721,7 @@
         assertStructuralMetadataSupported()
         await invoke('edit_sheet_structure', { sheetId, operation: 'delete_column', index: colIndex })
       })
+      invalidateCut(activeSheetStableId)
       closeCommentPanelForContextChange()
       await refreshSheetData()
       markDirty()
@@ -4045,7 +4127,7 @@
     }
   }
 
-  async function runGoalSeek() {
+  const runGoalSeek = gridChange(async () => {
     const target = parseCellAddress(goalSeekTargetCell)
     const input = parseCellAddress(goalSeekInputCell)
     const targetValue = Number(goalSeekTargetValue)
@@ -4054,7 +4136,6 @@
       return
     }
     try {
-      await flushPendingMutations()
       goalSeekResult = await invoke<GoalSeekResult>('goal_seek_cmd', {
         sheetId: activeSheetId,
         config: {
@@ -4075,6 +4156,7 @@
           col: input.col,
           value: newValue,
         }))
+        invalidateCut(activeSheetStableId, [input])
         await refreshSheetData()
         markDirty()
         selectCell(input.row, input.col)
@@ -4083,7 +4165,7 @@
     } catch (e) {
       setError(e, 'Goal seek failed')
     }
-  }
+  })
 
   async function executeMenuAction(action: MenuAction) {
     if (replacementInProgress || closeInProgress) {

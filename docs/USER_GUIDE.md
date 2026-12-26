@@ -29,6 +29,20 @@ Useful shortcuts:
 | Edit active cell | F2 |
 | Clear selected cells | Delete or Backspace |
 
+## Move cells with Cut and Paste
+
+Select the cells, choose **Cut**, select the top-left destination on the same sheet and choose **Paste**. The original cells stay in place until the move succeeds. The destination contents are replaced, including where the selection contains blanks. One **Undo** restores the original cells and formulas.
+
+If you move A1 to B1, a total such as `=$A$1+C1` becomes `=$B$1+C1`. Formulas on other sheets can follow the move too. If you move the total itself and leave its inputs in place, it still uses the original inputs. Use **Copy** when you want relative references to shift with the formula.
+
+In the School Budget template, moving all of B3:B6 to E3:E6 updates the total to `=SUM(E3:E6)`. Moving only B4 would split the total's range, so Paste stops and keeps the original cells. Select the whole range or use **Copy**. Formatting, comments and validation rules stay at their original addresses.
+
+If you edit the source, change the row or column layout, sort, undo or redo before pasting, select the cells and cut again.
+
+If you start another **Copy**, **Cut** or **Paste** while the app is reading the clipboard, the earlier paste stops. A new edit also cancels a pending paste and keeps your typing intact. To retry, finish the edit, select the destination and choose **Paste** again.
+
+If the app says the cells moved but the sheet failed to refresh, choose **Retry loading sheet**. You only need to reload the view.
+
 ## Formulas
 
 Enter formulas in a cell or in the formula bar. Examples:

@@ -22,6 +22,8 @@ interface MockOptions {
   batchFailures?: number
   gateFirstBatch?: boolean
   gateEveryBatch?: boolean
+  moveRewrites?: Array<{ row: number; col: number; value: string }>
+  moveError?: string
 }
 
 async function installTauriMock(page: Page, options: MockOptions = {}) {
@@ -60,6 +62,8 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
     for (const [key, value] of Object.entries(options.initialCells ?? {})) {
       cells.set(key, { value, display: value })
     }
+    const moveCalls: Array<Record<string, unknown>> = []
+    ;(window as Window & { __MOVE_CALLS__?: typeof moveCalls }).__MOVE_CALLS__ = moveCalls
     const calls: Record<string, number> = {}
     ;(window as Window & { __COMMAND_COUNTS__?: typeof calls }).__COMMAND_COUNTS__ = calls
     const sheets = structuredClone(initialSheets)
@@ -335,12 +339,35 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
             source.set(keyFor(args.row, args.col), { value, display: value })
             return null
           }
-          case 'move_cells':
+          case 'move_cells': {
+            moveCalls.push(cloneJson(args))
+            if (args.sourceStableSheetId !== sheets[Number(args.sheetId)]?.stable_id) {
+              throw new Error('The cut source sheet has changed')
+            }
+            const sheet = sheetCells.get(String(args.sheetId ?? 0)) ?? cells
+            const source = args.source as Array<{ row: number; col: number; value: string }>
+            if (source.some((cell) => (sheet.get(keyFor(cell.row, cell.col))?.value ?? '') !== cell.value)) {
+              throw new Error('The cut source changed; source cells have been kept')
+            }
+            if (options.moveError) throw new Error(options.moveError)
+            const { row: minRow, col: minCol } = source[0]
+            for (const cell of source) sheet.delete(keyFor(cell.row, cell.col))
+            for (const cell of source) {
+              const key = keyFor(Number(args.destinationRow) + cell.row - minRow, Number(args.destinationCol) + cell.col - minCol)
+              if (cell.value) sheet.set(key, { value: cell.value, display: cell.value })
+              else sheet.delete(key)
+            }
+            // These are explicit native results for individual tests, not a formula engine.
+            for (const rewrite of options.moveRewrites ?? []) {
+              sheet.set(keyFor(rewrite.row, rewrite.col), { value: rewrite.value, display: rewrite.value })
+            }
+            return null
+          }
           case 'batch_set_cells': {
-            if (cmd === 'batch_set_cells' && args.sheetStableId !== sheets[Number(args.sheetId)]?.stable_id) {
+            if (args.sheetStableId !== sheets[Number(args.sheetId)]?.stable_id) {
               throw new Error('The edit destination sheet has changed.')
             }
-            if (cmd === 'batch_set_cells' && (options.gateEveryBatch || (firstBatch && options.gateFirstBatch))) {
+            if (options.gateEveryBatch || (firstBatch && options.gateFirstBatch)) {
               firstBatch = false
               await new Promise<void>((resolve) => {
                 ;(window as Window & { __RELEASE_BATCH__?: () => void }).__RELEASE_BATCH__ = () => {
@@ -349,31 +376,19 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
                 }
               })
             }
-            if (cmd === 'batch_set_cells' && (options.batchDelayMs ?? 0) > 0) {
+            if ((options.batchDelayMs ?? 0) > 0) {
               await new Promise((resolve) => setTimeout(resolve, options.batchDelayMs))
             }
-            if (cmd === 'batch_set_cells' && batchFailures > 0) {
+            if (batchFailures > 0) {
               batchFailures--
               throw new Error('injected batch failure')
             }
             const sheet = sheetCells.get(String(args.sheetId ?? 0)) ?? cells
-            if (cmd === 'move_cells') {
-              if ([cells, ...sheetCells.values()].some((source) => Array.from(source.values()).some((cell) => cell.value.startsWith('=')))) {
-                throw new Error('Cut cannot preserve formula dependencies yet; use Copy instead')
-              }
-              const source = args.source as Array<{ row: number; col: number; value: string }>
-              if (source.some((cell) => (sheet.get(keyFor(cell.row, cell.col))?.value ?? '') !== cell.value)) {
-                throw new Error('The cut source changed; source cells have been kept')
-              }
-            }
             const changes = (args.changes as Array<{ row: number; col: number; value: string }>) ?? []
             for (const change of changes) {
               const key = keyFor(change.row, change.col)
-              if (change.value) {
-                sheet.set(key, { value: change.value, display: change.value })
-              } else {
-                sheet.delete(key)
-              }
+              if (change.value) sheet.set(key, { value: change.value, display: change.value })
+              else sheet.delete(key)
             }
             if (cmd === 'batch_set_cells' && options.incrementalBatch) {
               const keys = new Set(changes.map((change) => keyFor(change.row, change.col)))
@@ -392,8 +407,6 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
             }
             return null
           }
-          case 'workbook_has_formulas':
-            return [cells, ...sheetCells.values()].some((source) => Array.from(source.values()).some((cell) => cell.value.startsWith('=')))
           case 'clear_cell':
             cells.delete(keyFor(args.row, args.col))
             formats.delete(keyFor(args.row, args.col))
@@ -1623,14 +1636,14 @@ test('local first-run template editing and save state work with browser networki
   expect(externalRequests).toEqual([])
 })
 
-async function useClipboardReadback(page: Page) {
-  await page.evaluate(() => {
+async function useClipboardReadback(page: Page, crlf = false) {
+  await page.evaluate((crlf) => {
     let text = ''
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
       writeText: async (value: string) => { text = value },
-      readText: async () => text,
+      readText: async () => crlf ? text.replace(/\n/g, '\r\n') : text,
     } })
-  })
+  }, crlf)
 }
 
 test('renaming refreshes the selected formula and copied references after an unrelated edit', async ({ page }) => {
@@ -1752,6 +1765,115 @@ test('formula copy rebases mixed references even when system clipboard reads suc
   await expect(cell(page, 'B2')).toHaveText('=A1+$B2+C$3+$D$4+LOG10(A1)+"A1"')
 })
 
+// Hold the first read until the test releases it. Later pastes read normally.
+async function startDelayedPaste(page: Page, action: 'copy' | 'cut', denied = false) {
+  const other = denied ? 'different' : '7'
+  await installTauriMock(page, {
+    initialCells: { '0:0': '7', '0:1': 'destination', '0:2': other, '0:3': '=C1' },
+  })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('7')
+  await page.evaluate((denied) => {
+    let text = ''
+    let first = true
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async (value: string) => { text = value },
+      readText: () => {
+        if (!first) return Promise.resolve(text)
+        first = false
+        const captured = text
+        return new Promise<string>((resolve, reject) => {
+          ;(window as any).__RELEASE_CLIPBOARD_READ__ = () => denied ? reject(new Error('Read denied')) : resolve(captured)
+        })
+      },
+    } })
+  }, denied)
+  await cell(page, 'A1').click()
+  await page.keyboard.press(action === 'cut' ? 'Control+X' : 'Control+C')
+  await expect(page.locator('.toolbar-status')).toContainText(action === 'cut' ? 'Cut ready' : 'Copied A1')
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_CLIPBOARD_READ__)).toBe('function')
+}
+
+async function releasePasteWithoutWrites(page: Page) {
+  const counts = await page.evaluate(() => {
+    const state = window as any
+    const before = state.__COMMAND_COUNTS__.begin_workbook_transaction ?? 0
+    state.__RELEASE_CLIPBOARD_READ__()
+    // By the next frame the read continuation and synchronous mock transactions have settled.
+    return new Promise<{ before: number; after: number }>((resolve) => requestAnimationFrame(() => resolve({
+      before, after: state.__COMMAND_COUNTS__.begin_workbook_transaction ?? 0,
+    })))
+  })
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toEqual([])
+  expect(counts.after).toBe(counts.before)
+  await expect(cell(page, 'A1')).toHaveText('7')
+}
+
+for (const mode of ['denied read', 'equal text'] as const) {
+  test(`delayed paste cannot consume a later cut after ${mode}`, async ({ page }) => {
+    const value = mode === 'equal text' ? '7' : 'different'
+    await startDelayedPaste(page, 'copy', mode === 'denied read')
+    await cell(page, 'C1').click()
+    await page.keyboard.press('Control+X')
+    await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+    await releasePasteWithoutWrites(page)
+    await expect(cell(page, 'B1')).toHaveText('destination')
+    await expect(cell(page, 'C1')).toHaveText(value)
+
+    await cell(page, 'B1').click()
+    await page.keyboard.press('Control+V')
+    await expect(page.locator('.toolbar-status')).toContainText('Moved 1 cell')
+    await expect(cell(page, 'B1')).toHaveText(value)
+    await expect(cell(page, 'C1')).toHaveText('')
+    expect(await page.evaluate(() => (window as any).__MOVE_CALLS__.map((move: any) => move.source)))
+      .toEqual([[{ row: 0, col: 2, value }]])
+  })
+}
+
+test('delayed paste preserves a committed destination edit and a deliberate retry works', async ({ page }) => {
+  await startDelayedPaste(page, 'cut')
+  await page.keyboard.press('9')
+  await page.locator('input.cell-input').press('Enter')
+  await expect(cell(page, 'B1')).toHaveText('9')
+  await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.commit_workbook_transaction)).toBe(1)
+  await releasePasteWithoutWrites(page)
+  await expect(cell(page, 'B1')).toHaveText('9')
+  await expect(page.locator('.toolbar-status')).toContainText('Paste canceled after a newer edit')
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Moved 1 cell')
+  await expect(cell(page, 'A1')).toHaveText('')
+  await expect(cell(page, 'B1')).toHaveText('7')
+})
+
+for (const editor of ['inline editor', 'formula bar'] as const) {
+  test(`delayed paste preserves a newer ${editor} draft`, async ({ page }) => {
+    await startDelayedPaste(page, 'cut')
+    const draft = editor === 'inline editor'
+      ? page.locator('input.cell-input')
+      : page.getByRole('textbox', { name: 'Formula bar', exact: true })
+    if (editor === 'inline editor') await page.keyboard.press('9')
+    else await draft.fill('9')
+    await expect(draft).toHaveValue('9')
+    await releasePasteWithoutWrites(page)
+    await expect(draft).toHaveValue('9')
+    await draft.press('Enter')
+    await expect(cell(page, 'B1')).toHaveText('9')
+  })
+}
+
+test('a later paste supersedes a delayed paste even when its destination already matches', async ({ page }) => {
+  await startDelayedPaste(page, 'copy')
+  await cell(page, 'C1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Pasted 1 cell')
+  await releasePasteWithoutWrites(page)
+  await expect(cell(page, 'B1')).toHaveText('destination')
+  await expect(cell(page, 'C1')).toHaveText('7')
+})
+
 test('cut keeps the source until paste succeeds and the complete move undoes together', async ({ page }) => {
   await openWorkbook(page)
   await useClipboardReadback(page)
@@ -1792,7 +1914,7 @@ test('a cut paste backend failure restores source and destination and allows ret
   })
   await cell(page, 'B1').click()
   await page.keyboard.press('Control+V')
-  await expect(page.locator('.toolbar-status')).toContainText('Unable to paste cells')
+  await expect(page.locator('.toolbar-status')).toContainText(/no cells changed/i)
   await expect(cell(page, 'A1')).toHaveText('keep-me')
   await expect(cell(page, 'B1')).toHaveText('existing')
   await page.keyboard.press('Control+V')
@@ -1817,20 +1939,215 @@ test('overlapping cut ranges preserve all destination values in order', async ({
   await expect(cell(page, 'A3')).toHaveText('second')
 })
 
-test('cut rejects formula dependencies on another sheet without clearing the source', async ({ page }) => {
-  await installTauriMock(page, { sheetDataById: { '1': { '0:0': '=Sheet1!A1' } } })
+test('a move waits for commit before refreshing and sends blanks in row-major order', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'first', '2:0': 'third' } })
   await page.goto('/')
-  await expect(cell(page, 'A1')).toBeVisible()
+  await expect(cell(page, 'A1')).toHaveText('first')
+  await useClipboardReadback(page, true)
+  const goTo = page.getByRole('textbox', { name: 'Go to cell or range' })
+  await goTo.fill('A1:A3')
+  await goTo.press('Enter')
+  await page.keyboard.press('Control+X')
+  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const original = runtime.invoke
+    runtime.invoke = async (command: string, args: Record<string, unknown>) => {
+      if (command === 'commit_workbook_transaction') {
+        await new Promise<void>((resolve) => { (window as any).__RELEASE_MOVE_COMMIT__ = resolve })
+      }
+      return original(command, args)
+    }
+  })
+  await cell(page, 'A2').click()
+  await page.keyboard.press('Control+V')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_MOVE_COMMIT__)).toBe('function')
+  await expect(cell(page, 'A1')).toHaveText('first')
+  await expect(cell(page, 'A2')).toHaveText('')
+  await page.evaluate(() => (window as any).__RELEASE_MOVE_COMMIT__())
+  await expect(page.locator('.toolbar-status')).toContainText('Moved 3 cells')
+  await expect(cell(page, 'A1')).toHaveText('')
+  await expect(cell(page, 'A2')).toHaveText('first')
+  await expect(cell(page, 'A3')).toHaveText('')
+  await expect(cell(page, 'A4')).toHaveText('third')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toEqual([{
+    sheetId: 0, sourceStableSheetId: '1',
+    source: [
+      { row: 0, col: 0, value: 'first' },
+      { row: 1, col: 0, value: '' },
+      { row: 2, col: 0, value: 'third' },
+    ], destinationRow: 1, destinationCol: 0,
+  }])
+})
+
+test('moving a label updates dependent formulas and survives undo, redo, and reopening', async ({ page }) => {
+  await installTauriMock(page, {
+    initialCells: { '0:0': 'Budget', '0:2': '=A1', '0:3': '=D2' },
+    moveRewrites: [{ row: 0, col: 2, value: '=B1' }],
+  })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Budget')
+  await useClipboardReadback(page)
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+X')
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Moved 1 cell')
+  await expect(cell(page, 'B1')).toHaveText('Budget')
+  await expect(cell(page, 'C1')).toHaveText('=B1')
+  await expect(cell(page, 'D1')).toHaveText('=D2')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toEqual([{
+    sheetId: 0, sourceStableSheetId: '1',
+    source: [{ row: 0, col: 0, value: 'Budget' }], destinationRow: 0, destinationCol: 1,
+  }])
+  await page.keyboard.press('Control+Z')
+  await expect(cell(page, 'A1')).toHaveText('Budget')
+  await expect(cell(page, 'C1')).toHaveText('=A1')
+  await page.keyboard.press('Control+Y')
+  await expect(cell(page, 'C1')).toHaveText('=B1')
+  await page.keyboard.press('Control+S')
+  await expect(page.locator('.toolbar-status')).toContainText('Saved')
+  await page.getByRole('button', { name: 'Open', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await expect(cell(page, 'B1')).toHaveText('Budget')
+  await expect(cell(page, 'C1')).toHaveText('=B1')
+})
+
+for (const [index, title, formulaCell, formula] of [
+  [0, 'School Budget', 'D3', '=B3-C3'],
+  [1, 'Small Business Accounts', 'F3', '=D3-E3'],
+  [2, 'Community Project Plan', 'G3', '=E3-F3'],
+  [3, 'Household Plan', 'D3', '=B3-C3'],
+] as const) {
+  test(`cut moves the title in the ${title} template without changing formulas`, async ({ page }) => {
+    await installTauriMock(page, { showFirstRun: true })
+    await page.goto('/')
+    await page.locator('.template-card').nth(index).click()
+    await expect(cell(page, 'A1')).toHaveText(title)
+    await expect(cell(page, formulaCell)).toHaveText(formula)
+    await useClipboardReadback(page)
+    await cell(page, 'A1').click()
+    await page.keyboard.press('Control+X')
+    await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+    await cell(page, 'B1').click()
+    await page.keyboard.press('Control+V')
+    await expect(page.locator('.toolbar-status')).toContainText('Moved 1 cell')
+    await expect(cell(page, 'A1')).toHaveText('')
+    await expect(cell(page, 'B1')).toHaveText(title)
+    await expect(cell(page, formulaCell)).toHaveText(formula)
+  })
+}
+
+test('moving a formula keeps its external target and refreshes the selected formula bar', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': '=C1', '0:2': 'target', '2:2': '=C1' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('=C1')
+  await useClipboardReadback(page)
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+X')
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Moved 1 cell')
+  await expect(cell(page, 'B1')).toHaveText('=C1')
+  await expect(page.getByRole('textbox', { name: 'Formula bar', exact: true })).toHaveValue('=C1')
+  await expect(cell(page, 'C3')).toHaveText('=C1')
+})
+
+test('cross-sheet cut is rejected without sending a move', async ({ page }) => {
+  await openWorkbook(page)
   await useClipboardReadback(page)
   await enterCellText(page, 'A1', 'source')
   await cell(page, 'A1').click()
   await page.keyboard.press('Control+X')
   await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
   await cell(page, 'B1').click()
   await page.keyboard.press('Control+V')
-  await expect(page.locator('.toolbar-status')).toContainText('contains formulas; use Copy instead')
+  await expect(page.locator('.toolbar-status')).toContainText('only within the original sheet')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toEqual([])
+  await page.getByRole('button', { name: 'Sheet1', exact: true }).click()
   await expect(cell(page, 'A1')).toHaveText('source')
+})
+
+test('invalid move destination is rejected before the native transaction', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'Blocked' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Blocked')
+  await useClipboardReadback(page)
+  await cell(page, 'B1').click()
+  await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+  await page.getByRole('button', { name: 'Data Validation...' }).click()
+  await page.getByLabel('Rule type').selectOption('List')
+  await page.getByLabel('Allowed values').fill('Allowed')
+  await page.getByRole('button', { name: 'Save Rule' }).click()
+  await page.getByRole('button', { name: 'Close' }).click()
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+X')
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Value must be one of')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toEqual([])
+  await expect(cell(page, 'A1')).toHaveText('Blocked')
   await expect(cell(page, 'B1')).toHaveText('')
+})
+
+test('overlap validates the final nonblank value in a required source cell', async ({ page }) => {
+  await installTauriMock(page, {
+    initialCells: { '0:0': 'first', '1:0': 'second' },
+    initialNativeMetadata: { sheet_states: { '1': { validationRules: [{
+      id: 'required', label: 'Required',
+      range: { startRow: 1, startCol: 0, endRow: 1, endCol: 0 },
+      validation: { validation_type: 'List', operator: 'Between', formula1: null, formula2: null,
+        source: 'first,second', allow_blank: false, show_dropdown: true, error_style: 'Stop',
+        error_title: null, error_message: null, prompt_title: null, prompt_message: null },
+    }] } } },
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await useClipboardReadback(page)
+  const goTo = page.getByRole('textbox', { name: 'Go to cell or range' })
+  await goTo.fill('A1:A2')
+  await goTo.press('Enter')
+  await page.keyboard.press('Control+X')
+  await cell(page, 'A2').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('Moved 2 cells')
+  await expect(cell(page, 'A1')).toHaveText('')
+  await expect(cell(page, 'A2')).toHaveText('first')
+  await expect(cell(page, 'A3')).toHaveText('second')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__.length)).toBe(1)
+})
+
+test('a failed post-commit move refresh can be retried without moving twice', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'source' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('source')
+  await useClipboardReadback(page)
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+X')
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    let failNextRead = false
+    runtime.invoke = async (command: string, args: Record<string, unknown>) => {
+      if (command === 'get_sheet_data' && failNextRead) {
+        failNextRead = false
+        throw new Error('injected move refresh failure')
+      }
+      const result = await invoke(command, args)
+      if (command === 'commit_workbook_transaction') failNextRead = true
+      return result
+    }
+  })
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.getByRole('alert')).toContainText('Cells moved.')
+  await expect(page.getByRole('alert')).toContainText('injected move refresh failure')
+  await page.getByRole('button', { name: 'Retry loading sheet' }).click()
+  await expect(cell(page, 'A1')).toHaveText('')
+  await expect(cell(page, 'B1')).toHaveText('source')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__.length)).toBe(1)
 })
 
 test('cut rejects a changed source without erasing the newer edit', async ({ page }) => {
@@ -1844,6 +2161,115 @@ test('cut rejects a changed source without erasing the newer edit', async ({ pag
   await cell(page, 'B1').click()
   await page.keyboard.press('Control+V')
   await expect(page.locator('.toolbar-status')).toContainText('cut source changed')
+  await expect(cell(page, 'A1')).toHaveText('newer')
+  await expect(cell(page, 'B1')).toHaveText('')
+})
+
+test('cut rejects a replacement row even when its value matches the deleted source', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '1:0': '7', '2:0': '7', '0:2': '=A3' } })
+  await page.goto('/')
+  await useClipboardReadback(page)
+  await cell(page, 'A2').click()
+  await page.keyboard.press('Control+X')
+  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    runtime.invoke = async (command: string, args: Record<string, unknown>) => {
+      if (command === 'edit_sheet_structure' && args.operation === 'delete_row' && args.index === 1) {
+        // Simulate A3 sliding into A2 with an identical value and its own dependent.
+        await invoke('set_cell', { sheetId: 0, row: 2, col: 0, value: '' })
+        await invoke('set_cell', { sheetId: 0, row: 0, col: 2, value: '=A2' })
+        return null
+      }
+      return invoke(command, args)
+    }
+  })
+  await page.locator('.menu-bar button').filter({ hasText: /^Insert$/ }).click()
+  await page.getByRole('button', { name: 'Delete Row', exact: true }).click()
+  await expect(cell(page, 'C1')).toHaveText('=A2')
+  await cell(page, 'B2').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('cut source changed')
+  await expect(cell(page, 'A2')).toHaveText('7')
+  await expect(cell(page, 'B2')).toHaveText('')
+  await expect(cell(page, 'C1')).toHaveText('=A2')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toEqual([])
+})
+
+test('undo invalidates a cut without turning it into a plain paste', async ({ page }) => {
+  await openWorkbook(page)
+  await useClipboardReadback(page)
+  await enterCellText(page, 'A1', 'keep')
+  await enterCellText(page, 'C1', 'unrelated')
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+X')
+  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  await page.keyboard.press('Control+Z')
+  await expect(cell(page, 'C1')).toHaveText('')
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('cut source changed')
+  await expect(cell(page, 'A1')).toHaveText('keep')
+  await expect(cell(page, 'B1')).toHaveText('')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toEqual([])
+})
+
+test('cut rejects a Goal Seek input write even if the new value has the same digits', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': '=A2+1', '1:0': '123' } })
+  await page.goto('/')
+  await useClipboardReadback(page)
+  await cell(page, 'A2').click()
+  await page.keyboard.press('Control+X')
+  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    runtime.invoke = async (command: string, args: Record<string, unknown>) => {
+      if (command === 'goal_seek_cmd') {
+        return { success: true, input_value: 123, achieved_value: 124, iterations: 0 }
+      }
+      return invoke(command, args)
+    }
+  })
+  await page.locator('.menu-bar button').filter({ hasText: /^Tools$/ }).click()
+  await page.getByRole('button', { name: 'Goal Seek...', exact: true }).click()
+  await page.getByLabel('Target value', { exact: true }).fill('124')
+  await page.getByRole('button', { name: 'Run Goal Seek' }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Goal seek applied')
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await cell(page, 'B2').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('cut source changed')
+  await expect(cell(page, 'A2')).toHaveText('123')
+  await expect(cell(page, 'B2')).toHaveText('')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toEqual([])
+})
+
+test('a source changed outside the loaded view is rejected at the native move', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'original' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('original')
+  await useClipboardReadback(page)
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+X')
+  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const original = runtime.invoke
+    let injected = false
+    runtime.invoke = async (command: string, args: Record<string, unknown>) => {
+      if (command === 'begin_workbook_transaction' && !injected) {
+        injected = true
+        await original('set_cell', { sheetId: 0, row: 0, col: 0, value: 'newer' })
+      }
+      return original(command, args)
+    }
+  })
+  await cell(page, 'B1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('cut source changed')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__.length)).toBe(1)
   await expect(cell(page, 'A1')).toHaveText('newer')
   await expect(cell(page, 'B1')).toHaveText('')
 })
@@ -1923,32 +2349,23 @@ test('a failed startup recovery remains available after opening a blank workbook
   expect(events.discardAttempts).not.toContain('failed-restore')
 })
 
-test('cut revalidates dependencies inside the move when the preflight becomes stale', async ({ page }) => {
-  await openWorkbook(page)
+test('unsafe partial-range references are rejected by the native move without changing cells', async ({ page }) => {
+  await installTauriMock(page, {
+    initialCells: { '0:0': 'source', '0:2': '=SUM(A1:A2)' },
+    moveError: 'Cannot move part of a referenced range',
+  })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('source')
   await useClipboardReadback(page)
-  await enterCellText(page, 'A1', 'retained')
   await cell(page, 'A1').click()
   await page.keyboard.press('Control+X')
-  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
-  await page.evaluate(() => {
-    const runtime = (window as any).__TAURI_INTERNALS__
-    const original = runtime.invoke
-    runtime.invoke = async (command: string, args: Record<string, unknown>) => {
-      const result = await original(command, args)
-      if (command === 'workbook_has_formulas') {
-        // A different edit lands after the advisory preflight, before move begins.
-        await new Promise((resolve) => setTimeout(resolve, 25))
-        await original('set_cell', { sheetId: 0, row: 0, col: 2, value: '=A1' })
-      }
-      return result
-    }
-  })
   await cell(page, 'B1').click()
   await page.keyboard.press('Control+V')
-  await expect(page.locator('.toolbar-status')).toContainText('formula dependencies')
-  await expect(cell(page, 'A1')).toHaveText('retained')
+  await expect(page.locator('.toolbar-status')).toContainText('Cannot move part of a referenced range')
+  await expect(cell(page, 'A1')).toHaveText('source')
   await expect(cell(page, 'B1')).toHaveText('')
-  await expect(cell(page, 'C1')).toHaveText('=A1')
+  await expect(cell(page, 'C1')).toHaveText('=SUM(A1:A2)')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__.length)).toBe(1)
 })
 
 test('deleting the active sheet commits its draft before sheet indexes change', async ({ page }) => {

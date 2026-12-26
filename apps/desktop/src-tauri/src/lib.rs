@@ -13,6 +13,7 @@ use sheets_core::workbook::Workbook;
 use sheets_core::{CellValue, Sheet};
 use sheets_formula::dependency::{CellKey, DependencyGraph};
 use sheets_formula::evaluator::{CellProvider, Evaluator, Value};
+use sheets_formula::moves::rewrite_for_move;
 use sheets_formula::parser::Parser;
 use sheets_i18n::{Locale, NavigationDirection, TranslationKey, TranslationProvider};
 use sheets_pivot::{PivotConfig, PivotResult};
@@ -2306,7 +2307,8 @@ fn move_cells(
     sheet_id: u32,
     source_stable_sheet_id: String,
     source: Vec<CellChange>,
-    changes: Vec<CellChange>,
+    destination_row: u32,
+    destination_col: u32,
     state: State<AppState>,
 ) -> Result<(), String> {
     move_cells_in_workbook(
@@ -2314,8 +2316,62 @@ fn move_cells(
         sheet_id,
         &source_stable_sheet_id,
         &source,
-        &changes,
+        destination_row,
+        destination_col,
     )
+}
+
+#[derive(Clone, Copy)]
+struct MoveRectangle {
+    row: u32,
+    col: u32,
+    height: u32,
+    width: u32,
+}
+
+impl MoveRectangle {
+    fn from_source(source: &[CellChange]) -> Result<Self, String> {
+        let Some(first) = source
+            .first()
+            .filter(|_| source.len() <= MAX_TRANSACTION_CELLS)
+        else {
+            return Err("Cut source is empty or exceeds the safe coordinate limit".into());
+        };
+        let width = source
+            .iter()
+            .take_while(|cell| cell.row == first.row)
+            .count();
+        let height = source.len() / width;
+        if height * width != source.len() {
+            return Err("Cut source must be a complete rectangle in row-major order".into());
+        }
+        Ok(Self {
+            row: first.row,
+            col: first.col,
+            height: height as u32,
+            width: width as u32,
+        })
+    }
+
+    fn fits(self, sheet: &Sheet) -> bool {
+        self.row
+            .checked_add(self.height - 1)
+            .zip(self.col.checked_add(self.width - 1))
+            .is_some_and(|(row, col)| sheet.in_bounds(row, col))
+    }
+
+    fn coordinate(self, offset: usize) -> (u32, u32) {
+        let offset = offset as u32;
+        (
+            self.row + offset / self.width,
+            self.col + offset % self.width,
+        )
+    }
+
+    fn contains(self, row: u32, col: u32) -> bool {
+        (self.row..self.row + self.height).contains(&row)
+            && (self.col..self.col + self.width).contains(&col)
+    }
 }
 
 fn move_cells_in_workbook(
@@ -2323,45 +2379,128 @@ fn move_cells_in_workbook(
     sheet_id: u32,
     source_stable_sheet_id: &str,
     source: &[CellChange],
-    changes: &[CellChange],
+    destination_row: u32,
+    destination_col: u32,
 ) -> Result<(), String> {
-    with_pending_mutation(state, |pending| {
-        if has_workbook_formulas(&pending.workbook) {
-            return Err(
-                "Cut is unavailable while the workbook contains formulas. Copy the cells instead."
-                    .into(),
-            );
+    let mut history = state.history.lock().map_err(|error| error.to_string())?;
+    let pending = history
+        .pending
+        .as_mut()
+        .ok_or_else(|| "Mutating command requires an active workbook transaction".to_string())?;
+    let source_area = MoveRectangle::from_source(source)?;
+    let destination_area = MoveRectangle {
+        row: destination_row,
+        col: destination_col,
+        ..source_area
+    };
+    let sheet = pending
+        .workbook
+        .sheet(sheet_id as usize)
+        .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
+    if sheet.stable_id().to_string() != source_stable_sheet_id {
+        return Err("The cut source sheet has changed. Cut the cells again.".into());
+    }
+    if !source_area.fits(sheet) || !destination_area.fits(sheet) {
+        return Err("The complete cut move must fit inside the sheet".into());
+    }
+
+    let coordinate_limit_error =
+        || format!("Cut move exceeds the safe limit of {MAX_TRANSACTION_CELLS} coordinates");
+    let mut touched_coordinates = source.len();
+    for (offset, expected) in source.iter().enumerate() {
+        let (row, col) = source_area.coordinate(offset);
+        if (row, col) != (expected.row, expected.col) {
+            return Err("Cut source must be a complete rectangle in row-major order".into());
         }
-        if source.is_empty() || source.len() > MAX_TRANSACTION_CELLS {
-            return Err("Cut source is empty or exceeds the safe coordinate limit".into());
+        if sheet.cell(row, col).map_or("", |cell| cell.raw.as_str()) != expected.value {
+            return Err("The cut source has changed. Cut the cells again.".into());
         }
-        let sheet = pending
-            .workbook
-            .sheet(sheet_id as usize)
-            .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
-        if sheet.stable_id().to_string() != source_stable_sheet_id {
-            return Err("The cut source sheet has changed. Cut the cells again.".into());
+        ensure_pending_cell_edit(pending, sheet_id, row, col)?;
+        let (row, col) = destination_area.coordinate(offset);
+        if !source_area.contains(row, col) {
+            ensure_pending_cell_edit(pending, sheet_id, row, col)?;
+            touched_coordinates += 1;
         }
-        for expected in source {
-            if !sheet.in_bounds(expected.row, expected.col)
-                || sheet
-                    .cell(expected.row, expected.col)
-                    .map(|cell| cell.raw.as_str())
-                    .unwrap_or("")
-                    != expected.value
-            {
-                return Err("The cut source has changed. Cut the cells again.".into());
-            }
-            ensure_pending_cell_edit(pending, sheet_id, expected.row, expected.col)?;
+    }
+    if touched_coordinates > MAX_TRANSACTION_CELLS {
+        return Err(coordinate_limit_error());
+    }
+    if (source_area.row, source_area.col) == (destination_row, destination_col) {
+        return Ok(());
+    }
+
+    let mut candidate = pending.workbook.clone();
+    let destination_sheet = candidate
+        .sheet_mut(sheet_id as usize)
+        .expect("validated sheet");
+    // Read typed values from the original pending snapshot so overlaps cannot
+    // replace a source value before it has been copied.
+    for cell in source {
+        destination_sheet.clear_value(cell.row, cell.col);
+    }
+    for (offset, cell) in source.iter().enumerate() {
+        let (row, col) = destination_area.coordinate(offset);
+        if let Some(value) = sheet.cell(cell.row, cell.col) {
+            destination_sheet.set_cell(row, col, value.clone());
+        } else {
+            destination_sheet.clear_value(row, col);
         }
-        if changes
-            .iter()
-            .any(|change| change.value.trim_start().starts_with('='))
+    }
+
+    let mut rewrites = Vec::new();
+    // A formula overwritten by the move cannot contribute a reference.
+    for (index, formula_sheet) in candidate.sheets().iter().enumerate() {
+        for ((row, col), cell) in formula_sheet
+            .iter_cells()
+            .filter(|(_, cell)| cell.is_formula())
         {
-            return Err("Cut cannot convert text into formulas. Copy the cells instead.".into());
+            let rewritten = rewrite_for_move(
+                &cell.raw,
+                formula_sheet.name(),
+                sheet.name(),
+                (source_area.row, source_area.col),
+                (destination_row, destination_col),
+                (source_area.height, source_area.width),
+            )
+            .map_err(|error| {
+                format!(
+                    "Cannot preserve a formula on sheet '{}'. {error}",
+                    formula_sheet.name()
+                )
+            })?;
+            if let Some(raw) = rewritten {
+                ensure_pending_cell_edit(pending, index as u32, row, col)?;
+                if index != sheet_id as usize
+                    || !(source_area.contains(row, col) || destination_area.contains(row, col))
+                {
+                    touched_coordinates += 1;
+                    if touched_coordinates > MAX_TRANSACTION_CELLS {
+                        return Err(coordinate_limit_error());
+                    }
+                }
+                rewrites.push((
+                    index,
+                    row,
+                    col,
+                    CellValue {
+                        raw,
+                        ..cell.clone()
+                    },
+                ));
+            }
         }
-        apply_cell_changes(pending, sheet_id, changes)
-    })
+    }
+    for (index, row, col, value) in rewrites {
+        candidate
+            .sheet_mut(index)
+            .expect("existing formula sheet")
+            .set_cell(row, col, value);
+    }
+    let graph = dependency_graphs_for_workbook(&candidate)?;
+    pending.workbook = candidate;
+    pending.dep_graph = graph;
+    pending.value_edit_keys = None;
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -2714,19 +2853,6 @@ fn render_cell_data(
         cell_type: format!("{:?}", cell.cell_type).to_lowercase(),
         format: format.cloned(),
     }
-}
-
-fn has_workbook_formulas(workbook: &Workbook) -> bool {
-    workbook
-        .sheets()
-        .iter()
-        .any(|sheet| sheet.iter_cells().any(|(_, cell)| cell.is_formula()))
-}
-
-#[tauri::command]
-fn workbook_has_formulas(state: State<AppState>) -> Result<bool, String> {
-    let workbook = state.workbook.lock().map_err(|error| error.to_string())?;
-    Ok(has_workbook_formulas(&workbook))
 }
 
 #[tauri::command]
@@ -4491,7 +4617,6 @@ pub fn run() {
             replace_sheet_snapshot,
             edit_sheet_structure,
             get_sheet_data,
-            workbook_has_formulas,
             evaluate_formula,
             get_export_preflight,
             import_xlsx,
@@ -4570,6 +4695,7 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    mod moves;
     mod workloads;
 
     fn test_state() -> AppState {
@@ -5423,22 +5549,6 @@ mod tests {
     }
 
     #[test]
-    fn formula_presence_checks_all_sheets_without_projecting_values() {
-        let mut workbook = Workbook::new();
-        workbook
-            .sheet_mut(0)
-            .unwrap()
-            .set_cell_value(0, 0, "42".into());
-        assert!(!has_workbook_formulas(&workbook));
-        let second = workbook.add_sheet("Other").unwrap();
-        workbook
-            .sheet_mut(second)
-            .unwrap()
-            .set_cell_value(0, 0, "=1+1".into());
-        assert!(has_workbook_formulas(&workbook));
-    }
-
-    #[test]
     fn snapshot_displays_the_error_from_an_aggregate_range() {
         let mut workbook = Workbook::new();
         let sheet = workbook.sheet_mut(0).unwrap();
@@ -5646,25 +5756,8 @@ mod tests {
                 value: "second".into(),
             },
         ];
-        let changes = [
-            CellChange {
-                row: 0,
-                col: 0,
-                value: String::new(),
-            },
-            CellChange {
-                row: 1,
-                col: 0,
-                value: "first".into(),
-            },
-            CellChange {
-                row: 2,
-                col: 0,
-                value: "second".into(),
-            },
-        ];
         begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        move_cells_in_workbook(&state, 0, "1", &source, &changes).unwrap();
+        move_cells_in_workbook(&state, 0, "1", &source, 1, 0).unwrap();
         commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
         {
             let workbook = state.workbook.lock().unwrap();
@@ -5683,7 +5776,7 @@ mod tests {
     }
 
     #[test]
-    fn guarded_move_rechecks_formula_and_source_changes_inside_candidate() {
+    fn guarded_move_rechecks_source_and_allows_unrelated_formulas_inside_candidate() {
         for add_formula in [false, true] {
             let state = test_state();
             let comments = Mutex::new(SheetComments::default());
@@ -5714,27 +5807,25 @@ mod tests {
                 col: 0,
                 value: "original".into(),
             }];
-            let changes = [
-                CellChange {
-                    row: 0,
-                    col: 0,
-                    value: String::new(),
-                },
-                CellChange {
-                    row: 0,
-                    col: 1,
-                    value: "original".into(),
-                },
-            ];
-            assert!(move_cells_in_workbook(&state, 0, "1", &source, &changes).is_err());
+            let result = move_cells_in_workbook(&state, 0, "1", &source, 0, 1);
+            assert_eq!(result.is_ok(), add_formula);
             commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
             let workbook = state.workbook.lock().unwrap();
             let sheet = workbook.sheet(0).unwrap();
             assert_eq!(
                 sheet.cell_value(0, 0),
-                Some(if add_formula { "original" } else { "new value" }.into())
+                (!add_formula).then(|| "new value".into())
             );
-            assert_eq!(sheet.cell_value(0, 1), None);
+            assert_eq!(
+                sheet.cell_value(0, 1),
+                add_formula.then(|| "original".into())
+            );
+            if add_formula {
+                assert_eq!(
+                    workbook.sheet(1).unwrap().cell_value(0, 0),
+                    Some("=1+1".into())
+                );
+            }
         }
     }
 
@@ -5768,18 +5859,6 @@ mod tests {
                 col: 0,
                 value: "original".into(),
             }];
-            let changes = [
-                CellChange {
-                    row: 0,
-                    col: 0,
-                    value: String::new(),
-                },
-                CellChange {
-                    row: if failure == "bounds" { 1_000_000 } else { 0 },
-                    col: 1,
-                    value: "original".into(),
-                },
-            ];
             assert!(move_cells_in_workbook(
                 &state,
                 0,
@@ -5789,7 +5868,8 @@ mod tests {
                     "1"
                 },
                 &source,
-                &changes
+                if failure == "bounds" { 1_000_000 } else { 0 },
+                1,
             )
             .is_err());
             with_pending_mutation(&state, |pending| {
