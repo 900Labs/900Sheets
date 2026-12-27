@@ -4,6 +4,8 @@
   import { open, save } from '@tauri-apps/plugin-dialog'
   import { onMount, tick } from 'svelte'
   import FindReplace, { type FindMatch, type FindPreview, type ReplaceRequest } from './lib/FindReplace.svelte'
+  import ValidationPanel from './lib/ValidationPanel.svelte'
+  import { checkValidationValue, dropdownValues, type StoredValidationRule, type ValidationErrorData } from './lib/utils/validation'
   import type {
     SheetInfo, CellData, CellRange, ClipboardData, CellFormat, CellFormatMap,
     NativeBackupEntry, NativeBackupInspection, NativeBackupWriteResult, NativeSaveResult,
@@ -60,7 +62,7 @@
   let activeSheetStableId: string = $state('')
   let cellContents: Record<string, string> = $state({})
   let cellDisplays: Record<string, string> = $state({})
-  let cellNumericValues: Record<string, { source: string; value: number | null }> = $state({})
+  let cellEvaluations: Record<string, { source: string; value: number | null; isFormula: boolean }> = $state({})
   let selectedRow: number = $state(0)
   let selectedCol: number = $state(0)
   let selectionStart: { row: number; col: number } = $state({ row: 0, col: 0 })
@@ -239,12 +241,6 @@
     sections: MenuItem[][]
   }
 
-  interface ValidationErrorData {
-    row: number
-    col: number
-    error: string
-  }
-
   interface ChartResult {
     title: string
     chart_type: string
@@ -296,28 +292,6 @@
     text: string
     author: string
     visible: boolean
-  }
-
-  interface ValidationDefinition {
-    validation_type: string
-    operator: string
-    formula1: string | null
-    formula2: string | null
-    source: string | null
-    allow_blank: boolean
-    show_dropdown: boolean
-    error_style: string
-    error_title: string | null
-    error_message: string | null
-    prompt_title: string | null
-    prompt_message: string | null
-  }
-
-  interface StoredValidationRule {
-    id: string
-    label: string
-    range: CellRange
-    validation: ValidationDefinition
   }
 
   interface ConditionalRuleDefinition {
@@ -504,14 +478,11 @@
   let activeFilterLabel: string = $state('')
   let namedRangeName: string = $state('')
   let namedRanges: NamedRange[] = $state([])
-  let validationRuleName: string = $state('Rule 1')
-  let validationType: string = $state('WholeNumber')
-  let validationOperator: string = $state('Between')
-  let validationFormula1: string = $state('0')
-  let validationFormula2: string = $state('100')
-  let validationSource: string = $state('')
-  let validationResults: ValidationErrorData[] = $state([])
   let validationRules: StoredValidationRule[] = $state([])
+  let listPicker = $state<HTMLSelectElement>()
+  const validationRangesKnown = $derived(Array.isArray(validationRules) && validationRules.every(rule => rule?.range))
+  const choices = $derived(hiddenRows[selectedRow] || activePanel || !validationRangesKnown ? [] :
+    dropdownValues(validationRules.filter(rule => cellInRange(rule.range, selectedRow, selectedCol))))
   let conditionalRuleName: string = $state('Highlight rule')
   let conditionalType: string = $state('CellValue')
   let conditionalOperator: string = $state('GreaterThan')
@@ -1299,7 +1270,7 @@
       sheetRefreshError = ''
       cellContents = {}
       cellDisplays = {}
-      cellNumericValues = {}
+      cellEvaluations = {}
     }
   }
 
@@ -1463,16 +1434,21 @@
 
   function cellNumericValue(key: string): number {
     const source = cellContents[key] ?? ''
-    const evaluated = cellNumericValues[key]
+    const evaluated = cellEvaluations[key]
     if (evaluated && evaluated.source === source) return evaluated.value ?? Number.NaN
     if (source.trim() === '' || source.startsWith('=')) return Number.NaN
     const value = Number(source)
     return Number.isFinite(value) ? value : Number.NaN
   }
 
-  function evaluatedCellValue(cell: CellData) {
-    return {
+  function recordCellEvaluation(evaluations: typeof cellEvaluations, key: string, cell: CellData) {
+    if (cell.cell_type === 'empty' || (cell.numeric_value === undefined && cell.cell_type !== 'formula')) {
+      delete evaluations[key]
+      return
+    }
+    evaluations[key] = {
       source: cell.value,
+      isFormula: cell.cell_type === 'formula',
       value: typeof cell.numeric_value === 'number' && Number.isFinite(cell.numeric_value) ? cell.numeric_value : null,
     }
   }
@@ -1499,7 +1475,7 @@
     return fmt
   }
 
-  function getCellStyle(row: number, col: number): string {
+  function getCellStyle(row: number, col: number, hosted: boolean): string {
     const fmt = getEffectiveCellFormat(row, col)
     const styles: string[] = []
     if (fmt.bold) styles.push('font-weight: bold')
@@ -1515,7 +1491,7 @@
     const alignment = ['left', 'center', 'right'].includes(fmt.h_align ?? '') ? fmt.h_align
       : Number.isFinite(cellNumericValue(cellKey(row, col))) ? 'right' : 'left'
     styles.push(`text-align: ${alignment}`)
-    return cssDecls([...styles, getFreezeStyle(row, col)])
+    return cssDecls([...styles, hosted ? '' : getFreezeStyle(row, col)])
   }
 
   function getFreezeStyle(row: number, col: number): string {
@@ -1775,12 +1751,17 @@
   }
 
   function openPanel(panel: PanelKey) {
+    if (panel === 'validation') {
+      if (!commitActiveDrafts()) return
+      // A late clipboard read must not change the cells under inspection.
+      clipboardActionGeneration++
+    }
     if (panel === 'find') findRange = { ...currentRange }
     lastFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : gridContainerEl
     activePanel = panel
     closePopovers()
     void tick().then(() => {
-      if (panel === 'find') {
+      if (panel === 'find' || panel === 'validation') {
         const query = panelEl?.querySelector<HTMLInputElement>('input')
         query?.focus()
         query?.select()
@@ -1833,9 +1814,6 @@
     if (panel === 'namedRanges') {
       namedRangeName = nextNamedRangeName()
     }
-    if (panel === 'validation') {
-      validationRuleName = `Validation ${validationRules.length + 1}`
-    }
     if (panel === 'conditional') {
       conditionalRuleName = `Highlight ${conditionalRules.length + 1}`
     }
@@ -1848,7 +1826,7 @@
   }
 
   function closePanel() {
-    if (gridChangeInProgress && (activePanel === 'sortRange' || activePanel === 'duplicates' || activePanel === 'filter' || activePanel === 'find')) return
+    if (gridChangeInProgress && (activePanel === 'sortRange' || activePanel === 'duplicates' || activePanel === 'filter' || activePanel === 'find' || activePanel === 'validation')) return
     closeCommentPanelForContextChange()
     activePanel = null
     void tick().then(() => (lastFocusedElement?.isConnected ? lastFocusedElement : gridContainerEl)?.focus())
@@ -2002,7 +1980,6 @@
     validationRules = []
     conditionalRules = []
     conditionalMatches = []
-    validationResults = []
     frozenRowCount = 0
     frozenColCount = 0
     sheetFeatureStates = {}
@@ -2140,11 +2117,7 @@
       }
       if (cell.format) cellFormats[key] = cell.format
       else delete cellFormats[key]
-      if (cell.numeric_value !== undefined && cell.cell_type !== 'empty') {
-        cellNumericValues[key] = evaluatedCellValue(cell)
-      } else {
-        delete cellNumericValues[key]
-      }
+      recordCellEvaluation(cellEvaluations, key, cell)
     }
   }
 
@@ -2162,21 +2135,19 @@
         const contents: Record<string, string> = {}
         const displays: Record<string, string> = {}
         const formats: CellFormatMap = {}
-        const numericValues: typeof cellNumericValues = {}
+        const evaluations: typeof cellEvaluations = {}
         for (const cell of data) {
           const key = cellKey(cell.row, cell.col)
           contents[key] = cell.value
           displays[key] = cell.display
           if (cell.format) formats[key] = cell.format
-          if (cell.numeric_value !== undefined && cell.cell_type !== 'empty') {
-            numericValues[key] = evaluatedCellValue(cell)
-          }
+          recordCellEvaluation(evaluations, key, cell)
         }
         beforeApply?.()
         cellContents = contents
         cellDisplays = displays
         cellFormats = formats
-        cellNumericValues = numericValues
+        cellEvaluations = evaluations
         loadedSheet = sheet
         sheetRefreshError = ''
         for (const [key, pending] of pendingCellChanges) {
@@ -2350,7 +2321,10 @@
           }
           sourceCells.push({ row: sourceRow, col: sourceCol, value: cells[row][col] })
           if (!sameLocation && validationRules.length > 0) {
-            const destinationError = validationMessageForValue(targetRow, targetCol, cells[row][col])
+            // Cut preserves the stored type, including plain text beginning with '='.
+            const sourceCell = cellEvaluations[cellKey(sourceRow, sourceCol)]
+            const isFormula = sourceCell?.source === cells[row][col] && sourceCell.isFormula
+            const destinationError = validationMessageForValue(targetRow, targetCol, cells[row][col], isFormula)
             if (destinationError) throw new Error(destinationError)
             const sourceIsOverwritten = sourceRow >= r.startRow && sourceRow < r.startRow + size.rows
               && sourceCol >= r.startCol && sourceCol < r.startCol + size.cols
@@ -2526,6 +2500,13 @@
         }
       }
     }
+    // Check populated, visible targets only, before any optimistic edit.
+    if (validationRules.length) {
+      for (const { row, col } of changes) {
+        const error = validationMessageForValue(row, col, '')
+        if (error) return setError(error, 'Validation failed')
+      }
+    }
     void applyCellValueChanges(changes, 'Unable to delete cells', `Cleared ${changes.length} cell${changes.length === 1 ? '' : 's'}`)
   }
 
@@ -2543,7 +2524,14 @@
       e.preventDefault()
       return
     }
-    if (editingCell) return
+    if (editingCell || e.target instanceof HTMLSelectElement) return
+    if (e.altKey && e.key === 'ArrowDown' && listPicker && !listPicker.disabled) {
+      e.preventDefault()
+      e.stopPropagation()
+      listPicker.focus()
+      listPicker.showPicker?.()
+      return
+    }
     if (isClearSelectionKey(e)) {
       e.preventDefault()
       e.stopPropagation()
@@ -2879,7 +2867,7 @@
     cellContents = {}
     cellDisplays = {}
     cellFormats = {}
-    cellNumericValues = {}
+    cellEvaluations = {}
     await refreshSheetData(currentSheetContext(), generation)
     if (generation !== sheetSelectionGeneration) return
     sheetNeedsRetry = !loadedSheet
@@ -3707,7 +3695,7 @@
   function filterMatches(row: number, col: number, needle: string, threshold: number | null): boolean {
     const key = cellKey(row, col)
     if (threshold !== null) {
-      const evaluated = cellNumericValues[key]
+      const evaluated = cellEvaluations[key]
       const numeric = evaluated?.source === getCellValue(row, col) ? evaluated.value : null
       return numeric !== null && (filterCondition === 'GreaterThan' ? numeric > threshold : numeric < threshold)
     }
@@ -3952,7 +3940,7 @@
     formulaBarDraftDirty = false
     goToValue = rangeLabel(r)
     revealCell(r.startRow, r.startCol)
-    focusGrid()
+    if (!activePanel) focusGrid()
   }
 
   function goToAddress() {
@@ -4134,117 +4122,75 @@
     }
   }
 
-  function buildValidation(): ValidationDefinition {
-    return {
-      validation_type: validationType,
-      operator: validationOperator,
-      formula1: validationType === 'List' ? null : validationFormula1,
-      formula2: validationType === 'List' || validationOperator !== 'Between' && validationOperator !== 'NotBetween' ? null : validationFormula2,
-      source: validationType === 'List' ? validationSource : null,
-      allow_blank: true,
-      show_dropdown: validationType === 'List',
-      error_style: 'Stop',
-      error_title: 'Invalid value',
-      error_message: 'The selected value does not match the validation rule.',
-      prompt_title: null,
-      prompt_message: null,
-    }
-  }
-
-  function validationLabel(rule: StoredValidationRule): string {
-    if (rule.validation.validation_type === 'List') {
-      return `${rule.label}: list values in ${rangeLabel(rule.range)}`
-    }
-    return `${rule.label}: ${rule.validation.validation_type} ${rule.validation.operator} ${rule.validation.formula1 ?? ''}${rule.validation.formula2 ? ` and ${rule.validation.formula2}` : ''} in ${rangeLabel(rule.range)}`
-  }
-
-  function checkValidationValue(validation: ValidationDefinition, value: string): string | null {
-    if (value.startsWith('=')) return null
-    if (!value.trim()) return validation.allow_blank ? null : 'Value is required'
-    if (validation.validation_type === 'List') {
-      if ((validation.source ?? '').startsWith('=')) return null
-      const allowed = (validation.source ?? '').split(',').map((entry) => entry.trim()).filter(Boolean)
-      return allowed.some((entry) => entry.toLowerCase() === value.trim().toLowerCase())
-        ? null
-        : `Value must be one of: ${allowed.join(', ')}`
-    }
-    const checkNumber = validation.validation_type === 'WholeNumber'
-      || validation.validation_type === 'Decimal'
-      || validation.validation_type === 'Date'
-      || validation.validation_type === 'Time'
-    const measured = validation.validation_type === 'TextLength' ? value.length : Number(value)
-    if (checkNumber && !Number.isFinite(measured)) return 'Value must be numeric'
-    if (validation.validation_type === 'WholeNumber' && !Number.isInteger(measured)) return 'Value must be a whole number'
-    if (validation.validation_type === 'TextLength' && !Number.isFinite(measured)) return 'Text length could not be measured'
-    if (validation.validation_type === 'Custom') return null
-
-    const first = validation.formula1 == null || validation.formula1 === '' ? null : Number(validation.formula1)
-    const second = validation.formula2 == null || validation.formula2 === '' ? null : Number(validation.formula2)
-    const op = validation.operator
-    const passes =
-      op === 'Between' ? (first == null || measured >= first) && (second == null || measured <= second)
-      : op === 'NotBetween' ? !((first == null || measured >= first) && (second == null || measured <= second))
-      : op === 'Equal' ? first == null || measured === first
-      : op === 'NotEqual' ? first == null || measured !== first
-      : op === 'GreaterThan' ? first == null || measured > first
-      : op === 'LessThan' ? first == null || measured < first
-      : op === 'GreaterThanOrEqual' ? first == null || measured >= first
-      : op === 'LessThanOrEqual' ? first == null || measured <= first
-      : true
-
-    return passes ? null : `Value does not satisfy ${validation.validation_type} ${validation.operator}`
-  }
-
-  function validationMessageForValue(row: number, col: number, value: string): string | null {
+  function validationMessageForValue(row: number, col: number, value: string, isFormula?: boolean): string | null {
+    if (!validationRangesKnown) return 'This sheet has an unreadable validation range.'
     for (const rule of validationRules) {
       if (!cellInRange(rule.range, row, col)) continue
-      const error = checkValidationValue(rule.validation, value)
+      const error = checkValidationValue(rule.validation, value, isFormula)
       if (error) return `${cellKey(row, col)} violates ${rule.label}: ${error}`
     }
     return null
   }
 
-  async function runValidation() {
-    const r = normalizeRange(currentRange)
-    if (!allowDenseRange(r, 'Validate range')) return
-    try {
-      validationResults = await invoke<ValidationErrorData[]>('validate_range_cmd', {
-        sheetId: activeSheetId,
-        rule: {
-          range: [r.startRow, r.startCol, r.endRow, r.endCol],
-          validation: buildValidation(),
-        },
-      })
-      setStatus(validationResults.length === 0 ? `Validation passed for ${rangeLabel(r)}` : `${validationResults.length} validation issue${validationResults.length === 1 ? '' : 's'} found`)
-    } catch (e) {
-      setError(e, 'Validation failed')
-    }
+  function chooseListValue(row: number, col: number, picker: HTMLSelectElement) {
+    const value = picker.value
+    picker.value = ''
+    if (row !== selectedRow || col !== selectedCol || !choices.includes(value)
+      || sheetControlsPaused || activePanel || editingCell || formulaBarDraftDirty) return
+    focusGrid()
+    const error = validationMessageForValue(row, col, value)
+    if (error) return setError(error, 'Validation failed')
+    void applyCellValueChanges([{ row, col, value }], 'Unable to set list value', `Updated ${cellKey(row, col)}`)
   }
 
-  async function saveValidationRule() {
-    const label = validationRuleName.trim() || `Validation ${validationRules.length + 1}`
-    const r = normalizeRange(currentRange)
-    if (!allowDenseRange(r, 'Save validation rule')) return
-    const rule: StoredValidationRule = {
-      id: `validation-${Date.now()}`,
-      label,
-      range: r,
-      validation: buildValidation(),
-    }
-    const changed = await applyMetadataChange(() => {
-      validationRules = [...validationRules, rule]
-    }, 'Validation rule save failed')
-    if (!changed) return
-    await runValidation()
-    setStatus(`Saved validation rule for ${rangeLabel(r)}`)
+  async function validateRange(rule: StoredValidationRule): Promise<ValidationErrorData[]> {
+    const r = normalizeRange(rule.range)
+    if (!allowDenseRange(r, 'Validate range')) throw new Error(toolbarError)
+    const sheet = currentSheetContext()
+    await flushPendingMutations()
+    const generation = mutationGeneration
+    const ready = () => activePanel === 'validation' && isCurrentSheet(sheet) &&
+      loadedSheet && isCurrentSheet(loadedSheet) && !sheetControlsPaused && mutationGeneration === generation
+    if (!ready()) throw new Error('The sheet changed. Reopen Data Validation.')
+    const results = await invoke<ValidationErrorData[]>('validate_range_cmd', {
+      sheetId: sheet.sheetId,
+      rule: { range: [r.startRow, r.startCol, r.endRow, r.endCol], validation: rule.validation },
+    })
+    if (!ready()) throw new Error('The sheet changed. Validate again.')
+    return results
   }
 
-  async function removeValidationRule(id: string) {
-    const removed = validationRules.find((rule) => rule.id === id)
-    const changed = await applyMetadataChange(() => {
-      validationRules = validationRules.filter((rule) => rule.id !== id)
-    }, 'Validation rule removal failed')
-    if (changed && removed) setStatus(`Removed ${removed.label}`)
+  async function changeValidationRule(previous: StoredValidationRule | null, next: StoredValidationRule | null) {
+    if (next && !previous && !allowDenseRange(next.range, 'Save validation rule')) throw new Error(toolbarError)
+    const sheet = currentSheetContext()
+    let changed = false
+    const apply = gridChange(async () => {
+      if (activePanel !== 'validation' || sheetControlsPaused || !isCurrentSheet(sheet)
+        || !loadedSheet || !isCurrentSheet(loadedSheet)) return
+      changed = await applyMetadataChange(() => {
+        if (!previous) {
+          if (next) validationRules = [...validationRules, next]
+          return
+        }
+        const index = validationRules.findIndex(rule => rule.id === previous.id)
+        if (index < 0 || validationRules.findLastIndex(rule => rule.id === previous.id) !== index) {
+          throw new Error('Cannot identify this rule uniquely. Reopen Data Validation.')
+        }
+        // Updating an imported rule is metadata-only, even for a very large range.
+        if (next) validationRules[index] = { ...next, range: validationRules[index].range }
+        else validationRules.splice(index, 1)
+      }, 'Unable to change validation rule')
+    })
+    await apply()
+    if (!changed) throw new Error(toolbarError || 'Finish the pending edit and try again.')
+    if (next) setStatus(`${previous ? 'Updated' : 'Saved'} validation rule for ${rangeLabel(next.range)}`)
+    else if (previous) setStatus(`Removed ${previous.label}`)
+  }
+
+  function goToValidationIssue(result: ValidationErrorData) {
+    activePanel = null
+    selectCell(result.row, result.col)
+    focusGrid()
   }
 
   function buildConditionalRule(): ConditionalRuleDefinition {
@@ -4725,6 +4671,68 @@
   })
 </script>
 
+{#snippet cellButton(r: number, c: number, hosted: boolean)}
+  <button
+    id={cellDomId(r, c)}
+    type="button"
+    class="cell"
+    class:selected={isInSelection(r, c)}
+    class:active={selectedRow === r && selectedCol === c}
+    class:frozen={r < frozenRowCount || c < frozenColCount}
+    onmousedown={(e) => handleMouseDown(r, c, e)}
+    onmouseenter={() => handleMouseEnter(r, c)}
+    ondblclick={() => startEdit(r, c)}
+    role="gridcell"
+    aria-rowindex={r + 1}
+    aria-colindex={c + 1}
+    aria-label={cellAccessibleName(r, c)}
+    aria-selected={selectedRow === r && selectedCol === c}
+    tabindex="-1"
+    title={`${cellKey(r, c)}: ${getCellDisplay(r, c) || translate(locale, 'blank')}`}
+    style="height: {ROW_HEIGHT}px; {getCellStyle(r, c, hosted)}"
+  >
+    {#if editingCell === cellKey(r, c)}
+      <input
+        type="text"
+        bind:value={editValue}
+        onblur={commitEdit}
+        use:focusInput={editFocusOptions}
+        class="cell-input"
+        aria-label={`${translate(locale, 'cell')} ${cellKey(r, c)}`}
+      />
+    {:else}
+      <span class="cell-value">{getCellDisplay(r, c)}</span>
+    {/if}
+  </button>
+{/snippet}
+
+{#snippet gridCell(r: number, c: number)}
+  {#if r === selectedRow && c === selectedCol && choices.length}
+    <div class="list-cell" style={getFreezeStyle(r, c)}>
+      {@render cellButton(r, c, true)}
+      {#if !editingCell}
+        <select
+          bind:this={listPicker}
+          tabindex="-1"
+          aria-label={`Allowed values for ${cellKey(r, c)}`}
+          title="Choose a value (Alt+Down)"
+          aria-keyshortcuts="Alt+ArrowDown"
+          disabled={formulaBarDraftDirty}
+          onchange={event => chooseListValue(r, c, event.currentTarget)}
+          onkeydown={event => { if (event.key === 'Escape') focusGrid() }}
+        >
+          <option value="" disabled hidden selected></option>
+          {#each choices as choice}
+            <option value={choice}>{choice}</option>
+          {/each}
+        </select>
+      {/if}
+    </div>
+  {:else}
+    {@render cellButton(r, c, false)}
+  {/if}
+{/snippet}
+
 <svelte:window onkeydown={handleKeydown} onmouseup={handleMouseUp} onclick={closePopovers} />
 
 {#if progressLabel}
@@ -5018,71 +5026,11 @@
       {#each visibleRows as r}
         <div class="row-header" class:header-selected={r >= currentRange.startRow && r <= currentRange.endRow} role="rowheader" aria-rowindex={r + 1} style={getRowHeaderStyle(r)}>{r + 1}</div>
         {#each renderedFrozenCols as c}
-          <button
-            id={cellDomId(r, c)}
-            type="button"
-            class="cell"
-            class:selected={isInSelection(r, c)}
-            class:active={selectedRow === r && selectedCol === c}
-            class:frozen={r < frozenRowCount || c < frozenColCount}
-            onmousedown={(e) => handleMouseDown(r, c, e)}
-            onmouseenter={() => handleMouseEnter(r, c)}
-            ondblclick={() => startEdit(r, c)}
-            role="gridcell"
-            aria-rowindex={r + 1}
-            aria-colindex={c + 1}
-            aria-label={cellAccessibleName(r, c)}
-            aria-selected={selectedRow === r && selectedCol === c}
-            tabindex="-1"
-            title={`${cellKey(r, c)}: ${getCellDisplay(r, c) || 'blank'}`}
-            style="height: {ROW_HEIGHT}px; {getCellStyle(r, c)}"
-          >
-            {#if editingCell === cellKey(r, c)}
-              <input
-                type="text"
-                bind:value={editValue}
-                onblur={commitEdit}
-                use:focusInput={editFocusOptions}
-                class="cell-input"
-              />
-            {:else}
-              <span class="cell-value">{getCellDisplay(r, c)}</span>
-            {/if}
-          </button>
+          {@render gridCell(r, c)}
         {/each}
         <div class="col-window-spacer" style="width: {leftColSpacerWidth}px; height: {ROW_HEIGHT}px;" aria-hidden="true"></div>
         {#each visibleCols as c}
-          <button
-            id={cellDomId(r, c)}
-            type="button"
-            class="cell"
-            class:selected={isInSelection(r, c)}
-            class:active={selectedRow === r && selectedCol === c}
-            onmousedown={(e) => handleMouseDown(r, c, e)}
-            onmouseenter={() => handleMouseEnter(r, c)}
-            ondblclick={() => startEdit(r, c)}
-            role="gridcell"
-            aria-rowindex={r + 1}
-            aria-colindex={c + 1}
-            aria-label={cellAccessibleName(r, c)}
-            aria-selected={selectedRow === r && selectedCol === c}
-            tabindex="-1"
-            title={`${cellKey(r, c)}: ${getCellDisplay(r, c) || translate(locale, 'blank')}`}
-            style="height: {ROW_HEIGHT}px; {getCellStyle(r, c)}"
-          >
-            {#if editingCell === cellKey(r, c)}
-              <input
-                type="text"
-                bind:value={editValue}
-                onblur={commitEdit}
-                use:focusInput={editFocusOptions}
-                class="cell-input"
-                aria-label={`${translate(locale, 'cell')} ${cellKey(r, c)}`}
-              />
-            {:else}
-              <span class="cell-value">{getCellDisplay(r, c)}</span>
-            {/if}
-          </button>
+          {@render gridCell(r, c)}
         {/each}
         <div class="col-window-spacer" style="width: {rightColSpacerWidth}px; height: {ROW_HEIGHT}px;" aria-hidden="true"></div>
       {/each}
@@ -5241,7 +5189,7 @@
               {:else if activePanel === 'find'}Find and Replace
               {:else if activePanel === 'chart'}Chart Builder
               {:else if activePanel === 'pivot'}Pivot Table
-              {:else if activePanel === 'validation'}Validate Range
+              {:else if activePanel === 'validation'}Data Validation
               {:else if activePanel === 'filter'}Filter Rows
               {:else if activePanel === 'namedRanges'}Named Ranges
               {:else if activePanel === 'structure'}Rows and Columns
@@ -5479,63 +5427,19 @@
             </div>
           </div>
         {:else if activePanel === 'validation'}
-          <div class="panel-body form-grid">
-            <label>Rule name<input class="panel-input" bind:value={validationRuleName} /></label>
-            <label>Rule type
-              <select class="panel-input" bind:value={validationType}>
-                <option>WholeNumber</option>
-                <option>Decimal</option>
-                <option>TextLength</option>
-                <option>List</option>
-                <option>Date</option>
-                <option>Time</option>
-                <option>Custom</option>
-              </select>
-            </label>
-            <label>Operator
-              <select class="panel-input" bind:value={validationOperator}>
-                <option>Between</option>
-                <option>NotBetween</option>
-                <option>Equal</option>
-                <option>NotEqual</option>
-                <option>GreaterThan</option>
-                <option>LessThan</option>
-                <option>GreaterThanOrEqual</option>
-                <option>LessThanOrEqual</option>
-              </select>
-            </label>
-            {#if validationType === 'List'}
-              <label>Allowed values<input class="panel-input" bind:value={validationSource} placeholder="Open,Closed,Pending" /></label>
-            {:else}
-              <label>Value 1<input class="panel-input" bind:value={validationFormula1} /></label>
-              <label>Value 2<input class="panel-input" bind:value={validationFormula2} /></label>
-            {/if}
-            <div class="panel-actions">
-              <button type="button" class="primary-btn" onclick={runValidation}>Validate {rangeLabel(currentRange)}</button>
-              <button type="button" class="secondary-btn" onclick={saveValidationRule}>Save Rule</button>
-            </div>
-            {#if validationRules.length > 0}
-              <div class="rule-list">
-                {#each validationRules as rule}
-                  <div class="rule-row">
-                    <button type="button" class="result-row" onclick={() => selectRange(rule.range)}>
-                      <span>{rangeLabel(rule.range)}</span>
-                      <span>{validationLabel(rule)}</span>
-                    </button>
-                    <button type="button" class="icon-btn small" onclick={() => removeValidationRule(rule.id)} aria-label="Remove validation rule">×</button>
-                  </div>
-                {/each}
-              </div>
-            {/if}
-            <div class="result-list">
-              {#each validationResults as result}
-                <button type="button" class="result-row" onclick={() => jumpToResult(result)}>
-                  <span>{cellKey(result.row, result.col)}</span>
-                  <span>{result.error}</span>
-                </button>
-              {/each}
-            </div>
-          </div>
+          {#if validationRangesKnown}
+            {#key activeSheetStableId}
+              <ValidationPanel
+                selection={currentRange} rules={validationRules} {hiddenRows}
+                busy={gridChangeInProgress || sheetControlsPaused || saveInProgress}
+                canScan={range => rangeArea(range) <= MAX_DENSE_SELECTION_CELLS}
+                validate={validateRange} change={changeValidationRule} select={selectRange}
+                navigate={goToValidationIssue}
+              />
+            {/key}
+          {:else}
+            <p class="panel-body" role="alert">This sheet has an unreadable validation range. Check the original workbook.</p>
+          {/if}
         {:else if activePanel === 'filter'}
           <div class="panel-body form-grid sort-range-body">
             <div class="sort-range-summary">

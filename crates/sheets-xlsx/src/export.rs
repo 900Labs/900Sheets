@@ -2247,6 +2247,64 @@ mod tests {
     }
 
     #[test]
+    fn international_validation_rules_roundtrip_with_ooxml_dropdown_flags() {
+        use sheets_validation::DataValidation;
+
+        let mut visible = DataValidation::list("Öppen,Betald");
+        visible.allow_blank = false;
+        let mut hidden = visible.clone();
+        hidden.show_dropdown = false;
+        let mut length = DataValidation::text_length(ValidationOperator::LessThanOrEqual, "3", "");
+        length.formula2 = None;
+        length.allow_blank = false;
+        let rules: Vec<_> = [visible, hidden, length]
+            .into_iter()
+            .enumerate()
+            .map(|(row, validation)| ValidationRule {
+                range: (row as u32, 0, row as u32, 0),
+                validation,
+            })
+            .collect();
+        let document = XlsxDocument {
+            workbook: Workbook::new(),
+            sheet_features: vec![XlsxSheetFeatures {
+                validations: rules.clone(),
+                ..Default::default()
+            }],
+        };
+
+        let exported = export_document(&document).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&exported)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("xl/worksheets/sheet1.xml").unwrap(),
+            &mut xml,
+        )
+        .unwrap();
+        let parsed = roxmltree::Document::parse(&xml).unwrap();
+        let nodes: Vec<_> = parsed
+            .descendants()
+            .filter(|n| n.has_tag_name("dataValidation"))
+            .collect();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].attribute("allowBlank"), Some("0"));
+        assert_eq!(nodes[0].attribute("showDropDown"), Some("0"));
+        assert_eq!(nodes[1].attribute("showDropDown"), Some("1"));
+        assert_eq!(
+            nodes[0]
+                .children()
+                .find(|n| n.has_tag_name("formula1"))
+                .unwrap()
+                .text(),
+            Some("\"Öppen,Betald\"")
+        );
+        assert_eq!(nodes[2].attribute("type"), Some("textLength"));
+        assert_eq!(nodes[2].attribute("operator"), Some("lessThanOrEqual"));
+        let restored = crate::import_document(&exported).unwrap();
+        assert_eq!(restored.sheet_features[0].validations, rules);
+    }
+
+    #[test]
     fn list_validation_literals_references_and_names_roundtrip_without_ambiguity() {
         use sheets_validation::DataValidation;
 

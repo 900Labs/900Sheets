@@ -2355,7 +2355,9 @@ fn apply_cell_changes(
         .sheet(sheet_id as usize)
         .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
     let hidden_rows = HiddenRows::for_sheet(pending, sheet);
-    for change in changes {
+    let validation_rules = saved_validation_rules(sheet, &pending.metadata_before)?;
+    let mut preserve_spellings = Vec::new();
+    for (index, change) in changes.iter().enumerate() {
         if !sheet.in_bounds(change.row, change.col) {
             return Err("Cell edit is outside workbook limits".into());
         }
@@ -2363,6 +2365,14 @@ fn apply_cell_changes(
             return Err("The edit includes a hidden row. Use Clear Filter first.".into());
         }
         ensure_pending_cell_edit(pending, sheet_id, change.row, change.col)?;
+        if !validation_rules.is_empty() {
+            let literal = (!change.value.starts_with('=')).then_some(change.value.as_str());
+            if check_saved_value(&validation_rules, change.row, change.col, literal)
+                .map_err(|error| error.at(change.row, change.col))?
+            {
+                preserve_spellings.push(index);
+            }
+        }
     }
     let stable_id = sheet.stable_id();
     if pending.value_edit_keys.is_some()
@@ -2379,7 +2389,7 @@ fn apply_cell_changes(
             .workbook
             .sheet_mut(sheet_id as usize)
             .expect("validated sheet");
-        write_cell_changes(sheet, changes);
+        write_cell_changes(sheet, changes, &preserve_spellings);
         let keys = pending.value_edit_keys.as_mut().expect("tracking active");
         if keys.len() + changes.len() <= MAX_TRACKED_VALUE_EDITS {
             keys.extend(
@@ -2397,16 +2407,32 @@ fn apply_cell_changes(
     let sheet = candidate
         .sheet_mut(sheet_id as usize)
         .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
-    write_cell_changes(sheet, changes);
+    write_cell_changes(sheet, changes, &preserve_spellings);
     pending.dep_graph = dependency_graphs_for_workbook(&candidate)?;
     pending.workbook = candidate;
     pending.value_edit_keys = None;
     Ok(())
 }
 
-fn write_cell_changes(sheet: &mut Sheet, changes: &[CellChange]) {
-    for change in changes {
-        sheet.set_cell_value(change.row, change.col, change.value.clone());
+fn write_cell_changes(sheet: &mut Sheet, changes: &[CellChange], preserve_spellings: &[usize]) {
+    if preserve_spellings.is_empty() {
+        for change in changes {
+            sheet.set_cell_value(change.row, change.col, change.value.clone());
+        }
+        return;
+    }
+    let mut preserved = preserve_spellings.iter().peekable();
+    for (index, change) in changes.iter().enumerate() {
+        if preserved.peek().is_some_and(|&&next| next == index) {
+            preserved.next();
+            sheet.set_cell(
+                change.row,
+                change.col,
+                CellValue::text(change.value.clone()),
+            );
+        } else {
+            sheet.set_cell_value(change.row, change.col, change.value.clone());
+        }
     }
 }
 
@@ -2579,6 +2605,26 @@ fn move_cells_in_workbook(
     }
     if (source_area.row, source_area.col) == (destination_row, destination_col) {
         return Ok(());
+    }
+
+    let validation_rules = saved_validation_rules(sheet, &pending.metadata_before)?;
+    if !validation_rules.is_empty() {
+        for (offset, cell) in source.iter().enumerate() {
+            let (row, col) = destination_area.coordinate(offset);
+            let literal = match sheet.cell(cell.row, cell.col) {
+                Some(value) if value.is_formula() => None,
+                value => Some(value.map_or("", |value| value.raw.as_str())),
+            };
+            check_saved_value(&validation_rules, row, col, literal)
+                .map_err(|error| error.at(row, col))?;
+
+            // Overlapping source coordinates are filled by the move, so only
+            // source coordinates outside the destination are cleared.
+            if !destination_area.contains(cell.row, cell.col) {
+                check_saved_value(&validation_rules, cell.row, cell.col, Some(""))
+                    .map_err(|error| error.at(cell.row, cell.col))?;
+            }
+        }
     }
 
     let mut candidate = pending.workbook.clone();
@@ -3102,6 +3148,107 @@ impl FrontendFeatureRange {
 struct FrontendValidationRule {
     range: FrontendFeatureRange,
     validation: DataValidation,
+}
+
+struct SavedValidationRule {
+    range: FrontendFeatureRange,
+    validation: Option<DataValidation>,
+}
+
+fn saved_validation_rules(
+    sheet: &Sheet,
+    metadata: &serde_json::Value,
+) -> Result<Vec<SavedValidationRule>, String> {
+    let Some(stored_rules) = metadata
+        .get("sheet_states")
+        .and_then(|states| states.get(sheet.stable_id().to_string()))
+        .and_then(|state| state.get("validationRules"))
+    else {
+        return Ok(Vec::new());
+    };
+    let invalid_ranges =
+        || "The sheet has a data validation rule with an unreadable range.".to_string();
+    stored_rules
+        .as_array()
+        .ok_or_else(invalid_ranges)?
+        .iter()
+        .map(|rule| {
+            let range =
+                serde::Deserialize::deserialize(&rule["range"]).map_err(|_| invalid_ranges())?;
+            let validation = serde::Deserialize::deserialize(&rule["validation"]).ok();
+            Ok(SavedValidationRule { range, validation })
+        })
+        .collect()
+}
+
+enum SavedValidationError {
+    Malformed,
+    Rejected(sheets_validation::ValidationError),
+}
+
+impl SavedValidationError {
+    fn at(self, row: u32, col: u32) -> String {
+        let address = sheets_core::index_to_cell_address(row, col);
+        match self {
+            Self::Malformed => format!("{address} has an unreadable data validation rule."),
+            Self::Rejected(error) => format!("{address} violates a data validation rule: {error}"),
+        }
+    }
+}
+
+/// Check the rule at each matching coordinate. A true result means numeric
+/// conversion must retain any spelling differences to preserve the literal.
+fn check_saved_value(
+    rules: &[SavedValidationRule],
+    row: u32,
+    col: u32,
+    literal: Option<&str>,
+) -> Result<bool, SavedValidationError> {
+    use sheets_validation::ValidationType;
+    let mut preserve_spelling = false;
+    let mut canonical = None;
+    let mut rejection = None;
+    for rule in rules {
+        let (r1, c1, r2, c2) = rule.range.tuple();
+        if !(r1.min(r2)..=r1.max(r2)).contains(&row) || !(c1.min(c2)..=c1.max(c2)).contains(&col) {
+            continue;
+        }
+        let validation = rule
+            .validation
+            .as_ref()
+            .ok_or(SavedValidationError::Malformed)?;
+        let Some(input) = literal else { continue };
+        if let Err(error) = sheets_validation::check_literal_value(validation, input) {
+            rejection.get_or_insert(error);
+        }
+        let literal_list = validation.validation_type == ValidationType::List
+            && !validation
+                .source
+                .as_deref()
+                .is_some_and(|s| s.starts_with('='));
+        if !preserve_spelling
+            && (literal_list || validation.validation_type == ValidationType::TextLength)
+        {
+            // Explicit list codes retain their spelling. A length limit alone
+            // should not turn numbers into text if normalization still passes.
+            let normalized = canonical.get_or_insert_with(|| {
+                input
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.to_string())
+            });
+            preserve_spelling = normalized.as_deref().is_some_and(|number| {
+                number != input
+                    && (literal_list
+                        || sheets_validation::check_literal_value(validation, number).is_err())
+            });
+        }
+    }
+    if let Some(error) = rejection {
+        return Err(SavedValidationError::Rejected(error));
+    }
+    Ok(preserve_spelling)
 }
 
 #[derive(serde::Deserialize)]
@@ -4826,6 +4973,7 @@ mod tests {
     mod filtered;
     mod moves;
     mod sort;
+    mod validation;
     mod workloads;
 
     pub(super) fn test_state() -> AppState {

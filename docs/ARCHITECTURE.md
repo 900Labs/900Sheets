@@ -57,7 +57,9 @@ Each Copy, Cut or Paste advances a counter before waiting for pending edits. Pas
 
 The desktop captures the selected rectangle after pending edits finish. It keeps the original workbook session, stable sheet ID and source values until the move commits. A source edit or a change that can reorder the cells invalidates the cut even if identical text still occupies the old address. Before dispatch, the UI validates each destination value and the blanks left behind at vacated addresses. Overlapping positions are validated only against their final values.
 
-`move_cells` takes the dense source in row order and a destination origin. Rust checks the rectangle, stable sheet identity, current raw values, bounds and protection in the pending transaction. It copies typed cells from the original snapshot to a candidate, so overlaps and literal text such as `=A1` retain their meaning.
+Full sheet reads and incremental updates tell the editor which cells contain formulas. Cut uses that information to distinguish a formula from literal text such as `=A1`.
+
+`move_cells` takes the dense source in row order and a destination origin. Rust checks the rectangle, stable sheet identity, current raw values, bounds and protection in the pending transaction. It independently checks the typed source values against destination rules and checks blanks at vacated addresses using the rules saved at transaction start. Only then does it copy typed cells from the original snapshot to a candidate.
 
 The [reference translator](../crates/sheets-formula/src/moves.rs) checks each surviving formula against the original rectangle once. Token spans identify which addresses to change while preserving quotes, strings and spacing. A moved formula keeps its previous targets unless they moved too. Overwritten formulas disappear before the scan. Locks apply to rewritten cells on every sheet. A split range, unsupported reference or circular dependency rejects the candidate.
 
@@ -100,6 +102,12 @@ The [search engine](../crates/sheets-core/src/data_tools.rs) matches raw cell co
 The planner checks each changed literal against the saved rules for the stable sheet ID. It uses the complete replacement text before numeric conversion, so leading zeros count in list and text-length checks. A typed no-op requires no edit. An empty result removes the cell value and leaves its format intact.
 
 Apply uses visibility and validation rules from the transaction's starting metadata. Replace All rechecks both counts. Replace Next checks the address and original text of one match. Each action commits once. If reading the new grid fails, the editor blocks editing and retries the read independently of the write.
+
+## Data validation
+
+[ValidationPanel](../apps/desktop/src/lib/ValidationPanel.svelte) keeps a separate draft and a copy of the selection at open. Loading a saved rule copies its range and settings. Editing inputs or switching rules invalidates any outstanding validation result. The panel renders at most 25 issues at once. Rule changes use the same metadata transactions as Undo, Redo and native saves.
+
+The [editor](../apps/desktop/src/lib/utils/validation.ts) checks proposed entries before showing optimistic changes. The selected cell alone renders its list dropdown. Native batch edits and Find and Replace read the saved rules for the stable sheet ID from the transaction's starting metadata. They check the entire proposed change before writing. The [validation crate](../crates/sheets-validation/src/lib.rs) supplies the same literal checks for those operations and for checking stored cells. Real formulas are distinct from literal text beginning with an equals sign.
 
 ## Candidate transactions
 
