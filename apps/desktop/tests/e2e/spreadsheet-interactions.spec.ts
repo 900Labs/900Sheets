@@ -15,7 +15,7 @@ interface MockOptions {
   recoveryWriteDelayMs?: number
   recoveryRestoreFails?: boolean
   showFirstRun?: boolean
-  cellEvaluations?: Record<string, { numeric_value: number | null; display: string }>
+  cellEvaluations?: Record<string, { numeric_value: number | null; display: string; cell_type?: string }>
   initialCells?: Record<string, string>
   incrementalBatch?: boolean
   batchDelayMs?: number
@@ -926,6 +926,23 @@ test('locale setting persists verified grid accessibility labels', async ({ page
 
   await page.reload()
   await expect(page.getByRole('grid', { name: 'Kalkylblad' })).toBeVisible()
+})
+
+test('locale: blank cell titles are localized in ordinary and frozen panes', async ({ page }) => {
+  await openWorkbook(page)
+  await page.locator('.menu-bar button').filter({ hasText: /^Tools$/ }).click()
+  await page.getByRole('button', { name: 'Locale Settings...' }).click()
+  await page.getByLabel('Interface language').selectOption('sv')
+  await page.keyboard.press('Escape')
+  await expect(cell(page, 'A1')).toHaveAttribute('title', 'A1: tom')
+  const goTo = page.getByRole('textbox', { name: 'Gå till cell eller område' })
+  await goTo.fill('B2')
+  await goTo.press('Enter')
+  await page.locator('.menu-bar button').filter({ hasText: /^View$/ }).click()
+  await page.getByRole('button', { name: 'Freeze Panes at Selection' }).click()
+  await expect(cell(page, 'A1')).toHaveClass(/frozen/)
+  await expect(cell(page, 'A1')).toHaveAttribute('title', 'A1: tom')
+  await expect(cell(page, 'B2')).toHaveAttribute('title', 'B2: tom')
 })
 
 test('dense operations fail quickly for selections above the shared safety budget', async ({ page }) => {
@@ -3901,6 +3918,20 @@ for (const key of ['Delete', 'Backspace']) {
   })
 }
 
+test('validation: Enter on a saved rule keeps focus inside the dialog', async ({ page }) => {
+  await openSavedValidationWorkbook(page)
+  await filterMenuCommand(page, 'Data Validation...')
+  const dialog = page.getByRole('dialog', { name: 'Data Validation' })
+  const rule = dialog.locator('.rule-list .result-row').filter({ hasText: 'Status' })
+  await rule.focus()
+  await rule.press('Enter')
+  await expect(rule).toBeFocused()
+  await expect(rule).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('grid')).toHaveAttribute('aria-activedescendant', 'grid-cell-1-0')
+  await page.keyboard.press('Tab')
+  await expect.poll(() => dialog.evaluate(element => element.contains(document.activeElement))).toBe(true)
+})
+
 test('validation: selecting a saved rule validates with its actual settings', async ({ page }) => {
   await openSavedValidationWorkbook(page)
   await page.evaluate(() => {
@@ -4189,4 +4220,40 @@ test('validation: large imported rules allow metadata updates without a dense sc
   await dialog.getByRole('button', { name: 'Validate A2:A500000' }).click()
   await expect(dialog.getByRole('alert')).toContainText('200,000 cells')
   expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.validate_range_cmd ?? 0)).toBe(0)
+})
+
+test('validation: Cut checks literal equals text but permits a real formula after an incremental edit', async ({ page }) => {
+  await installTauriMock(page, {
+    initialCells: { '0:0': '=1+2', '1:0': 'Paid' },
+    cellEvaluations: { '0:0': { cell_type: 'text', numeric_value: null, display: '=1+2' } },
+    incrementalBatch: true,
+    initialNativeMetadata: { sheet_states: { '1': { validationRules: [{
+      id: 'required', label: 'Status',
+      range: { startRow: 1, startCol: 0, endRow: 1, endCol: 0 },
+      validation: { validation_type: 'List', operator: 'Between', formula1: null, formula2: null,
+        source: 'Open,Paid', allow_blank: false, show_dropdown: true, error_style: 'Stop',
+        error_title: null, error_message: null, prompt_title: null, prompt_message: null },
+    }] } } },
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await useClipboardReadback(page)
+  async function moveToStatus() {
+    await cell(page, 'A1').click()
+    await page.keyboard.press('Control+X')
+    await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+    await cell(page, 'A2').click()
+    await page.keyboard.press('Control+V')
+  }
+  await moveToStatus()
+  await expect(page.locator('.toolbar-status')).toContainText('A2 violates Status')
+  await expect(cell(page, 'A1')).toHaveText('=1+2')
+  await expect(cell(page, 'A2')).toHaveText('Paid')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.begin_workbook_transaction ?? 0)).toBe(0)
+  await enterCellText(page, 'A1', '=1+3')
+  await moveToStatus()
+  await expect(page.locator('.toolbar-status')).toContainText('Moved 1 cell')
+  await expect(cell(page, 'A2')).toHaveText('=1+3')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__.length)).toBe(1)
 })

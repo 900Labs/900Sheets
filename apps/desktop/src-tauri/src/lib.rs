@@ -2607,6 +2607,26 @@ fn move_cells_in_workbook(
         return Ok(());
     }
 
+    let validation_rules = saved_validation_rules(sheet, &pending.metadata_before)?;
+    if !validation_rules.is_empty() {
+        for (offset, cell) in source.iter().enumerate() {
+            let (row, col) = destination_area.coordinate(offset);
+            let literal = match sheet.cell(cell.row, cell.col) {
+                Some(value) if value.is_formula() => None,
+                value => Some(value.map_or("", |value| value.raw.as_str())),
+            };
+            check_saved_value(&validation_rules, row, col, literal)
+                .map_err(|error| error.at(row, col))?;
+
+            // Overlapping source coordinates are filled by the move, so only
+            // source coordinates outside the destination are cleared.
+            if !destination_area.contains(cell.row, cell.col) {
+                check_saved_value(&validation_rules, cell.row, cell.col, Some(""))
+                    .map_err(|error| error.at(cell.row, cell.col))?;
+            }
+        }
+    }
+
     let mut candidate = pending.workbook.clone();
     let destination_sheet = candidate
         .sheet_mut(sheet_id as usize)

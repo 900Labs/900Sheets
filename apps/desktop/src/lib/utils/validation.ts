@@ -28,9 +28,9 @@ export interface ValidationErrorData {
   error: string
 }
 
-export function checkValidationValue(validation: ValidationDefinition, value: string): string | null {
+export function checkValidationValue(validation: ValidationDefinition, value: string, isFormula = value.startsWith('=')): string | null {
   if (!isKnownValidation(validation)) return 'This saved rule cannot be read.'
-  if (value.startsWith('=')) return null
+  if (isFormula) return null
   if (!value.trim()) return validation.allow_blank ? null : 'Value is required'
   if (validation.validation_type === 'List') {
     if ((validation.source ?? '').startsWith('=')) return null

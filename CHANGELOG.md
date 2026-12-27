@@ -17,6 +17,8 @@
 
 ### Fixed
 
+- Cut and Paste checks saved rules against the stored cell type. Moving text such as `=1+2` into a list that excludes it now leaves both cells unchanged.
+- Selecting a saved rule keeps keyboard focus inside Data Validation. Blank cell tooltips use the selected language in both ordinary and frozen panes.
 - Delete and Backspace stop before clearing any cells if a saved rule requires a value. Validating a saved rule uses that rule's range and settings.
 - Text length checks agree across typing, pasting, replacement and validation for names such as `Åsa`. List codes such as `001` retain their leading zeros.
 - Find and Replace checks saved validation rules before changing cells. Removing a cell's entire value keeps its formatting and makes formulas treat it as blank.

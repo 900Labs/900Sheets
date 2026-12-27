@@ -57,7 +57,9 @@ Each Copy, Cut or Paste advances a counter before waiting for pending edits. Pas
 
 The desktop captures the selected rectangle after pending edits finish. It keeps the original workbook session, stable sheet ID and source values until the move commits. A source edit or a change that can reorder the cells invalidates the cut even if identical text still occupies the old address. Before dispatch, the UI validates each destination value and the blanks left behind at vacated addresses. Overlapping positions are validated only against their final values.
 
-`move_cells` takes the dense source in row order and a destination origin. Rust checks the rectangle, stable sheet identity, current raw values, bounds and protection in the pending transaction. It copies typed cells from the original snapshot to a candidate, so overlaps and literal text such as `=A1` retain their meaning.
+Full sheet reads and incremental updates tell the editor which cells contain formulas. Cut uses that information to distinguish a formula from literal text such as `=A1`.
+
+`move_cells` takes the dense source in row order and a destination origin. Rust checks the rectangle, stable sheet identity, current raw values, bounds and protection in the pending transaction. It independently checks the typed source values against destination rules and checks blanks at vacated addresses using the rules saved at transaction start. Only then does it copy typed cells from the original snapshot to a candidate.
 
 The [reference translator](../crates/sheets-formula/src/moves.rs) checks each surviving formula against the original rectangle once. Token spans identify which addresses to change while preserving quotes, strings and spacing. A moved formula keeps its previous targets unless they moved too. Overwritten formulas disappear before the scan. Locks apply to rewritten cells on every sheet. A split range, unsupported reference or circular dependency rejects the candidate.
 

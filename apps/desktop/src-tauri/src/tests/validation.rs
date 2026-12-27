@@ -240,3 +240,148 @@ fn permissive_length_rule_keeps_numbers_numeric_for_formulas() {
         .unwrap();
     assert_eq!(result.display, "TRUE");
 }
+
+#[test]
+fn cut_rejects_formula_like_literal_and_keeps_transaction_atomic() {
+    let state = test_state();
+    let comments = Mutex::new(SheetComments::default());
+    let metadata = status_metadata();
+    {
+        let mut book = state.workbook.lock().unwrap();
+        let sheet = book.sheet_mut(0).unwrap();
+        sheet.set_cell(0, 0, CellValue::text("=1+2"));
+        sheet.set_cell_value(0, 1, "source".into());
+        sheet.set_cell_value(1, 0, "Paid".into());
+        sheet.set_cell_value(1, 1, "destination".into());
+    }
+    let before = state.workbook.lock().unwrap().clone();
+    let source = [(0, "=1+2"), (1, "source")].map(|(col, value)| CellChange {
+        row: 0,
+        col,
+        value: value.into(),
+    });
+
+    begin_transaction(metadata.clone(), &state, &comments).unwrap();
+    let result = move_cells_in_workbook(&state, 0, "1", &source, 1, 0);
+    commit_transaction(metadata, &state, &comments).unwrap();
+
+    assert!(
+        result.is_err_and(|error| error.contains("A2") && error.contains("Open, Paid")),
+        "Cut must reject the stored literal at A2"
+    );
+    let book = state.workbook.lock().unwrap();
+    assert!(workbook_deltas_between(&before, &book).is_empty());
+    let history = state.history.lock().unwrap();
+    assert!(history.undo.is_empty());
+    assert!(history.redo.is_empty());
+}
+
+#[test]
+fn cut_rejects_required_blanks_at_final_destinations_and_vacated_sources() {
+    for (source_row, destination_row, source_value) in [(0, 1, ""), (1, 0, "Open")] {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        let metadata = status_metadata();
+        {
+            let mut book = state.workbook.lock().unwrap();
+            book.sheet_mut(0)
+                .unwrap()
+                .set_cell_value(1, 0, "Open".into());
+        }
+        let before = state.workbook.lock().unwrap().clone();
+        let source = [CellChange {
+            row: source_row,
+            col: 0,
+            value: source_value.into(),
+        }];
+
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        let result = move_cells_in_workbook(&state, 0, "1", &source, destination_row, 0);
+        commit_transaction(metadata, &state, &comments).unwrap();
+        assert!(result.is_err_and(|error| error.contains("A2") && error.contains("required")));
+        let book = state.workbook.lock().unwrap();
+        assert!(workbook_deltas_between(&before, &book).is_empty());
+        assert!(state.history.lock().unwrap().undo.is_empty());
+    }
+}
+
+#[test]
+fn cut_accepts_real_formula_and_validates_the_final_overlap() {
+    let state = test_state();
+    let comments = Mutex::new(SheetComments::default());
+    let metadata = status_metadata();
+    {
+        let mut book = state.workbook.lock().unwrap();
+        let sheet = book.sheet_mut(0).unwrap();
+        sheet.set_cell(0, 0, CellValue::formula("=1+2"));
+        sheet.set_cell_value(1, 0, "Paid".into());
+    }
+    let source = [
+        CellChange {
+            row: 0,
+            col: 0,
+            value: "=1+2".into(),
+        },
+        CellChange {
+            row: 1,
+            col: 0,
+            value: "Paid".into(),
+        },
+    ];
+
+    begin_transaction(metadata.clone(), &state, &comments).unwrap();
+    move_cells_in_workbook(&state, 0, "1", &source, 1, 0).unwrap();
+    commit_transaction(metadata, &state, &comments).unwrap();
+    {
+        let book = state.workbook.lock().unwrap();
+        let sheet = book.sheet(0).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
+        assert_eq!(sheet.cell(1, 0), Some(&CellValue::formula("=1+2")));
+        assert_eq!(sheet.cell(2, 0), Some(&CellValue::text("Paid")));
+    }
+
+    assert_eq!(state.history.lock().unwrap().undo.len(), 1);
+    restore_history_transaction(&state, &comments, false).unwrap();
+    let book = state.workbook.lock().unwrap();
+    let sheet = book.sheet(0).unwrap();
+    assert_eq!(sheet.cell(0, 0), Some(&CellValue::formula("=1+2")));
+    assert_eq!(sheet.cell(1, 0), Some(&CellValue::text("Paid")));
+    assert!(sheet.cell(2, 0).is_none());
+}
+
+#[test]
+fn cut_blocks_malformed_rules_but_keeps_same_location_a_no_op() {
+    let state = test_state();
+    let comments = Mutex::new(SheetComments::default());
+    let mut metadata = status_metadata();
+    let rule = &mut metadata["sheet_states"]["1"]["validationRules"][0];
+    rule["validation"]["validation_type"] = "UnknownLegacyRule".into();
+    {
+        let mut book = state.workbook.lock().unwrap();
+        book.sheet_mut(0)
+            .unwrap()
+            .set_cell(0, 0, CellValue::formula("=1+2"));
+    }
+    let source = [CellChange {
+        row: 0,
+        col: 0,
+        value: "=1+2".into(),
+    }];
+    begin_transaction(metadata.clone(), &state, &comments).unwrap();
+    let result = move_cells_in_workbook(&state, 0, "1", &source, 1, 0);
+    assert!(result.is_err_and(|error| error.contains("A2") && error.contains("unreadable")));
+    abort_transaction(&state).unwrap();
+
+    metadata["sheet_states"]["1"]["validationRules"][0]["range"] = serde_json::Value::Null;
+    begin_transaction(metadata.clone(), &state, &comments).unwrap();
+    let result = move_cells_in_workbook(&state, 0, "1", &source, 2, 0);
+    assert!(result.is_err_and(|error| error.contains("unreadable range")));
+    move_cells_in_workbook(&state, 0, "1", &source, 0, 0).unwrap();
+    commit_transaction(metadata, &state, &comments).unwrap();
+    let book = state.workbook.lock().unwrap();
+    assert_eq!(
+        book.sheet(0).unwrap().cell(0, 0),
+        Some(&CellValue::formula("=1+2"))
+    );
+    assert!(state.history.lock().unwrap().undo.is_empty());
+}

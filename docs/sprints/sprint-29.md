@@ -19,15 +19,17 @@ Review also identified differences between the selected list entry and its store
 
 Changing the name of a rule covering A2:A500000 updates metadata without scanning the range. Creating rules and checking values still have a 200,000-cell limit. Checking a range includes hidden rows and shows 25 issues per page. A late reply cannot replace the results for a different rule.
 
+Final review found that Cut could move literal text such as `=1+2` over a validated status. Both the editor and native transaction now check the stored cell type, the final destination values and any blanks left by the move. Selecting a saved rule keeps keyboard focus inside the dialog. Blank cell tooltips follow the interface language in ordinary and frozen panes.
+
 ## Verification
 
-The [local quality gate](../../scripts/verify-local.sh) passed 711 Rust tests, 42 frontend unit tests and 160 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed. All 21 focused Chromium cases passed three consecutive runs.
+After the review fixes, the [local quality gate](../../scripts/verify-local.sh) passed 715 Rust tests, 42 frontend unit tests and 163 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed. Four new native cases and three new Chromium cases cover the review findings.
 
 The [native tests](../../apps/desktop/src-tauri/src/tests/validation.rs) cover rejection without partial edits, filtered changes, Undo, Redo, save and reopen. Browser tests use simulated desktop commands. The validation dialog fit horizontally at 1024 × 768, 800 × 500 and 390 × 715. Short screens use vertical scrolling.
 
 The XLSX regression inspects worksheet XML and reimports required entries, international list values, both dropdown settings and a text length limit. The separate LibreOffice round trip passed. See the [test matrix](../COMPATIBILITY_MATRIX.md) for individual cases.
 
-All seven [optional performance checks](../QUALITY_GATE.md#desktop-performance-checks) passed separately on a development Mac. For 100 single-cell edits in a synthetic 100,000-cell sheet with formulas, the median native transaction took 5.74 ms and the 95th percentile took 5.97 ms. These timings cover ordinary edits and exclude rendering and full-range validation scans.
+Before the review fixes, all seven [optional performance checks](../QUALITY_GATE.md#desktop-performance-checks) passed separately on a development Mac. For 100 single-cell edits in a synthetic 100,000-cell sheet with formulas, the median native transaction took 5.74 ms and the 95th percentile took 5.97 ms. These timings cover ordinary edits and exclude rendering and full-range validation scans.
 
 ## Remaining limits
 

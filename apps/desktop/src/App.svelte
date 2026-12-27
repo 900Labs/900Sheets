@@ -62,7 +62,7 @@
   let activeSheetStableId: string = $state('')
   let cellContents: Record<string, string> = $state({})
   let cellDisplays: Record<string, string> = $state({})
-  let cellNumericValues: Record<string, { source: string; value: number | null }> = $state({})
+  let cellEvaluations: Record<string, { source: string; value: number | null; isFormula: boolean }> = $state({})
   let selectedRow: number = $state(0)
   let selectedCol: number = $state(0)
   let selectionStart: { row: number; col: number } = $state({ row: 0, col: 0 })
@@ -1270,7 +1270,7 @@
       sheetRefreshError = ''
       cellContents = {}
       cellDisplays = {}
-      cellNumericValues = {}
+      cellEvaluations = {}
     }
   }
 
@@ -1434,16 +1434,21 @@
 
   function cellNumericValue(key: string): number {
     const source = cellContents[key] ?? ''
-    const evaluated = cellNumericValues[key]
+    const evaluated = cellEvaluations[key]
     if (evaluated && evaluated.source === source) return evaluated.value ?? Number.NaN
     if (source.trim() === '' || source.startsWith('=')) return Number.NaN
     const value = Number(source)
     return Number.isFinite(value) ? value : Number.NaN
   }
 
-  function evaluatedCellValue(cell: CellData) {
-    return {
+  function recordCellEvaluation(evaluations: typeof cellEvaluations, key: string, cell: CellData) {
+    if (cell.cell_type === 'empty' || (cell.numeric_value === undefined && cell.cell_type !== 'formula')) {
+      delete evaluations[key]
+      return
+    }
+    evaluations[key] = {
       source: cell.value,
+      isFormula: cell.cell_type === 'formula',
       value: typeof cell.numeric_value === 'number' && Number.isFinite(cell.numeric_value) ? cell.numeric_value : null,
     }
   }
@@ -2112,11 +2117,7 @@
       }
       if (cell.format) cellFormats[key] = cell.format
       else delete cellFormats[key]
-      if (cell.numeric_value !== undefined && cell.cell_type !== 'empty') {
-        cellNumericValues[key] = evaluatedCellValue(cell)
-      } else {
-        delete cellNumericValues[key]
-      }
+      recordCellEvaluation(cellEvaluations, key, cell)
     }
   }
 
@@ -2134,21 +2135,19 @@
         const contents: Record<string, string> = {}
         const displays: Record<string, string> = {}
         const formats: CellFormatMap = {}
-        const numericValues: typeof cellNumericValues = {}
+        const evaluations: typeof cellEvaluations = {}
         for (const cell of data) {
           const key = cellKey(cell.row, cell.col)
           contents[key] = cell.value
           displays[key] = cell.display
           if (cell.format) formats[key] = cell.format
-          if (cell.numeric_value !== undefined && cell.cell_type !== 'empty') {
-            numericValues[key] = evaluatedCellValue(cell)
-          }
+          recordCellEvaluation(evaluations, key, cell)
         }
         beforeApply?.()
         cellContents = contents
         cellDisplays = displays
         cellFormats = formats
-        cellNumericValues = numericValues
+        cellEvaluations = evaluations
         loadedSheet = sheet
         sheetRefreshError = ''
         for (const [key, pending] of pendingCellChanges) {
@@ -2322,7 +2321,10 @@
           }
           sourceCells.push({ row: sourceRow, col: sourceCol, value: cells[row][col] })
           if (!sameLocation && validationRules.length > 0) {
-            const destinationError = validationMessageForValue(targetRow, targetCol, cells[row][col])
+            // Cut preserves the stored type, including plain text beginning with '='.
+            const sourceCell = cellEvaluations[cellKey(sourceRow, sourceCol)]
+            const isFormula = sourceCell?.source === cells[row][col] && sourceCell.isFormula
+            const destinationError = validationMessageForValue(targetRow, targetCol, cells[row][col], isFormula)
             if (destinationError) throw new Error(destinationError)
             const sourceIsOverwritten = sourceRow >= r.startRow && sourceRow < r.startRow + size.rows
               && sourceCol >= r.startCol && sourceCol < r.startCol + size.cols
@@ -2865,7 +2867,7 @@
     cellContents = {}
     cellDisplays = {}
     cellFormats = {}
-    cellNumericValues = {}
+    cellEvaluations = {}
     await refreshSheetData(currentSheetContext(), generation)
     if (generation !== sheetSelectionGeneration) return
     sheetNeedsRetry = !loadedSheet
@@ -3693,7 +3695,7 @@
   function filterMatches(row: number, col: number, needle: string, threshold: number | null): boolean {
     const key = cellKey(row, col)
     if (threshold !== null) {
-      const evaluated = cellNumericValues[key]
+      const evaluated = cellEvaluations[key]
       const numeric = evaluated?.source === getCellValue(row, col) ? evaluated.value : null
       return numeric !== null && (filterCondition === 'GreaterThan' ? numeric > threshold : numeric < threshold)
     }
@@ -3938,7 +3940,7 @@
     formulaBarDraftDirty = false
     goToValue = rangeLabel(r)
     revealCell(r.startRow, r.startCol)
-    focusGrid()
+    if (!activePanel) focusGrid()
   }
 
   function goToAddress() {
@@ -4120,11 +4122,11 @@
     }
   }
 
-  function validationMessageForValue(row: number, col: number, value: string): string | null {
+  function validationMessageForValue(row: number, col: number, value: string, isFormula?: boolean): string | null {
     if (!validationRangesKnown) return 'This sheet has an unreadable validation range.'
     for (const rule of validationRules) {
       if (!cellInRange(rule.range, row, col)) continue
-      const error = checkValidationValue(rule.validation, value)
+      const error = checkValidationValue(rule.validation, value, isFormula)
       if (error) return `${cellKey(row, col)} violates ${rule.label}: ${error}`
     }
     return null
@@ -4686,7 +4688,7 @@
     aria-label={cellAccessibleName(r, c)}
     aria-selected={selectedRow === r && selectedCol === c}
     tabindex="-1"
-    title={`${cellKey(r, c)}: ${getCellDisplay(r, c) || 'blank'}`}
+    title={`${cellKey(r, c)}: ${getCellDisplay(r, c) || translate(locale, 'blank')}`}
     style="height: {ROW_HEIGHT}px; {getCellStyle(r, c, hosted)}"
   >
     {#if editingCell === cellKey(r, c)}
