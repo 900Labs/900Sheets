@@ -178,190 +178,142 @@ pub enum ValidationError {
     NotDate,
     #[error("Value must be in the list: {0}")]
     NotInList(String),
-    #[error("Value {0} is not {1} {2}")]
+    #[error("Value is {0}. Expected {1} {2}.")]
     ConstraintFailed(String, String, String),
-    #[error("Text length {0} is not {1} {2}")]
+    #[error("Text length is {0} (UTF-16 units). Expected {1} {2}.")]
     TextLengthFailed(String, String, String),
     #[error("Custom validation failed: {0}")]
     CustomFailed(String),
 }
 
-/// Validate a single cell value against a data validation rule
+/// Validate an existing cell. Formula results are outside literal validation.
 pub fn validate_cell(
     sheet: &Sheet,
     row: u32,
     col: u32,
     validation: &DataValidation,
 ) -> Result<(), ValidationError> {
-    let cell_opt = sheet.cell(row, col);
-    let value = cell_opt.map(|c| c.raw.as_str()).unwrap_or("");
+    match sheet.cell(row, col) {
+        Some(cell) if cell.is_formula() => Ok(()),
+        cell => check_literal_value(validation, cell.map_or("", |cell| cell.raw.as_str())),
+    }
+}
 
-    if value.is_empty() {
-        if validation.allow_blank {
-            return Ok(());
-        }
-        return Err(ValidationError::Required);
+/// Validate text entered into the grid before it is converted to a cell value.
+pub fn check_new_value(validation: &DataValidation, value: &str) -> Result<(), ValidationError> {
+    if value.starts_with('=') {
+        return Ok(());
+    }
+    check_literal_value(validation, value)
+}
+
+/// Validate a literal, including text that begins with '=' but is not a formula.
+pub fn check_literal_value(
+    validation: &DataValidation,
+    value: &str,
+) -> Result<(), ValidationError> {
+    let trimmed = trim_editor_input(value);
+    if trimmed.is_empty() {
+        return if validation.allow_blank {
+            Ok(())
+        } else {
+            Err(ValidationError::Required)
+        };
     }
 
-    match validation.validation_type {
-        ValidationType::List => validate_list(value, validation),
-        ValidationType::WholeNumber => {
-            let n = value
-                .parse::<f64>()
-                .map_err(|_| ValidationError::NotWholeNumber)?;
-            if n.fract() != 0.0 {
+    let is_text_length = validation.validation_type == ValidationType::TextLength;
+    let measured = match validation.validation_type {
+        ValidationType::List => return validate_list(trimmed, validation),
+        ValidationType::Custom => return Ok(()),
+        ValidationType::TextLength => value.encode_utf16().count() as f64,
+        _ => {
+            let number = editor_number(trimmed);
+            if !number.is_finite() {
+                return Err(ValidationError::NotNumber);
+            }
+            if validation.validation_type == ValidationType::WholeNumber && number.fract() != 0.0 {
                 return Err(ValidationError::NotWholeNumber);
             }
-            validate_numeric(n, validation)
+            number
         }
-        ValidationType::Decimal => {
-            let n = value
-                .parse::<f64>()
-                .map_err(|_| ValidationError::NotNumber)?;
-            validate_numeric(n, validation)
-        }
-        ValidationType::Date => {
-            let n = value.parse::<f64>().map_err(|_| ValidationError::NotDate)?;
-            validate_numeric(n, validation)
-        }
-        ValidationType::Time => {
-            let n = value.parse::<f64>().map_err(|_| ValidationError::NotDate)?;
-            validate_numeric(n, validation)
-        }
-        ValidationType::TextLength => {
-            let len = value.len() as f64;
-            validate_text_length(len, validation)
-        }
-        ValidationType::Custom => {
-            // Custom validation: formula1 is a formula that should evaluate to true
-            // For simplicity, we check if the formula contains a comparison
-            // In a full implementation, this would evaluate the formula
-            Ok(())
-        }
+    };
+    let parse_bound = |bound: Option<&str>| bound.filter(|s| !s.is_empty()).map(editor_number);
+    let first = parse_bound(validation.formula1.as_deref());
+    let second = parse_bound(validation.formula2.as_deref());
+    let between = || {
+        first.is_none_or(|bound| measured >= bound) && second.is_none_or(|bound| measured <= bound)
+    };
+    use ValidationOperator::*;
+    let passes = match validation.operator {
+        Between => between(),
+        NotBetween => !between(),
+        Equal => first.is_none_or(|bound| measured == bound),
+        NotEqual => first.is_none_or(|bound| measured != bound),
+        GreaterThan => first.is_none_or(|bound| measured > bound),
+        LessThan => first.is_none_or(|bound| measured < bound),
+        GreaterThanOrEqual => first.is_none_or(|bound| measured >= bound),
+        LessThanOrEqual => first.is_none_or(|bound| measured <= bound),
+    };
+    if passes {
+        return Ok(());
     }
+
+    let first = first.map(|n| n.to_string());
+    let second = second.map(|n| n.to_string());
+    let (operator, expected) = match (validation.operator, first, second) {
+        (Between, Some(first), Some(second)) => ("between", format!("{first} and {second}")),
+        (NotBetween, Some(first), Some(second)) => {
+            ("less than", format!("{first} or greater than {second}"))
+        }
+        (Between, Some(first), None) => ("at least", first),
+        (NotBetween, Some(first), None) => ("less than", first),
+        (Between, None, Some(second)) => ("at most", second),
+        (NotBetween, None, Some(second)) => ("greater than", second),
+        (NotBetween, None, None) => ("outside", "the configured range".into()),
+        (single, first, _) => (operator_str(single), first.unwrap_or_default()),
+    };
+    let error = if is_text_length {
+        ValidationError::TextLengthFailed
+    } else {
+        ValidationError::ConstraintFailed
+    };
+    Err(error(measured.to_string(), operator.into(), expected))
 }
 
 fn validate_list(value: &str, validation: &DataValidation) -> Result<(), ValidationError> {
     let source = validation.source.as_deref().unwrap_or("");
-    // XLSX list validations may point at a range or defined name. The core
-    // validator does not yet resolve workbook references, so preserve these
-    // rules without falsely rejecting values as if the formula were a literal.
+    // XLSX range and defined-name sources are preserved without treating
+    // them as literal option strings.
     if source.starts_with('=') {
         return Ok(());
     }
-    let allowed: Vec<&str> = source.split(',').map(|s| s.trim()).collect();
-    if allowed.iter().any(|&a| a.eq_ignore_ascii_case(value)) {
-        Ok(())
-    } else {
-        Err(ValidationError::NotInList(source.to_string()))
-    }
-}
-
-fn validate_numeric(n: f64, validation: &DataValidation) -> Result<(), ValidationError> {
-    let min = validation
-        .formula1
-        .as_deref()
-        .and_then(|s| s.parse::<f64>().ok());
-    let max = validation
-        .formula2
-        .as_deref()
-        .and_then(|s| s.parse::<f64>().ok());
-
-    let op_str = operator_str(validation.operator);
-
-    let passes = match validation.operator {
-        ValidationOperator::Between => {
-            min.map(|m| n >= m).unwrap_or(true) && max.map(|m| n <= m).unwrap_or(true)
-        }
-        ValidationOperator::NotBetween => {
-            !(min.map(|m| n >= m).unwrap_or(true) && max.map(|m| n <= m).unwrap_or(true))
-        }
-        ValidationOperator::Equal => min.map(|m| (n - m).abs() < f64::EPSILON).unwrap_or(true),
-        ValidationOperator::NotEqual => min.map(|m| (n - m).abs() >= f64::EPSILON).unwrap_or(true),
-        ValidationOperator::GreaterThan => min.map(|m| n > m).unwrap_or(true),
-        ValidationOperator::LessThan => min.map(|m| n < m).unwrap_or(true),
-        ValidationOperator::GreaterThanOrEqual => min.map(|m| n >= m).unwrap_or(true),
-        ValidationOperator::LessThanOrEqual => min.map(|m| n <= m).unwrap_or(true),
+    let entries = || {
+        source
+            .split(',')
+            .map(trim_editor_input)
+            .filter(|s| !s.is_empty())
     };
-
-    if passes {
-        Ok(())
-    } else {
-        Err(ValidationError::ConstraintFailed(
-            format_number(n),
-            op_str.to_string(),
-            format!(
-                "{}{}",
-                min.map(format_number).unwrap_or_default(),
-                max.map(|m| format!(" and {}", format_number(m)))
-                    .unwrap_or_default()
-            ),
-        ))
+    let input = value.to_lowercase();
+    if entries().any(|entry| entry.to_lowercase() == input) {
+        return Ok(());
     }
-}
-
-fn validate_text_length(len: f64, validation: &DataValidation) -> Result<(), ValidationError> {
-    let min = validation
-        .formula1
-        .as_deref()
-        .and_then(|s| s.parse::<f64>().ok());
-    let max = validation
-        .formula2
-        .as_deref()
-        .and_then(|s| s.parse::<f64>().ok());
-
-    let op_str = operator_str(validation.operator);
-
-    let passes = match validation.operator {
-        ValidationOperator::Between => {
-            min.map(|m| len >= m).unwrap_or(true) && max.map(|m| len <= m).unwrap_or(true)
-        }
-        ValidationOperator::NotBetween => {
-            !(min.map(|m| len >= m).unwrap_or(true) && max.map(|m| len <= m).unwrap_or(true))
-        }
-        ValidationOperator::Equal => min.map(|m| (len - m).abs() < f64::EPSILON).unwrap_or(true),
-        ValidationOperator::NotEqual => {
-            min.map(|m| (len - m).abs() >= f64::EPSILON).unwrap_or(true)
-        }
-        ValidationOperator::GreaterThan => min.map(|m| len > m).unwrap_or(true),
-        ValidationOperator::LessThan => min.map(|m| len < m).unwrap_or(true),
-        ValidationOperator::GreaterThanOrEqual => min.map(|m| len >= m).unwrap_or(true),
-        ValidationOperator::LessThanOrEqual => min.map(|m| len <= m).unwrap_or(true),
-    };
-
-    if passes {
-        Ok(())
-    } else {
-        Err(ValidationError::TextLengthFailed(
-            len.to_string(),
-            op_str.to_string(),
-            format!(
-                "{}{}",
-                min.map(|m| m.to_string()).unwrap_or_default(),
-                max.map(|m| format!(" and {}", m)).unwrap_or_default()
-            ),
-        ))
+    let allowed = entries().collect::<Vec<_>>().join(", ");
+    if allowed.is_empty() {
+        return Err(ValidationError::NotInList("(no entries configured)".into()));
     }
+    Err(ValidationError::NotInList(allowed))
 }
 
 fn operator_str(op: ValidationOperator) -> &'static str {
     match op {
         ValidationOperator::Between => "between",
-        ValidationOperator::NotBetween => "not between",
+        ValidationOperator::NotBetween => "outside",
         ValidationOperator::Equal => "equal to",
-        ValidationOperator::NotEqual => "not equal to",
+        ValidationOperator::NotEqual => "different from",
         ValidationOperator::GreaterThan => "greater than",
         ValidationOperator::LessThan => "less than",
-        ValidationOperator::GreaterThanOrEqual => "greater than or equal to",
-        ValidationOperator::LessThanOrEqual => "less than or equal to",
-    }
-}
-
-fn format_number(n: f64) -> String {
-    if n.fract() == 0.0 {
-        format!("{}", n as i64)
-    } else {
-        format!("{}", n)
+        ValidationOperator::GreaterThanOrEqual => "at least",
+        ValidationOperator::LessThanOrEqual => "at most",
     }
 }
 
@@ -381,50 +333,34 @@ pub fn validate_range(sheet: &Sheet, rule: &ValidationRule) -> Vec<((u32, u32), 
     errors
 }
 
-/// Find all cells that would fail validation if a new value is set
-pub fn check_new_value(
-    validation: &DataValidation,
-    new_value: &str,
-) -> Result<(), ValidationError> {
-    if new_value.is_empty() {
-        if validation.allow_blank {
-            return Ok(());
-        }
-        return Err(ValidationError::Required);
-    }
+fn trim_editor_input(value: &str) -> &str {
+    // JavaScript trim includes the byte-order mark and excludes NEL.
+    value.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
+}
 
-    match validation.validation_type {
-        ValidationType::List => validate_list(new_value, validation),
-        ValidationType::WholeNumber => {
-            let n = new_value
-                .parse::<f64>()
-                .map_err(|_| ValidationError::NotWholeNumber)?;
-            if n.fract() != 0.0 {
-                return Err(ValidationError::NotWholeNumber);
+fn editor_number(value: &str) -> f64 {
+    let value = trim_editor_input(value);
+    let radix = match value.as_bytes() {
+        [] => return 0.0,
+        [b'0', b'x' | b'X', _, ..] => 16,
+        [b'0', b'o' | b'O', _, ..] => 8,
+        [b'0', b'b' | b'B', _, ..] => 2,
+        _ => {
+            return match value {
+                "Infinity" | "+Infinity" => f64::INFINITY,
+                "-Infinity" => f64::NEG_INFINITY,
+                _ if value.trim_start_matches(['+', '-']).starts_with(['i', 'I']) => f64::NAN,
+                _ => value.parse().unwrap_or(f64::NAN),
             }
-            validate_numeric(n, validation)
         }
-        ValidationType::Decimal => {
-            let n = new_value
-                .parse::<f64>()
-                .map_err(|_| ValidationError::NotNumber)?;
-            validate_numeric(n, validation)
-        }
-        ValidationType::Date => {
-            let n = new_value
-                .parse::<f64>()
-                .map_err(|_| ValidationError::NotDate)?;
-            validate_numeric(n, validation)
-        }
-        ValidationType::Time => {
-            let n = new_value
-                .parse::<f64>()
-                .map_err(|_| ValidationError::NotDate)?;
-            validate_numeric(n, validation)
-        }
-        ValidationType::TextLength => validate_text_length(new_value.len() as f64, validation),
-        ValidationType::Custom => Ok(()),
-    }
+    };
+    value[2..]
+        .chars()
+        .try_fold(0.0, |number, ch| {
+            ch.to_digit(radix)
+                .map(|digit| number * f64::from(radix) + f64::from(digit))
+        })
+        .unwrap_or(f64::NAN)
 }
 
 // ============================================================================
@@ -1391,6 +1327,100 @@ mod tests {
         let errors = validate_range(&sheet, &rule);
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].0, (0, 1));
+    }
+
+    #[test]
+    fn validation_regression_range_counts_text_length_in_utf16() {
+        let mut sheet = make_sheet();
+        sheet.set_cell_value(0, 0, "Åsa".into());
+        let rule = ValidationRule {
+            range: (0, 0, 0, 0),
+            validation: DataValidation::text_length(ValidationOperator::Equal, "3", ""),
+        };
+
+        let errors = validate_range(&sheet, &rule);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn literal_checks_match_editor_list_length_and_number_semantics() {
+        let rule = DataValidation::list("Open, Åben");
+        assert!(check_literal_value(&rule, "\u{feff}åBEN\u{00a0}").is_ok());
+        assert!(check_literal_value(&rule, "=Open").is_err());
+        assert!(check_literal_value(&rule, "").is_ok());
+        let range = DataValidation::list("=Sheet1!A1:A2");
+        assert!(check_literal_value(&range, "Open").is_ok());
+        let length = DataValidation::text_length(ValidationOperator::Equal, "2", "");
+        assert!(check_literal_value(&length, "🐈").is_ok());
+        assert!(check_literal_value(&length, "猫").is_err());
+        let number = DataValidation::whole_number(ValidationOperator::Equal, "12", "");
+        for value in ["12", " 12 ", "0xC", "0o14", "0b1100"] {
+            assert!(check_literal_value(&number, value).is_ok(), "{value}");
+        }
+        for value in ["12.5", "12x", "Infinity", "0b2", "+0xC", "\u{0085}12"] {
+            assert!(check_literal_value(&number, value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn stored_formulas_are_skipped_but_formula_like_text_is_checked() {
+        let mut sheet = make_sheet();
+        sheet.set_cell_value(0, 0, "=1+2".into());
+        sheet.set_cell(0, 1, sheets_core::CellValue::text("=1+2"));
+        let required = DataValidation {
+            allow_blank: false,
+            ..DataValidation::list("Open,Paid")
+        };
+        let rule = ValidationRule {
+            range: (0, 0, 0, 2),
+            validation: required,
+        };
+
+        assert!(check_new_value(&rule.validation, "=1+2").is_ok());
+        assert_eq!(
+            validate_range(&sheet, &rule),
+            vec![
+                ((0, 1), ValidationError::NotInList("Open, Paid".into())),
+                ((0, 2), ValidationError::Required),
+            ]
+        );
+    }
+
+    #[test]
+    fn numeric_comparisons_follow_editor_bounds() {
+        use ValidationOperator::*;
+        for (operator, first, second, input, accepted) in [
+            (Between, "2", "5", "2", true),
+            (Between, "2", "5", "5", true),
+            (Between, "2", "", "1", false),
+            (Between, "", "5", "6", false),
+            (Between, "bad", "5", "4", false),
+            (NotBetween, "2", "5", "5", false),
+            (NotBetween, "2", "5", "1", true),
+            (Equal, "0.0000000000000001", "", "0", false),
+            (NotEqual, "0.0000000000000001", "", "0", true),
+            (GreaterThan, "2", "0", "2", false),
+            (GreaterThanOrEqual, "2", "0", "2", true),
+            (LessThan, "2", "0", "2", false),
+            (LessThanOrEqual, "2", "0", "2", true),
+            (Equal, "   ", "", "0", true),
+            (Equal, "0xC", "", "12", true),
+        ] {
+            let rule = DataValidation::decimal(operator, first, second);
+            assert_eq!(
+                check_literal_value(&rule, input).is_ok(),
+                accepted,
+                "{operator:?} {first:?}, {second:?}: {input:?}"
+            );
+        }
+
+        let rule = DataValidation::text_length(Equal, "3", "");
+        assert!(check_literal_value(&rule, " Å ").is_ok());
+        let error = check_literal_value(&rule, " 🐈 ").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Text length is 4 (UTF-16 units). Expected equal to 3."
+        );
     }
 
     // --- Conditional Formatting Tests ---

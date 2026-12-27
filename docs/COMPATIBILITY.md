@@ -114,6 +114,16 @@ Replace Next changes the first occurrence in one cell. Replace All requires a pr
 
 Preview and both replacement actions check changed literal entries against the active sheet's saved rules, including required values, explicit lists, numeric comparisons and text length. As with direct editing, custom formulas and lists backed by a range are not evaluated. Formula edits go through formula checks. Removing a formula's leading `=` leaves literal text. Removing all content clears the value and preserves cell formatting.
 
+## Data validation
+
+[Data Validation](USER_GUIDE.md#data-validation) saves rules per sheet. Direct edits, Paste, Delete, Backspace and Find and Replace check changed literal entries. A rejected change leaves the batch and history intact. Clearing skips filtered rows and already empty cells. Checking a range includes filtered rows and shows 25 issues per page.
+
+- Literal lists use comma-separated entries. Matching trims surrounding whitespace and ignores case using Unicode lowercase. A visible dropdown offers the first enabled literal list's entries that pass all matching rules. It omits entries starting with `=` to avoid inserting a formula.
+- Text length uses UTF-16 code units, including spaces in nonblank values. Whitespace alone counts as blank. A numeric-looking list code such as `001` stays text when conversion would change its spelling. Under a text length rule alone, numbers stay numeric unless conversion would violate the rule.
+- New rules and validation scans are limited to 200,000 cells. Updating an existing rule over a larger range keeps its original coordinates and skips the scan.
+- Formula cells follow the formula engine's checks. Literal validation skips their calculated results. Range-backed lists, named list sources and custom formulas are preserved for XLSX. Their expressions are not evaluated locally. Imported formula-based comparison limits can be retained when renaming a rule. Enter numeric limits for local comparisons.
+- The editor creates Stop rules. It preserves imported prompt and error settings, but does not implement Excel's interactive Warning or Information overrides. Rule names are local workbook metadata.
+
 ## Recovery and rotating backups
 
 Recovery snapshots use the native workbook representation and are stored in the operating system's per-user app data directory, separate from source and saved workbook files.

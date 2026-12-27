@@ -234,6 +234,23 @@ If a replacement would break a saved validation rule, the dialog identifies the 
 
 Close the dialog and choose **Undo** to reverse one replacement action, including a complete **Replace All**. If the replacement succeeds but the sheet fails to reload, choose **Retry loading sheet**. This reloads the updated cells without repeating the replacement.
 
+## Data Validation
+
+To keep a status column consistent, select B2:B20 and choose **Data > Data Validation...**.
+
+1. Name the rule `Status`. Choose **List** under **Rule type** and enter `Open, Paid, Pending` in **Allowed values**.
+2. Clear **Allow blank cells** to require a status. Leave **Show dropdown in cell** checked.
+3. Choose **Validate B2:B20** to check existing entries without saving the rule. **Save Rule** stores it and shows any issues. Existing entries stay in place until you correct them.
+4. Close the dialog and select B2. Click the arrow at the right edge of the cell or press **Alt+Down** to choose a status. You can also type a value. If several rules apply, the dropdown only offers entries that satisfy all of them.
+
+To change an existing rule, choose its row under **Saved rules on this sheet**. Check the range at the top, adjust the settings and choose **Update Rule**. The rule keeps its original range even if you opened the dialog on a different cell. Use **New rule** to return to the original selection. The **×** beside a rule removes it. Undo and Redo cover rule changes and cell edits separately.
+
+**Validate** checks the full rule range, including filtered rows. Select an issue to close the dialog and go to the cell. For a hidden issue, clear the filter first. Use **Previous** and **Next** when there are more than 25 issues.
+
+If B3 requires a value, pressing **Delete** or **Backspace** on B2:B5 leaves the entire selection unchanged when B3 is visible and populated. Filtered-out cells stay untouched. An invalid Paste or replacement also stops before writing any changes.
+
+**Text length** counts `Åsa` and `Zoë` as three each. Some symbols, including many emoji, count as two. Use numeric spreadsheet dates and times for **Date** and **Time** rules. See [validation compatibility](COMPATIBILITY.md#data-validation) for the limits on formula and list sources.
+
 ## Data tools and advanced features
 
 - Named ranges are saved bookmarks. Formula name evaluation is not implemented.

@@ -530,6 +530,15 @@ pub struct ReplacementPlan {
     pub changes: Vec<((u32, u32), CellValue)>,
 }
 
+/// The proposed replacement, before numeric normalization.
+pub enum ReplacementInput<'a> {
+    Formula,
+    Literal {
+        raw: &'a str,
+        unchanged_number: bool,
+    },
+}
+
 impl<'a> Replacement<'a> {
     pub fn new(find: &'a str, replacement: &'a str, match_case: bool, first_only: bool) -> Self {
         Self {
@@ -550,14 +559,34 @@ impl<'a> Replacement<'a> {
         self.plan_checked(cells, max_cells, max_bytes, |_, _, _| Ok(()))
     }
 
-    /// Validate each changed literal in its original spelling, as in the editor.
-    /// A rejected value discards the plan before any changes reach the sheet.
+    /// Validate changed literals before numeric normalization.
     pub fn plan_checked<'cell, E: From<ReplaceAllLimitError>>(
         &self,
         cells: impl IntoIterator<Item = ((u32, u32), &'cell CellValue)>,
         max_cells: usize,
         max_bytes: usize,
         validate: impl Fn(u32, u32, &str) -> Result<(), E>,
+    ) -> Result<ReplacementPlan, E> {
+        self.plan_with_input(cells, max_cells, max_bytes, |row, col, input| {
+            if let ReplacementInput::Literal {
+                raw,
+                unchanged_number: false,
+            } = input
+            {
+                validate(row, col, raw)?;
+            }
+            Ok(false)
+        })
+    }
+
+    /// Preflight each changed value before applying the plan. Return true from
+    /// the check to preserve a literal spelling that numeric conversion would change.
+    pub fn plan_with_input<'cell, E: From<ReplaceAllLimitError>>(
+        &self,
+        cells: impl IntoIterator<Item = ((u32, u32), &'cell CellValue)>,
+        max_cells: usize,
+        max_bytes: usize,
+        check: impl Fn(u32, u32, ReplacementInput<'_>) -> Result<bool, E>,
     ) -> Result<ReplacementPlan, E> {
         let mut matched = 0;
         let mut changes = Vec::new();
@@ -584,10 +613,10 @@ impl<'a> Replacement<'a> {
             matched += usize::from(has_match);
             if let Some(new_raw) = new_raw {
                 let new_cell = if cell.is_formula() && new_raw.starts_with('=') {
+                    check(row, col, ReplacementInput::Formula)?;
                     CellValue::formula(new_raw)
                 } else {
-                    // A numeric spelling change such as 2 -> 002 is a no-op.
-                    // Retain the input until list and text-length rules have run.
+                    // Keep the original spelling available to rules that compare text.
                     let number = if cell.cell_type == CellType::Number {
                         new_raw
                             .parse::<f64>()
@@ -597,14 +626,26 @@ impl<'a> Replacement<'a> {
                     } else {
                         None
                     };
-                    if number.as_ref() == Some(cell) {
+                    let unchanged_number = number.as_ref() == Some(cell);
+                    let preserve_spelling = check(
+                        row,
+                        col,
+                        ReplacementInput::Literal {
+                            raw: &new_raw,
+                            unchanged_number,
+                        },
+                    )?;
+                    let preserve_spelling = preserve_spelling
+                        && number.as_ref().is_some_and(|number| number.raw != new_raw);
+                    if unchanged_number && !preserve_spelling {
                         continue;
                     }
-                    validate(row, col, &new_raw)?;
                     if new_raw.is_empty() {
                         CellValue::empty()
                     } else {
-                        number.unwrap_or_else(|| CellValue::text(new_raw))
+                        number
+                            .filter(|_| !preserve_spelling)
+                            .unwrap_or_else(|| CellValue::text(new_raw))
                     }
                 };
                 if changes.len() == max_cells {

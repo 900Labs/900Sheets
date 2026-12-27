@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Data > Data Validation...** lets you edit saved rules, require values, choose entries from a dropdown in the selected cell and jump from a validation issue to its cell.
 - Find and Replace can search visible rows, the original selection or the entire sheet. Navigate matches in either direction, replace one occurrence or preview the number of cells that would change.
 - The status bar shows how many selected rows are visible and how many the filter hides.
 - **Remove Duplicates** previews the number of matches and lets you choose comparison columns and exclude a header. **Filter Rows** shows how many data rows match.
@@ -16,6 +17,8 @@
 
 ### Fixed
 
+- Delete and Backspace stop before clearing any cells if a saved rule requires a value. Validating a saved rule uses that rule's range and settings.
+- Text length checks agree across typing, pasting, replacement and validation for names such as `Åsa`. List codes such as `001` retain their leading zeros.
 - Find and Replace checks saved validation rules before changing cells. Removing a cell's entire value keeps its formatting and makes formulas treat it as blank.
 - Replacements refresh the formula bar with the grid. A failed reload blocks editing and offers a retry without applying the change twice.
 - Find labels hidden matches without jumping to a different cell and discards results from previous searches and sheets.

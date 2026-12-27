@@ -307,6 +307,8 @@ async function installTauriMock(page: Page, options: MockOptions = {}) {
               sheets: cloneJson(sheets),
               metadata: cloneJson(savedNative.metadata),
             }
+          case 'validate_range_cmd':
+            return []
           case 'get_pivot_columns':
             return [{ col: 0, name: 'Month' }, { col: 1, name: 'Sales' }]
           case 'create_chart':
@@ -3860,4 +3862,331 @@ test('Find and Replace pages long result lists and wraps across page boundaries'
   await expect(current).toContainText('A51')
   await page.getByRole('button', { name: 'Previous page' }).click()
   await expect(current).toContainText('A1')
+})
+
+async function openSavedValidationWorkbook(page: Page, features: Record<string, unknown> = {}) {
+  await installTauriMock(page, {
+    initialCells: { '0:0': 'Open', '1:0': 'Open' },
+    initialNativeMetadata: { sheet_states: { '1': { validationRules: [{
+      id: 'required', label: 'Status',
+      range: { startRow: 1, startCol: 0, endRow: 1, endCol: 0 },
+      validation: { validation_type: 'List', operator: 'Between', formula1: null, formula2: null,
+        source: 'Open,Paid', allow_blank: false, show_dropdown: true, error_style: 'Stop',
+        error_title: null, error_message: null, prompt_title: null, prompt_message: null },
+    }, {
+      id: 'short', label: 'Name',
+      range: { startRow: 0, startCol: 1, endRow: 0, endCol: 1 },
+      validation: { validation_type: 'TextLength', operator: 'LessThanOrEqual', formula1: '3', formula2: null,
+        source: null, allow_blank: true, show_dropdown: false, error_style: 'Stop',
+        error_title: null, error_message: null, prompt_title: null, prompt_message: null },
+    }], ...features } } },
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+}
+
+for (const key of ['Delete', 'Backspace']) {
+  test(`validation: ${key} refuses to clear an entire range containing a required cell`, async ({ page }) => {
+    await openSavedValidationWorkbook(page)
+    const before = await page.evaluate(() => (window as any).__COMMAND_COUNTS__.begin_workbook_transaction ?? 0)
+    const goTo = page.getByRole('textbox', { name: 'Go to cell or range' })
+    await goTo.fill('A1:A2')
+    await goTo.press('Enter')
+    await page.keyboard.press(key)
+    await expect(page.locator('.toolbar-status')).toContainText('A2')
+    await expect(cell(page, 'A1')).toHaveText('Open')
+    await expect(cell(page, 'A2')).toHaveText('Open')
+    expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.begin_workbook_transaction ?? 0)).toBe(before)
+  })
+}
+
+test('validation: selecting a saved rule validates with its actual settings', async ({ page }) => {
+  await openSavedValidationWorkbook(page)
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    runtime.invoke = async (command: string, args: Record<string, unknown>) => {
+      if (command === 'validate_range_cmd') { (window as any).__VALIDATING__ = args.rule; return [] }
+      return invoke(command, args)
+    }
+  })
+  await filterMenuCommand(page, 'Data Validation...')
+  await page.locator('.rule-list .result-row').filter({ hasText: 'Status' }).click()
+  await page.getByRole('button', { name: /^Validate A2/ }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).__VALIDATING__)).toMatchObject({
+    range: [1, 0, 1, 0],
+    validation: { validation_type: 'List', source: 'Open,Paid', allow_blank: false, error_style: 'Stop' },
+  })
+})
+
+test('validation: text length accepts Åsa but rejects four characters', async ({ page }) => {
+  await openSavedValidationWorkbook(page)
+  await cell(page, 'B1').dblclick()
+  await page.locator('input.cell-input').fill('Åsa')
+  await page.locator('input.cell-input').press('Enter')
+  await expect(cell(page, 'B1')).toHaveText('Åsa')
+  await cell(page, 'B1').dblclick()
+  await page.locator('input.cell-input').fill('Åsas')
+  await page.locator('input.cell-input').press('Enter')
+  await expect(page.locator('.toolbar-status')).toContainText('3')
+  await page.keyboard.press('Escape')
+  await expect(cell(page, 'B1')).toHaveText('Åsa')
+})
+
+test('validation: update a saved rule and its blank setting without creating a duplicate', async ({ page }) => {
+  await openSavedValidationWorkbook(page)
+  await filterMenuCommand(page, 'Data Validation...')
+  const statusRule = page.locator('.rule-list .result-row').filter({ hasText: 'Status' })
+  await statusRule.click()
+  await expect(page.getByLabel('Rule type')).toHaveValue('List')
+  await expect(page.getByLabel('Allowed values')).toHaveValue('Open,Paid')
+  await expect(page.getByLabel('Allow blank cells')).not.toBeChecked()
+  await page.getByLabel('Allowed values').fill('Open,Paid,Pending')
+  await page.getByLabel('Allow blank cells').check()
+  await page.getByRole('button', { name: 'Update Rule' }).click()
+  await expect(page.getByRole('dialog').getByRole('status')).toContainText('Updated Status')
+  await expect(statusRule).toHaveCount(1)
+  await statusRule.click()
+  await expect(page.getByLabel('Allowed values')).toHaveValue('Open,Paid,Pending')
+  await expect(page.getByLabel('Allow blank cells')).toBeChecked()
+})
+
+test('validation: list choices update the active cell, formula bar and history', async ({ page }) => {
+  await openSavedValidationWorkbook(page, { frozenColCount: 1 })
+  await cell(page, 'A2').click()
+  const picker = page.getByRole('combobox', { name: 'Allowed values for A2' })
+  await expect(picker).toBeVisible()
+  await picker.selectOption('Paid')
+  await expect(cell(page, 'A2')).toHaveText('Paid')
+  await expect(page.getByRole('textbox', { name: 'Formula bar' })).toHaveValue('Paid')
+  await expect(page.getByRole('grid')).toBeFocused()
+  await page.keyboard.press('Control+Z')
+  await expect(cell(page, 'A2')).toHaveText('Open')
+  await page.keyboard.press('Control+Y')
+  await expect(cell(page, 'A2')).toHaveText('Paid')
+  await page.keyboard.press('Control+S')
+  await expect(page.locator('.toolbar-status')).toContainText('Saved')
+  await page.keyboard.press('Control+O')
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await cell(page, 'A2').click()
+  await expect(picker).toBeVisible()
+  await expect(cell(page, 'A2')).toHaveText('Paid')
+  await cell(page, 'A1').click()
+  await expect(picker).toHaveCount(0)
+})
+
+test('validation: updating a list is undoable and preserves the original rule on reopen', async ({ page }) => {
+  await openSavedValidationWorkbook(page)
+  await filterMenuCommand(page, 'Data Validation...')
+  await page.locator('.rule-list .result-row').filter({ hasText: 'Status' }).click()
+  await page.getByLabel('Allowed values').fill('Open,Paid,Öppen')
+  await page.getByLabel('Show dropdown in cell').uncheck()
+  await page.getByRole('button', { name: 'Update Rule' }).click()
+  await expect(page.getByRole('dialog').getByRole('status')).toContainText('Updated Status')
+  await page.getByRole('button', { name: 'Close' }).click()
+  const picker = page.getByRole('combobox', { name: 'Allowed values for A2' })
+  await expect(picker).toHaveCount(0)
+  await page.keyboard.press('Control+Z')
+  await expect(cell(page, 'A1')).toHaveAttribute('aria-selected', 'true')
+  await cell(page, 'A2').click()
+  await expect(picker).toBeVisible()
+  await page.keyboard.press('Control+Y')
+  await expect(cell(page, 'A1')).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('Control+S')
+  await expect(page.locator('.toolbar-status')).toContainText('Saved')
+  const rules = await page.evaluate(() => (window as any).__RECOVERY_TEST__.nativeSaves.at(-1).sheet_states['1'].validationRules)
+  expect(rules).toHaveLength(2)
+  expect(rules[0]).toMatchObject({
+    id: 'required', range: { startRow: 1, endRow: 1, startCol: 0, endCol: 0 },
+    validation: { source: 'Open,Paid,Öppen', allow_blank: false, show_dropdown: false, error_title: null },
+  })
+  await page.keyboard.press('Control+O')
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await cell(page, 'A2').click()
+  await expect(picker).toHaveCount(0)
+  await page.keyboard.press('Delete')
+  await expect(page.locator('.toolbar-status')).toContainText('Value is required')
+})
+
+test('validation: sparse deletion skips filtered required cells', async ({ page }) => {
+  await openSavedValidationWorkbook(page, { hiddenRows: { '1': true }, activeFilterLabel: 'Filtered' })
+  const box = page.getByRole('textbox', { name: 'Go to cell or range' })
+  await box.fill('A1:A5000')
+  await box.press('Enter')
+  await page.keyboard.press('Delete')
+  await expect(page.locator('.toolbar-status')).toContainText('Cleared 1 cell')
+  await expect(cell(page, 'A1')).toHaveText('')
+  await clearFilteredSelection(page)
+  await expect(cell(page, 'A2')).toHaveText('Open')
+})
+
+test('validation: issue pages identify hidden cells and navigate to visible addresses', async ({ page }) => {
+  await openSavedValidationWorkbook(page, { hiddenRows: { '1': true } })
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    runtime.invoke = (command: string, args: any) => command === 'validate_range_cmd'
+      ? Promise.resolve(Array.from({ length: 26 }, (_, row) => ({ row, col: 0, error: 'Value is required' })))
+      : invoke(command, args)
+  })
+  const box = page.getByRole('textbox', { name: 'Go to cell or range' })
+  await box.fill('A1:A26')
+  await box.press('Enter')
+  await filterMenuCommand(page, 'Data Validation...')
+  await page.getByRole('button', { name: 'Validate A1:A26' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByRole('status')).toContainText('26 issues')
+  await expect(dialog.getByRole('button', { name: /^A2 Value is required/ })).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Next', exact: true }).click()
+  await dialog.getByRole('button', { name: /^A26 Value is required/ }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(cell(page, 'A26')).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('grid')).toBeFocused()
+})
+
+test('validation: list choices respect overlapping rules, including a hidden dropdown', async ({ page }) => {
+  const rule = (source: string, dropdown: boolean) => ({
+    id: source, label: 'Code', range: { startRow: 0, endRow: 0, startCol: 0, endCol: 0 },
+    validation: {
+      validation_type: 'List', operator: 'Between', formula1: null, formula2: null, source,
+      allow_blank: false, show_dropdown: dropdown, error_style: 'Stop',
+      error_title: null, error_message: null, prompt_title: null, prompt_message: null,
+    },
+  })
+  await openSavedValidationWorkbook(page, { validationRules: [
+    rule('Open,Öppen,001,=2+2', true), rule('öppen,001,=2+2', false),
+  ] })
+  const picker = page.getByRole('combobox', { name: 'Allowed values for A1' })
+  await expect(picker.locator('option:not([hidden])')).toHaveText(['Öppen', '001'])
+  await picker.selectOption('001')
+  await expect(cell(page, 'A1')).toHaveText('001')
+  await expect(page.getByRole('textbox', { name: 'Formula bar' })).toHaveValue('001')
+  await cell(page, 'B1').click()
+  await cell(page, 'A1').dblclick()
+  await expect(page.locator('.cell-input')).toHaveValue('001')
+  await page.keyboard.press('Escape')
+})
+
+test('validation: imported formula limits survive a label change without claiming success', async ({ page }) => {
+  await openSavedValidationWorkbook(page, { validationRules: [{
+    id: 'legacy', label: 'Budget', range: { startRow: 0, endRow: 2, startCol: 1, endCol: 1 },
+    validation: {
+      validation_type: 'Decimal', operator: 'LessThan', formula1: '$D$1', formula2: null, source: null,
+      allow_blank: true, show_dropdown: false, error_style: 'Warning', prompt_title: 'Budget limit',
+      error_title: null, error_message: null, prompt_message: null,
+    },
+  }] })
+  await filterMenuCommand(page, 'Data Validation...')
+  const dialog = page.getByRole('dialog')
+  await dialog.locator('.rule-list .result-row').click()
+  await expect(dialog.getByRole('button', { name: 'Validate B1:B3' })).toBeDisabled()
+  await expect(dialog).toContainText('cannot be checked')
+  await dialog.getByLabel('Rule name').fill('Revised budget')
+  await dialog.getByRole('button', { name: 'Update Rule' }).click()
+  await expect(dialog.getByRole('status')).toContainText('Existing limits preserved')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await page.keyboard.press('Control+S')
+  await expect(page.locator('.toolbar-status')).toContainText('Saved')
+  const saved = await page.evaluate(() => (window as any).__RECOVERY_TEST__.nativeSaves.at(-1))
+  expect(saved.sheet_states['1'].validationRules[0]).toMatchObject({
+    id: 'legacy', label: 'Revised budget',
+    validation: { formula1: '$D$1', formula2: null, error_style: 'Warning', prompt_title: 'Budget limit' },
+  })
+})
+
+test('validation: a delayed read cannot report results for another rule', async ({ page }) => {
+  await openSavedValidationWorkbook(page)
+  await page.evaluate(() => {
+    const w = window as any
+    const invoke = w.__TAURI_INTERNALS__.invoke
+    w.__TAURI_INTERNALS__.invoke = (command: string, args: any) => command === 'validate_range_cmd'
+      ? new Promise(resolve => { w.finishCheck = () => resolve([{ row: 1, col: 0, error: 'Old issue' }]) })
+      : invoke(command, args)
+  })
+  await filterMenuCommand(page, 'Data Validation...')
+  const dialog = page.getByRole('dialog')
+  await dialog.locator('.rule-list .result-row').filter({ hasText: 'Status' }).click()
+  await dialog.getByRole('button', { name: 'Validate A2' }).click()
+  await expect.poll(() => page.evaluate(() => !!(window as any).finishCheck)).toBe(true)
+  await dialog.locator('.rule-list .result-row').filter({ hasText: 'Name' }).click()
+  await page.evaluate(() => (window as any).finishCheck())
+  await expect(dialog.getByRole('button', { name: 'Validate B1' })).toBeEnabled()
+  await expect(dialog).not.toContainText('Old issue')
+  await expect(dialog.getByLabel('Comparison').locator('option:checked')).toHaveText('Less than or equal to')
+})
+
+test('validation: invalid paste leaves earlier cells untouched and creates no history', async ({ page }) => {
+  await openSavedValidationWorkbook(page)
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText: async () => 'Paid\nRejected' } })
+  })
+  await cell(page, 'A1').click()
+  await page.keyboard.press('Control+V')
+  await expect(page.locator('.toolbar-status')).toContainText('A2')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await expect(cell(page, 'A2')).toHaveText('Open')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.begin_workbook_transaction ?? 0)).toBe(0)
+})
+
+test('validation: create, use and remove a required list on a compact screen', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 715 })
+  await openWorkbook(page)
+  await filterMenuCommand(page, 'Data Validation...')
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Rule type').selectOption('List')
+  await dialog.getByLabel('Allowed values').fill('Open,Paid')
+  await dialog.getByLabel('Allow blank cells').uncheck()
+  await dialog.getByRole('button', { name: 'Save Rule' }).click()
+  await expect(dialog.getByRole('status')).toContainText('Saved')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  const picker = page.getByRole('combobox', { name: 'Allowed values for A1' })
+  await picker.selectOption('Open')
+  await page.keyboard.press('Backspace')
+  await expect(page.locator('.toolbar-status')).toBeVisible()
+  await expect(page.locator('.toolbar-status')).toContainText('A1')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await filterMenuCommand(page, 'Data Validation...')
+  await dialog.getByRole('button', { name: /Remove validation rule/ }).click()
+  await expect(dialog.getByRole('status')).toContainText('Removed')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await expect(picker).toHaveCount(0)
+  await cell(page, 'A1').press('Delete')
+  await expect(cell(page, 'A1')).toHaveText('')
+})
+
+test('validation: unsupported rules do not block unrelated entries or offer list choices', async ({ page }) => {
+  await openSavedValidationWorkbook(page, { validationRules: [{
+    id: 'legacy', label: 'Older rule', range: { startRow: 1, endRow: 1, startCol: 0, endCol: 0 },
+    validation: { validation_type: 'UnknownLegacyRule' },
+  }] })
+  await enterCellText(page, 'B1', 'abc')
+  await cell(page, 'A2').click()
+  await expect(page.locator('.list-cell select')).toHaveCount(0)
+  await page.keyboard.press('Delete')
+  await expect(page.locator('.toolbar-status')).toContainText('cannot be read')
+  await expect(cell(page, 'A2')).toHaveText('Open')
+  await filterMenuCommand(page, 'Data Validation...')
+  await expect(page.locator('.rule-list .result-row')).toBeDisabled()
+})
+
+test('validation: large imported rules allow metadata updates without a dense scan', async ({ page }) => {
+  await openSavedValidationWorkbook(page, { validationRules: [{
+    id: 'statuses', label: 'Status', range: { startRow: 1, endRow: 499999, startCol: 0, endCol: 0 },
+    validation: {
+      validation_type: 'List', operator: 'Between', formula1: null, formula2: null, source: 'Open,Paid',
+      allow_blank: true, show_dropdown: true, error_style: 'Stop',
+      error_title: null, error_message: null, prompt_title: null, prompt_message: null,
+    },
+  }] })
+  await filterMenuCommand(page, 'Data Validation...')
+  const dialog = page.getByRole('dialog')
+  await dialog.locator('.rule-list .result-row').click()
+  await dialog.getByLabel('Rule name').fill('Payment status')
+  await dialog.getByRole('button', { name: 'Update Rule' }).click()
+  await expect(dialog.getByRole('status')).toContainText('Updated Payment status')
+  await expect(dialog.locator('.rule-list .result-row')).toContainText('A2:A500000')
+  await dialog.getByRole('button', { name: 'Validate A2:A500000' }).click()
+  await expect(dialog.getByRole('alert')).toContainText('200,000 cells')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.validate_range_cmd ?? 0)).toBe(0)
 })

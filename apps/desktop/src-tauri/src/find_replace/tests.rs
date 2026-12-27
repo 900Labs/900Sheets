@@ -501,26 +501,6 @@ fn replacement_checks_saved_rules_at_preview_and_again_before_writing() {
 }
 
 #[test]
-fn replacement_checks_match_editor_list_and_length_semantics() {
-    let rule = DataValidation::list("Open, Åben");
-    assert!(check_replacement_value(&rule, " åBEN ").is_ok());
-    assert!(check_replacement_value(&rule, "=Open").is_err());
-    assert!(check_replacement_value(&rule, "").is_ok());
-    let range = DataValidation::list("=Sheet1!A1:A2");
-    assert!(check_replacement_value(&range, "Open").is_ok());
-    let length = DataValidation::text_length(ValidationOperator::Equal, "2", "");
-    assert!(check_replacement_value(&length, "🐈").is_ok());
-    assert!(check_replacement_value(&length, "猫").is_err());
-    let number = DataValidation::whole_number(ValidationOperator::Equal, "12", "");
-    for value in ["12", " 12 ", "0xC", "0o14", "0b1100"] {
-        assert!(check_replacement_value(&number, value).is_ok(), "{value}");
-    }
-    for value in ["12.5", "12x", "Infinity", "0b2"] {
-        assert!(check_replacement_value(&number, value).is_err(), "{value}");
-    }
-}
-
-#[test]
 fn replacement_validates_literal_input_before_number_conversion() {
     let state = test_state();
     let comments = Mutex::new(SheetComments::default());
@@ -530,13 +510,14 @@ fn replacement_validates_literal_input_before_number_conversion() {
         let sheet = book.sheet_mut(0).unwrap();
         sheet.set_cell_value(0, 0, "2".into());
         sheet.set_cell_value(1, 0, "=1".into());
+        sheet.set_cell(2, 0, CellValue::text("=Literal"));
         *state.dep_graphs.lock().unwrap() = dependency_graphs_for_workbook(&book).unwrap();
     }
     let metadata = serde_json::json!({"sheet_states": {id.clone(): {"validationRules": [{
         "range":{"startRow":0,"startCol":0,"endRow":0,"endCol":0},
         "validation": DataValidation::list("1,2")
     }, {
-        "range":{"startRow":1,"startCol":0,"endRow":1,"endCol":0},
+        "range":{"startRow":1,"startCol":0,"endRow":2,"endCol":0},
         "validation": DataValidation::list("Open,Paid")
     }]}}});
     let preview = |find: &str, replace: &str| {
@@ -552,9 +533,11 @@ fn replacement_validates_literal_input_before_number_conversion() {
     assert!(preview("2", "001").unwrap_err().contains("A1"));
     assert_eq!(preview("2", "1").unwrap().count, 1);
     assert_eq!(preview("2", "002").unwrap().count, 0);
-    assert!(preview("=", "").unwrap_err().contains("A2"));
+    assert!(preview("=1", "1").unwrap_err().contains("A2"));
     assert_eq!(preview("=1", "=2").unwrap().count, 1);
     assert_eq!(preview("=1", "Paid").unwrap().count, 1);
+    assert!(preview("Literal", "Open").unwrap_err().contains("A3"));
+    assert_eq!(preview("=Literal", "Open").unwrap().count, 1);
 }
 
 #[test]
@@ -793,4 +776,67 @@ fn replacement_preview_and_commit_share_the_full_history_budget() {
         state.history.lock().unwrap().undo[0].serialized_bytes,
         expected_size
     );
+}
+
+#[test]
+fn replacement_keeps_allowed_numeric_spelling_as_text() {
+    let state = test_state();
+    let comments = Mutex::new(SheetComments::default());
+    let id = test_sheet_stable_id(&state);
+    {
+        let mut book = state.workbook.lock().unwrap();
+        let sheet = book.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "2".into());
+        sheet.set_cell_value(1, 0, "1".into());
+        sheet.set_cell_value(2, 0, "2".into());
+    }
+    let metadata = serde_json::json!({"sheet_states": {id.clone(): {"validationRules": [{
+        "range":{"startRow":0,"startCol":0,"endRow":1,"endCol":0},
+        "validation": DataValidation::list("1,2,001")
+    }, {
+        "range":{"startRow":2,"startCol":0,"endRow":2,"endCol":0},
+        "validation": {"validation_type":"UnknownLegacyRule"}
+    }]}}});
+    for (row, old) in [(0, "2"), (1, "1")] {
+        let mut request = test_replace_request(&id, old, "001");
+        request.scope.range = Some([row, 0, row, 0]);
+        let preview = preview_replacement(
+            &state,
+            &request,
+            &[],
+            &metadata,
+            &comments,
+            MAX_TRANSACTION_BYTES,
+        )
+        .unwrap();
+        assert_eq!(preview.count, 1);
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        assert_eq!(
+            replace_in_transaction(
+                &state,
+                &request,
+                ReplaceMode::All(preview),
+                MAX_TRANSACTION_CELLS,
+                MAX_TRANSACTION_BYTES,
+            )
+            .unwrap(),
+            1
+        );
+        commit_transaction(metadata.clone(), &state, &comments).unwrap();
+        let workbook = state.workbook.lock().unwrap();
+        assert_eq!(
+            workbook.sheet(0).unwrap().cell(row, 0),
+            Some(&CellValue::text("001"))
+        );
+    }
+    let request = test_replace_request(&id, "2", "001");
+    let result = preview_replacement(
+        &state,
+        &request,
+        &[],
+        &metadata,
+        &comments,
+        MAX_TRANSACTION_BYTES,
+    );
+    assert!(result.is_err_and(|e| e.contains("A3") && e.contains("validation")));
 }

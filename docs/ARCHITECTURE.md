@@ -101,6 +101,12 @@ The planner checks each changed literal against the saved rules for the stable s
 
 Apply uses visibility and validation rules from the transaction's starting metadata. Replace All rechecks both counts. Replace Next checks the address and original text of one match. Each action commits once. If reading the new grid fails, the editor blocks editing and retries the read independently of the write.
 
+## Data validation
+
+[ValidationPanel](../apps/desktop/src/lib/ValidationPanel.svelte) keeps a separate draft and a copy of the selection at open. Loading a saved rule copies its range and settings. Editing inputs or switching rules invalidates any outstanding validation result. The panel renders at most 25 issues at once. Rule changes use the same metadata transactions as Undo, Redo and native saves.
+
+The [editor](../apps/desktop/src/lib/utils/validation.ts) checks proposed entries before showing optimistic changes. The selected cell alone renders its list dropdown. Native batch edits and Find and Replace read the saved rules for the stable sheet ID from the transaction's starting metadata. They check the entire proposed change before writing. The [validation crate](../crates/sheets-validation/src/lib.rs) supplies the same literal checks for those operations and for checking stored cells. Real formulas are distinct from literal text beginning with an equals sign.
+
 ## Candidate transactions
 
 Every user mutation begins a workbook transaction. The backend clones the current workbook, dependency graph, protection state, cell locks, and comments into a pending candidate. Mutating commands operate only on that candidate.

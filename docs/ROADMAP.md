@@ -13,6 +13,7 @@ The v0.5.0 baseline includes:
 - [Duplicate removal with a preview](USER_GUIDE.md#remove-duplicate-rows) and [numeric filters](USER_GUIDE.md#filter-rows) for formatted values and formula results
 - [Editing filtered selections](USER_GUIDE.md#edit-visible-rows) with visible-row totals, copying, pasting and formatting
 - [Find and Replace](USER_GUIDE.md#find-and-replace) with navigation, a single replacement, scope controls and a preview before Replace All
+- [Data Validation](USER_GUIDE.md#data-validation) with editable rules, required values, list dropdowns and links to cells that need attention
 - Export preflight for XLSX, CSV, JSON, and PDF
 - A post-startup **Recovery and Backups** panel and configurable recovery timing
 - Private five-version native backup rotation, managed separately from crash recovery
