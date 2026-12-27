@@ -24,11 +24,13 @@ With row 3 hidden, selecting B2 through B4 used to include all three amounts in 
 
 The [native tests](../../apps/desktop/src-tauri/src/tests/filtered.rs) check rejected batches, Undo, Redo, native save and reopening. The worksheet total across B2:B4 still includes B3 and changes from 240 to 242. The [move tests](../../apps/desktop/src-tauri/src/tests/moves.rs) cover hidden references on the current sheet and another sheet. The [sort tests](../../apps/desktop/src-tauri/src/tests/sort.rs) check rejection and a successful sort outside the hidden rows.
 
-Six [browser regressions](../../apps/desktop/tests/e2e/spreadsheet-interactions.spec.ts) failed on the previous version. All 16 filtered selection tests and the existing failed-paste case passed three consecutive runs with simulated desktop commands and clipboard access. Review added checks for a canceled Cut, a failed clipboard write, reapplying a filter and switching sheets when the first row is hidden.
+Six [browser regressions](../../apps/desktop/tests/e2e/spreadsheet-interactions.spec.ts) failed on the previous version. Review added checks for a canceled Cut, a failed clipboard write, reapplying a filter and switching sheets when the first row is hidden.
 
-A final check found that Delete could clear the grid while the formula bar still showed the previous value. The bar now follows the batch through Paste, Delete and rollback. A newer draft takes precedence while a write is pending.
+Three more tests reproduced two issues on the initial PR commit. If Paste or Delete fails while the user is editing the same cell, the draft stays intact. Pressing Escape then restores the cell's actual value in the formula bar. Copy and Cut now write to the system clipboard in order, so a delayed Cut cannot replace a newer Copy. The test also checks that a later paste from another app still works.
 
-The [local quality gate](../../scripts/verify-local.sh) passed 689 Rust tests including the LibreOffice round trip, 42 frontend unit tests and 129 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed. The visible row counts, zoom controls and Sort warning fit at 800 × 500 and 1024 × 768.
+All 19 filtered selection cases, six delayed paste cases and the failed paste during Save passed three consecutive runs with simulated desktop commands and clipboard access.
+
+The [local quality gate](../../scripts/verify-local.sh) passed 689 Rust tests including the LibreOffice round trip, 42 frontend unit tests and 132 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed. The visible row counts, zoom controls and Sort warning fit at 800 × 500 and 1024 × 768.
 
 All seven [optional performance checks](../QUALITY_GATE.md#desktop-performance-checks) passed separately on a development Mac. They used synthetic data, including sheets with 100,000 cells. The four browser workloads used a simulated desktop backend.
 

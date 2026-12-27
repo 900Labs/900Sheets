@@ -41,7 +41,7 @@ If you edit the source, change the row or column layout, reorder rows with Sort,
 
 If you start another **Copy**, **Cut** or **Paste** while the app is reading the clipboard, the earlier paste stops. A new edit also cancels a pending paste and keeps your typing intact. To retry, finish the edit, select the destination and choose **Paste** again.
 
-Starting another Copy or Cut cancels the previous Cut, even if the new selection cannot be copied. If 900Sheets cannot update the system clipboard and finds different text there, it stops the paste. Copy again to retry, or paste again to use the system text.
+Starting another Copy or Cut cancels the previous Cut, even if the new selection cannot be copied. If you copy twice in quick succession, Paste waits for the latest copy to finish. If 900Sheets cannot update the system clipboard and finds different text there, it stops the paste. Copy again to retry, or paste again to use the system text.
 
 If the app says the cells moved but the sheet failed to refresh, choose **Retry loading sheet**. You only need to reload the view.
 

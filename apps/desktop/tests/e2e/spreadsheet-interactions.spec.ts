@@ -3083,9 +3083,13 @@ async function applyOpenFilter(page: Page) {
   await expect(cell(page, 'B3')).toHaveCount(0)
 }
 
-async function openFilteredSelection(page: Page, extraCells: Record<string, string> = {}, gateFirstBatch = false) {
+async function openFilteredSelection(
+  page: Page,
+  extraCells: Record<string, string> = {},
+  batch: Pick<MockOptions, 'gateFirstBatch' | 'batchFailures'> = {},
+) {
   await installTauriMock(page, {
-    incrementalBatch: true, gateFirstBatch,
+    incrementalBatch: true, ...batch,
     initialCells: {
       '0:0': 'Status', '0:1': 'Amount',
       '1:0': 'Open', '1:1': '10',
@@ -3125,7 +3129,7 @@ test('Filtered selection pastes external rows into visible cells in one undo ste
 })
 
 test('Filtered selection keeps a newer formula bar draft when a paste finishes', async ({ page }) => {
-  await openFilteredSelection(page, {}, true)
+  await openFilteredSelection(page, {}, { gateFirstBatch: true })
   await page.evaluate(() => navigator.clipboard.writeText('11\n31'))
   await page.keyboard.press('Control+v')
   await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_BATCH__)).toBe('function')
@@ -3426,4 +3430,61 @@ test('Filtered selection blocks rectangular rules and templates that would inclu
   await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
   await page.getByRole('button', { name: 'New from Template...' }).click()
   await expect(schoolBudget).toBeEnabled()
+})
+
+for (const operation of ['Paste', 'Delete'] as const) {
+  test(`Filtered selection restores the original value after failed ${operation} and Escape`, async ({ page }) => {
+    await openFilteredSelection(page, {}, { gateFirstBatch: true, batchFailures: 1 })
+    await cell(page, 'B2').click()
+    if (operation === 'Paste') {
+      await page.evaluate(() => navigator.clipboard.writeText('11\n31'))
+      await page.keyboard.press('Control+v')
+    } else {
+      await page.keyboard.press('Delete')
+    }
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_BATCH__)).toBe('function')
+    await expect(cell(page, 'B2')).toHaveText(operation === 'Paste' ? '11' : '')
+    await page.keyboard.press('F2')
+    const editor = page.locator('input.cell-input')
+    await editor.fill('99')
+    await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+    await expect(page.locator('.toolbar-status')).toContainText('injected batch failure')
+    await expect(editor).toHaveValue('99')
+    await page.keyboard.press('Escape')
+    await expect(cell(page, 'B2')).toHaveText('10')
+    await expect(page.getByRole('textbox', { name: 'Formula bar', exact: true })).toHaveValue('10')
+  })
+}
+
+test('Filtered selection keeps the latest Copy when an earlier Cut clipboard write is delayed', async ({ page }) => {
+  await openFilteredSelection(page, { '4:2': 'previous', '4:3': 'original' })
+  await page.evaluate(() => {
+    let writes = 0
+    const write = navigator.clipboard.writeText.bind(navigator.clipboard)
+    navigator.clipboard.writeText = async (value) => {
+      if (++writes === 1) {
+        await new Promise<void>((resolve) => { (window as any).__RELEASE_CLIPBOARD_WRITE__ = resolve })
+      }
+      await write(value)
+    }
+  })
+  await cell(page, 'C5').click()
+  await page.keyboard.press('Control+x')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_CLIPBOARD_WRITE__)).toBe('function')
+  await cell(page, 'B2').click()
+  await page.keyboard.press('Shift+ArrowDown')
+  await page.keyboard.press('Control+c')
+  await expect(page.locator('.toolbar-status')).toContainText('Copied B2:B4')
+  await page.evaluate(() => (window as any).__RELEASE_CLIPBOARD_WRITE__())
+  await cell(page, 'D5').click()
+  await page.keyboard.press('Control+v')
+  await expect(cell(page, 'D5')).toHaveText('10')
+  await expect(cell(page, 'D6')).toHaveText('30')
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('10\n30')
+  await expect(cell(page, 'C5')).toHaveText('previous')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toHaveLength(0)
+  await page.evaluate(() => navigator.clipboard.writeText('external'))
+  await cell(page, 'E5').click()
+  await page.keyboard.press('Control+v')
+  await expect(cell(page, 'E5')).toHaveText('external')
 })

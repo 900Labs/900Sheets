@@ -79,6 +79,7 @@
     invalidated?: 'changed' | 'canceled'
   }) | null = null
   let clipboardWriteGeneration = 0
+  let pendingClipboardWrite: Promise<boolean> | null = null
   let renamingSheetId: number | null = $state(null)
   let renameValue: string = $state('')
   let canUndo: boolean = $state(false)
@@ -2106,6 +2107,8 @@
 
   function cancelEdit() {
     editingCell = null
+    // A pending Paste or Delete may have rolled back while the editor was open.
+    if (!formulaBarDraftDirty) formulaBarValue = selectedFormulaBarValue()
   }
 
   function queueSheetDataUpdate(update: () => Promise<void>): Promise<void> {
@@ -2281,11 +2284,21 @@
       return
     }
     const tsv = cells.map((row) => row.join('\t')).join('\n')
-    const written = writeClipboardText(tsv)
+    // Keep system writes in order. Only a newer accepted copy can replace a queued one.
+    const previousWrite = pendingClipboardWrite
+    const written: Promise<boolean> = previousWrite
+      ? previousWrite.then(() => {
+          if (clipboard?.written !== written || sourceGeneration !== sessionGeneration) return false
+          return writeClipboardText(tsv)
+        })
+      : writeClipboardText(tsv)
+    pendingClipboardWrite = written
     clipboard = { range: r, cells, sourceRows, isCut, sheetStableId: sourceStableId, sessionGeneration: sourceGeneration, text: tsv, written }
     const message = isCut ? 'Cut ready. Source cells stay in place until a successful paste in this sheet.' : `Copied ${rangeLabel(r)}`
     setStatus(message)
-    if (!await written && clipboard?.written === written && statusMessage === message) {
+    const succeeded = await written
+    if (pendingClipboardWrite === written) pendingClipboardWrite = null
+    if (!succeeded && clipboard?.written === written && statusMessage === message) {
       setStatus(`${message} System clipboard unavailable.`)
     }
   }

@@ -17,6 +17,7 @@
 
 - Copy, Delete, Backspace, direct formatting and selection statistics skip filtered-out rows. Paste fills successive visible rows and adjusts copied formula references using their actual row numbers.
 - Cut and Sort stop before changing hidden rows. A move also stops if it would rewrite a hidden formula on another sheet.
+- An earlier Cut can no longer overwrite a newer Copy when the system clipboard is slow. After a failed Paste or Delete, pressing Escape to cancel an in-cell edit restores the correct value in the formula bar.
 - Removing duplicate rows keeps cell types, direct formatting and supported formulas together. Ambiguous changes stop before any rows move.
 - **Greater than** and **Less than** use the underlying numbers for currencies, percentages and calculated values. Blank cells no longer count as zero.
 - Sort keeps row formulas with their records and compares calculated values. It stops before changing the workbook when it cannot keep the selected records linked correctly.
