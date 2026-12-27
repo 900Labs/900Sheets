@@ -3,6 +3,8 @@ use crate::{
     abort_transaction, begin_transaction, commit_transaction, commit_transaction_with_budget,
     restore_history_transaction, tests::test_state, CellComment,
 };
+use sheets_core::format::CellFormat;
+use sheets_validation::{DataValidation, ValidationOperator};
 
 fn test_sheet_stable_id(state: &AppState) -> String {
     state
@@ -422,6 +424,279 @@ fn find_and_replace_rejects_malformed_scopes_and_invalid_formula_previews() {
     )
     .is_err());
     assert!(state.history.lock().unwrap().pending.is_none());
+}
+
+#[test]
+fn replacement_checks_saved_rules_at_preview_and_again_before_writing() {
+    let state = test_state();
+    let comments = Mutex::new(SheetComments::default());
+    let stable_id = test_sheet_stable_id(&state);
+    {
+        let mut book = state.workbook.lock().unwrap();
+        let sheet = book.sheet_mut(0).unwrap();
+        for row in [0, 1] {
+            sheet.set_cell_value(row, 0, "Open".into());
+        }
+    }
+    let mut rule = DataValidation::list("Open,Paid");
+    rule.allow_blank = false;
+    let metadata = serde_json::json!({"sheet_states": {stable_id.clone(): {"validationRules": [{
+        "label": "Status", "range": {"startRow":1,"startCol":0,"endRow":1,"endCol":0},
+        "validation": rule
+    }]}}});
+    let target = ReplaceTarget {
+        row: 1,
+        col: 0,
+        expected_text: "Open".into(),
+    };
+    let preview = |req: &ReplaceRequest<'_>, meta: &serde_json::Value| {
+        preview_replacement(&state, req, &[], meta, &comments, MAX_TRANSACTION_BYTES)
+    };
+    for (find, replace) in [("Open", "Blocked"), ("O", "Paid"), ("Open", "")] {
+        let request = test_replace_request(&stable_id, find, replace);
+        // A preview made before the rule was added must not authorize the edit.
+        let old = preview(&request, &serde_json::json!({})).unwrap();
+        assert_eq!(old.count, 2);
+        assert!(preview(&request, &metadata).unwrap_err().contains("A2"));
+        assert!(state.history.lock().unwrap().pending.is_none());
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        for mode in [ReplaceMode::Next(&target), ReplaceMode::All(old)] {
+            let error = replace_in_transaction(
+                &state,
+                &request,
+                mode,
+                MAX_TRANSACTION_CELLS,
+                MAX_TRANSACTION_BYTES,
+            )
+            .unwrap_err();
+            assert!(error.contains("A2"), "{error}");
+        }
+        // Commit the untouched candidate to catch any partial update to A1.
+        commit_transaction(metadata.clone(), &state, &comments).unwrap();
+        assert!(state.history.lock().unwrap().undo.is_empty());
+        let book = state.workbook.lock().unwrap();
+        for row in [0, 1] {
+            assert_eq!(
+                book.sheet(0).unwrap().cell_value(row, 0).as_deref(),
+                Some("Open")
+            );
+        }
+    }
+    let valid = test_replace_request(&stable_id, "Open", "paid");
+    let checked = preview(&valid, &metadata).unwrap();
+    begin_transaction(metadata.clone(), &state, &comments).unwrap();
+    assert_eq!(
+        replace_in_transaction(
+            &state,
+            &valid,
+            ReplaceMode::All(checked),
+            MAX_TRANSACTION_CELLS,
+            MAX_TRANSACTION_BYTES
+        )
+        .unwrap(),
+        2
+    );
+    commit_transaction(metadata, &state, &comments).unwrap();
+    assert_eq!(state.history.lock().unwrap().undo.len(), 1);
+}
+
+#[test]
+fn replacement_checks_match_editor_list_and_length_semantics() {
+    let rule = DataValidation::list("Open, Åben");
+    assert!(check_replacement_value(&rule, " åBEN ").is_ok());
+    assert!(check_replacement_value(&rule, "=Open").is_err());
+    assert!(check_replacement_value(&rule, "").is_ok());
+    let range = DataValidation::list("=Sheet1!A1:A2");
+    assert!(check_replacement_value(&range, "Open").is_ok());
+    let length = DataValidation::text_length(ValidationOperator::Equal, "2", "");
+    assert!(check_replacement_value(&length, "🐈").is_ok());
+    assert!(check_replacement_value(&length, "猫").is_err());
+    let number = DataValidation::whole_number(ValidationOperator::Equal, "12", "");
+    for value in ["12", " 12 ", "0xC", "0o14", "0b1100"] {
+        assert!(check_replacement_value(&number, value).is_ok(), "{value}");
+    }
+    for value in ["12.5", "12x", "Infinity", "0b2"] {
+        assert!(check_replacement_value(&number, value).is_err(), "{value}");
+    }
+}
+
+#[test]
+fn replacement_validates_literal_input_before_number_conversion() {
+    let state = test_state();
+    let comments = Mutex::new(SheetComments::default());
+    let id = test_sheet_stable_id(&state);
+    {
+        let mut book = state.workbook.lock().unwrap();
+        let sheet = book.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "2".into());
+        sheet.set_cell_value(1, 0, "=1".into());
+        *state.dep_graphs.lock().unwrap() = dependency_graphs_for_workbook(&book).unwrap();
+    }
+    let metadata = serde_json::json!({"sheet_states": {id.clone(): {"validationRules": [{
+        "range":{"startRow":0,"startCol":0,"endRow":0,"endCol":0},
+        "validation": DataValidation::list("1,2")
+    }, {
+        "range":{"startRow":1,"startCol":0,"endRow":1,"endCol":0},
+        "validation": DataValidation::list("Open,Paid")
+    }]}}});
+    let preview = |find: &str, replace: &str| {
+        preview_replacement(
+            &state,
+            &test_replace_request(&id, find, replace),
+            &[],
+            &metadata,
+            &comments,
+            MAX_TRANSACTION_BYTES,
+        )
+    };
+    assert!(preview("2", "001").unwrap_err().contains("A1"));
+    assert_eq!(preview("2", "1").unwrap().count, 1);
+    assert_eq!(preview("2", "002").unwrap().count, 0);
+    assert!(preview("=", "").unwrap_err().contains("A2"));
+    assert_eq!(preview("=1", "=2").unwrap().count, 1);
+    assert_eq!(preview("=1", "Paid").unwrap().count, 1);
+}
+
+#[test]
+fn replacement_validates_the_final_number_and_only_included_cells() {
+    let state = test_state();
+    let comments = Mutex::new(SheetComments::default());
+    let id = test_sheet_stable_id(&state);
+    {
+        let mut book = state.workbook.lock().unwrap();
+        let sheet = book.sheet_mut(0).unwrap();
+        sheet.set_cell(0, 0, CellValue::number(12.0));
+        sheet.set_cell(1, 0, CellValue::number(12.0));
+    }
+    let metadata = serde_json::json!({"sheet_states": {id.clone(): {
+        "hiddenRows": {"1": true},
+        "validationRules": [{
+            "range":{"startRow":1,"startCol":0,"endRow":1,"endCol":0},
+            "validation":DataValidation::whole_number(ValidationOperator::Between, "1", "15")
+        }]
+    }}});
+    let mut request = test_replace_request(&id, "2", "9");
+    let preview = |req: &ReplaceRequest<'_>| {
+        preview_replacement(
+            &state,
+            req,
+            &[1],
+            &metadata,
+            &comments,
+            MAX_TRANSACTION_BYTES,
+        )
+    };
+    // The replacement fragment is in range, but the result (19) is not.
+    assert!(preview(&request).unwrap_err().contains("A2"));
+    request.scope.visible_only = true;
+    let checked = preview(&request).unwrap();
+    assert_eq!(checked.count, 1);
+    begin_transaction(metadata.clone(), &state, &comments).unwrap();
+    assert_eq!(
+        replace_in_transaction(
+            &state,
+            &request,
+            ReplaceMode::All(checked),
+            MAX_TRANSACTION_CELLS,
+            MAX_TRANSACTION_BYTES
+        )
+        .unwrap(),
+        1
+    );
+    commit_transaction(metadata, &state, &comments).unwrap();
+    let book = state.workbook.lock().unwrap();
+    assert_eq!(
+        book.sheet(0).unwrap().cell(0, 0),
+        Some(&CellValue::number(19.0))
+    );
+    assert_eq!(
+        book.sheet(0).unwrap().cell(1, 0),
+        Some(&CellValue::number(12.0))
+    );
+}
+
+#[test]
+fn empty_replacement_clears_the_cell_through_undo_redo_and_reopen() {
+    for replace_all in [false, true] {
+        let state = test_state();
+        let comments = Mutex::new(SheetComments::default());
+        let id = test_sheet_stable_id(&state);
+        let format = CellFormat::new().bold(true);
+        {
+            let mut book = state.workbook.lock().unwrap();
+            let sheet = book.sheet_mut(0).unwrap();
+            sheet.set_cell_value(0, 0, "Open".into());
+            sheet.set_format(0, 0, format.clone());
+            sheet.set_cell_value(0, 1, "=ISBLANK(A1)".into());
+            sheet.set_cell_value(0, 2, "=COUNTA(A1:A1)".into());
+            *state.dep_graphs.lock().unwrap() = dependency_graphs_for_workbook(&book).unwrap();
+        }
+        let verify = |state: &AppState, empty: bool| {
+            let book = state.workbook.lock().unwrap();
+            let sheet = book.sheet(0).unwrap();
+            assert_eq!(sheet.get_format(0, 0), Some(&format));
+            let cells = crate::sheet_data(&book, 0).unwrap();
+            let display = |col| {
+                cells
+                    .iter()
+                    .find(|c| (c.row, c.col) == (0, col))
+                    .unwrap()
+                    .display
+                    .as_str()
+            };
+            assert_eq!(display(1), if empty { "TRUE" } else { "FALSE" });
+            assert_eq!(display(2), if empty { "0" } else { "1" });
+            assert_eq!(
+                sheet.cell_value(0, 0).as_deref(),
+                (!empty).then_some("Open")
+            );
+        };
+        let metadata = serde_json::json!({});
+        let request = test_replace_request(&id, "Open", "");
+        let target = ReplaceTarget {
+            row: 0,
+            col: 0,
+            expected_text: "Open".into(),
+        };
+        let mode = if replace_all {
+            ReplaceMode::All(
+                preview_replacement(
+                    &state,
+                    &request,
+                    &[],
+                    &metadata,
+                    &comments,
+                    MAX_TRANSACTION_BYTES,
+                )
+                .unwrap(),
+            )
+        } else {
+            ReplaceMode::Next(&target)
+        };
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        assert_eq!(
+            replace_in_transaction(
+                &state,
+                &request,
+                mode,
+                MAX_TRANSACTION_CELLS,
+                MAX_TRANSACTION_BYTES
+            )
+            .unwrap(),
+            1
+        );
+        commit_transaction(metadata, &state, &comments).unwrap();
+        verify(&state, true);
+        restore_history_transaction(&state, &comments, false).unwrap();
+        verify(&state, false);
+        let redo = restore_history_transaction(&state, &comments, true).unwrap();
+        verify(&state, true);
+        let bytes = crate::export_native_contents(redo.metadata, &state, &comments).unwrap();
+        let reopened = test_state();
+        crate::import_native_contents(&bytes, &reopened, &Mutex::new(SheetComments::default()))
+            .unwrap();
+        verify(&reopened, true);
+    }
 }
 
 #[test]

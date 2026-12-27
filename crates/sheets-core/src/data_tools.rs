@@ -547,6 +547,18 @@ impl<'a> Replacement<'a> {
         max_cells: usize,
         max_bytes: usize,
     ) -> Result<ReplacementPlan, ReplaceAllLimitError> {
+        self.plan_checked(cells, max_cells, max_bytes, |_, _, _| Ok(()))
+    }
+
+    /// Validate each changed literal in its original spelling, as in the editor.
+    /// A rejected value discards the plan before any changes reach the sheet.
+    pub fn plan_checked<'cell, E: From<ReplaceAllLimitError>>(
+        &self,
+        cells: impl IntoIterator<Item = ((u32, u32), &'cell CellValue)>,
+        max_cells: usize,
+        max_bytes: usize,
+        validate: impl Fn(u32, u32, &str) -> Result<(), E>,
+    ) -> Result<ReplacementPlan, E> {
         let mut matched = 0;
         let mut changes = Vec::new();
         let mut remaining_bytes = max_bytes;
@@ -571,12 +583,32 @@ impl<'a> Replacement<'a> {
                 })?;
             matched += usize::from(has_match);
             if let Some(new_raw) = new_raw {
-                let new_cell = replacement_cell(cell, new_raw);
-                if new_cell == *cell {
-                    continue;
-                }
+                let new_cell = if cell.is_formula() && new_raw.starts_with('=') {
+                    CellValue::formula(new_raw)
+                } else {
+                    // A numeric spelling change such as 2 -> 002 is a no-op.
+                    // Retain the input until list and text-length rules have run.
+                    let number = if cell.cell_type == CellType::Number {
+                        new_raw
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|n| n.is_finite())
+                            .map(CellValue::number)
+                    } else {
+                        None
+                    };
+                    if number.as_ref() == Some(cell) {
+                        continue;
+                    }
+                    validate(row, col, &new_raw)?;
+                    if new_raw.is_empty() {
+                        CellValue::empty()
+                    } else {
+                        number.unwrap_or_else(|| CellValue::text(new_raw))
+                    }
+                };
                 if changes.len() == max_cells {
-                    return Err(ReplaceAllLimitError::Cells);
+                    return Err(ReplaceAllLimitError::Cells.into());
                 }
                 remaining_bytes = remaining_bytes
                     .checked_sub(before_bytes)
@@ -588,17 +620,6 @@ impl<'a> Replacement<'a> {
         }
 
         Ok(ReplacementPlan { matched, changes })
-    }
-}
-
-fn replacement_cell(cell: &CellValue, new_raw: String) -> CellValue {
-    match cell.cell_type {
-        CellType::Number => match new_raw.parse::<f64>() {
-            Ok(number) => CellValue::number(number),
-            Err(_) => CellValue::text(new_raw),
-        },
-        CellType::Formula => CellValue::formula(new_raw),
-        _ => CellValue::text(new_raw),
     }
 }
 
@@ -1033,6 +1054,48 @@ mod tests {
         let result = find_first_in_sheet(&sheet, "Bob", false);
         assert!(result.is_some());
         assert_eq!(result.unwrap().row, 3);
+    }
+
+    #[test]
+    fn replacing_formula_prefixes_and_nonfinite_numbers_preserves_literal_text() {
+        let mut sheet = Sheet::new("Test");
+        sheet.set_cell_value(0, 0, "=1+2".into());
+        sheet.set_cell_value(1, 0, "7".into());
+        assert_eq!(replace_all_in_sheet(&mut sheet, "=", "", true), 1);
+        assert_eq!(sheet.cell(0, 0), Some(&CellValue::text("1+2")));
+        assert_eq!(replace_in_sheet(&mut sheet, "7", "NaN", true), 1);
+        assert_eq!(sheet.cell(1, 0), Some(&CellValue::text("NaN")));
+    }
+
+    #[test]
+    fn replacing_all_contents_clears_value_and_preserves_format() {
+        for first_only in [true, false] {
+            for value in [
+                CellValue::text("123"),
+                CellValue::number(123.0),
+                CellValue::formula("=123"),
+                CellValue::boolean(true),
+                CellValue::error("#ERROR"),
+            ] {
+                let mut sheet = Sheet::new("Test");
+                let query = value.raw.clone();
+                sheet.set_cell(0, 0, value);
+                let format = crate::CellFormat::new().bold(true);
+                sheet.set_format(0, 0, format.clone());
+                let plan = Replacement::new(&query, "", true, first_only)
+                    .plan(sheet.iter_cells(), usize::MAX, usize::MAX)
+                    .unwrap();
+                assert_eq!(plan.changes[0].1, CellValue::empty());
+                let count = if first_only {
+                    replace_in_sheet(&mut sheet, &query, "", true)
+                } else {
+                    replace_all_in_sheet(&mut sheet, &query, "", true)
+                };
+                assert_eq!(count, 1);
+                assert!(sheet.cell(0, 0).is_none());
+                assert_eq!(sheet.get_format(0, 0), Some(&format));
+            }
+        }
     }
 
     #[test]

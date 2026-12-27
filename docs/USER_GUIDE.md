@@ -228,6 +228,10 @@ Use **Find Next** or **Find Previous** to move between matching cells. In the Fi
 - **Replace Next** changes the first occurrence in the current result and advances to the next matching cell. If you choose a hidden result under **Entire sheet**, this changes that hidden cell.
 - **Preview** shows how many cells would change and how many of those are hidden. For example, replacing `Open` with `Paid` in a cell containing `Open Open` counts as one changed cell. **Replace All** changes both occurrences to give `Paid Paid`. Changing either field, the scope or **Match case** requires a new preview.
 
+Leave **Replace with** empty to remove matching text. If that removes the entire value, the cell becomes blank and keeps its formatting. For example, clearing A1 this way makes `=ISBLANK(A1)` return TRUE.
+
+If a replacement would break a saved validation rule, the dialog identifies the cell and the whole action stops. For example, if A1 allows only `Open` and `Paid`, replacing `Open` with `Blocked` leaves every cell unchanged. Correct the replacement and preview again.
+
 Close the dialog and choose **Undo** to reverse one replacement action, including a complete **Replace All**. If the replacement succeeds but the sheet fails to reload, choose **Retry loading sheet**. This reloads the updated cells without repeating the replacement.
 
 ## Data tools and advanced features

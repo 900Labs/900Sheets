@@ -3548,6 +3548,61 @@ test('Find and Replace keeps the active formula bar synchronized after Replace A
   await expect(page.getByRole('textbox', { name: 'Formula bar', exact: true })).toHaveValue('Paid')
 })
 
+test('Find and Replace sends saved validation rules and recovers after a rejected edit', async ({ page }) => {
+  await installTauriMock(page, {
+    initialCells: { '0:0': 'Open', '1:0': 'Open' },
+    initialNativeMetadata: { sheet_states: { '1': { validationRules: [{
+      id: 'status', label: 'Status',
+      range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+      validation: { validation_type: 'List', operator: 'Between', formula1: null, formula2: null,
+        source: 'Open,Paid', allow_blank: true, show_dropdown: true, error_style: 'Stop',
+        error_title: null, error_message: null, prompt_title: null, prompt_message: null },
+    }] } } },
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await installFindReplaceMock(page)
+  // The native tests check rule evaluation. Here we verify metadata delivery,
+  // rollback and user feedback on both the preview and transaction paths.
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    let before: any
+    runtime.invoke = async (command: string, args: Record<string, any> = {}) => {
+      if (command === 'begin_workbook_transaction') before = args.metadata
+      if (args.replace === 'Blocked') {
+        const metadata = command === 'preview_replace_in_sheet' ? args.metadata : before
+        const rule = metadata?.sheet_states[args.sheetStableId]?.validationRules[0]
+        if (rule?.validation.source === 'Open,Paid') throw 'A1 violates a data validation rule'
+      }
+      return invoke(command, args)
+    }
+  })
+  await openFindReplace(page, 'Open')
+  const replacement = page.getByLabel('Replace with')
+  const preview = page.getByRole('button', { name: 'Preview', exact: true })
+  const all = page.getByRole('button', { name: 'Replace All' })
+  const alert = page.getByRole('dialog').getByRole('alert')
+  await replacement.fill('Blocked')
+  await preview.click()
+  await expect(alert).toContainText('A1 violates')
+  await expect(all).toBeDisabled()
+  await page.getByRole('button', { name: 'Find', exact: true }).click()
+  await page.getByRole('button', { name: 'Replace Next' }).click()
+  await expect(alert).toContainText('A1 violates')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.abort_workbook_transaction)).toBe(1)
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await expect(cell(page, 'A2')).toHaveText('Open')
+  await replacement.fill('Paid')
+  await preview.click()
+  await expect(alert).toHaveCount(0)
+  await all.click()
+  await expect(cell(page, 'A1')).toHaveText('Paid')
+  await expect(cell(page, 'A2')).toHaveText('Paid')
+})
+
 test('Find and Replace blocks editing after a committed replacement fails to refresh and retries without another mutation', async ({ page }) => {
   await installTauriMock(page, { initialCells: { '0:0': 'Open' } })
   await page.goto('/')

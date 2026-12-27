@@ -97,7 +97,9 @@ The [native commands](../apps/desktop/src-tauri/src/lib.rs) read `sheet_states` 
 
 The [search engine](../crates/sheets-core/src/data_tools.rs) matches raw cell content and builds a bounded list of typed changes without modifying the sheet. Find and replacement share Unicode matching. The [desktop preview](../apps/desktop/src-tauri/src/find_replace.rs) checks protection, candidate formulas and the serialized undo cost, including both copies of workbook metadata. It returns counts of changed cells and hidden changes.
 
-Apply uses visibility from the transaction's starting metadata. Replace All rechecks both counts. Replace Next checks the address and original text of one match. Each action commits once. If reading the new grid fails, the editor blocks editing and retries the read independently of the write.
+The planner checks each changed literal against the saved rules for the stable sheet ID. It uses the complete replacement text before numeric conversion, so leading zeros count in list and text-length checks. A typed no-op requires no edit. An empty result removes the cell value and leaves its format intact.
+
+Apply uses visibility and validation rules from the transaction's starting metadata. Replace All rechecks both counts. Replace Next checks the address and original text of one match. Each action commits once. If reading the new grid fails, the editor blocks editing and retries the read independently of the write.
 
 ## Candidate transactions
 

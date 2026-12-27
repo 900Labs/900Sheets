@@ -23,15 +23,20 @@ The [user guide](../USER_GUIDE.md#find-and-replace) covers keyboard navigation, 
 
 **Replace Next** at A2 produces `Paid Open` and advances to the next matching cell. **Replace All** produces `Paid Paid` at A2. Both count A2 once. One Undo reverses the action.
 
+## Follow-up from review
+
+- Both replacement actions now check the full proposed entry against saved validation rules. Preview reports the affected address if validation fails. Apply rechecks the rules before staging any changes, including when a previously valid preview becomes stale.
+- Removing the last text from A1 now clears its value and keeps the format. The [native regression](../../apps/desktop/src-tauri/src/find_replace/tests.rs) checks that `ISBLANK(A1)` returns TRUE and `COUNTA(A1:A1)` returns 0 after replacement, Redo and a native save and reopen. Undo restores the original value and both formula results.
+
 ## Verification
 
 The [native tests](../../apps/desktop/src-tauri/src/find_replace/tests.rs) cover Unicode, typed values, no-op counts, visibility, stale targets, invalid formulas, protection, undo and redo. Preview and commit accept the exact same history size and reject a budget one byte smaller, including escaped metadata and comments.
 
 The browser tests use simulated desktop commands and synthetic workbooks. A held request checks keyboard focus, Escape and protection against Delete behind the dialog. A delayed preview cannot enable a replacement after the inputs change. The dialog fit at 800 × 500, 1024 × 768 and 390 × 715.
 
-All 14 focused browser cases passed three consecutive runs, including navigation across the 50th match and the existing retry cases for Sort and Remove Duplicates. The [local quality gate](../../scripts/verify-local.sh) passed 694 Rust tests including the LibreOffice round trip, 42 frontend unit tests and 143 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed.
+Three native regression tests reproduced the saved validation and empty cell failures on the initial draft and passed after the fixes. All 15 focused browser cases passed three consecutive runs, including navigation across the 50th match and the existing retry cases for Sort and Remove Duplicates. The [local quality gate](../../scripts/verify-local.sh) passed 701 Rust tests including the LibreOffice round trip, 42 frontend unit tests and 144 Chromium tests. Formatting, Clippy, Svelte, TypeScript, the production build and resource budgets passed.
 
-All seven [optional performance checks](../QUALITY_GATE.md#desktop-performance-checks) passed separately on a development Mac. For the shared transaction code, 100 single-cell edits in a synthetic 100,000-cell sheet with formulas took a median 5.72 ms per native transaction. The four browser workloads used simulated desktop responses. These checks measure ordinary edits and backup rotation, and do not establish Find and Replace timings.
+Before the follow-up fixes, all seven [optional performance checks](../QUALITY_GATE.md#desktop-performance-checks) passed separately on a development Mac. For the shared transaction code, 100 single-cell edits in a synthetic 100,000-cell sheet with formulas took a median 5.72 ms per native transaction. The four browser workloads used simulated desktop responses. These checks measure ordinary edits and backup rotation, and do not establish Find and Replace timings.
 
 ## Remaining limits
 

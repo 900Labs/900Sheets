@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Find and Replace checks saved validation rules before changing cells. Removing a cell's entire value keeps its formatting and makes formulas treat it as blank.
 - Replacements refresh the formula bar with the grid. A failed reload blocks editing and offers a retry without applying the change twice.
 - Find labels hidden matches without jumping to a different cell and discards results from previous searches and sheets.
 - Copy, Delete, Backspace, direct formatting and selection statistics skip filtered-out rows. Paste fills successive visible rows and adjusts copied formula references using their actual row numbers.

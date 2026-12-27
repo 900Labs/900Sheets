@@ -112,6 +112,8 @@ With hidden rows, the default search covers visible rows. Selection also skips h
 
 Replace Next changes the first occurrence in one cell. Replace All requires a preview, counts cells whose stored values would change and applies all occurrences in one undo step. Protection, formula validation and [undo limits](#undo-and-transaction-limits) apply to the entire change. A rejected operation leaves the workbook unchanged.
 
+Preview and both replacement actions check changed literal entries against the active sheet's saved rules, including required values, explicit lists, numeric comparisons and text length. As with direct editing, custom formulas and lists backed by a range are not evaluated. Formula edits go through formula checks. Removing a formula's leading `=` leaves literal text. Removing all content clears the value and preserves cell formatting.
+
 ## Recovery and rotating backups
 
 Recovery snapshots use the native workbook representation and are stored in the operating system's per-user app data directory, separate from source and saved workbook files.
