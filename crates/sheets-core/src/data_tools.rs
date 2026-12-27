@@ -372,6 +372,7 @@ pub fn apply_filter(
     result
 }
 
+#[derive(serde::Serialize)]
 pub struct SearchResult {
     pub row: u32,
     pub col: u32,
@@ -379,21 +380,19 @@ pub struct SearchResult {
 }
 
 pub fn find_in_sheet(sheet: &Sheet, query: &str, match_case: bool) -> Vec<SearchResult> {
+    find_in_sheet_where(sheet, query, match_case, |_, _| true)
+}
+
+pub fn find_in_sheet_where(
+    sheet: &Sheet,
+    query: &str,
+    match_case: bool,
+    includes: impl Fn(u32, u32) -> bool,
+) -> Vec<SearchResult> {
+    let query = SearchQuery::new(query, match_case);
     let mut results = Vec::new();
-    let query_lower = (!match_case).then(|| query.to_lowercase());
-
     for ((row, col), cell) in sheet.iter_cells() {
-        let matches = match &query_lower {
-            Some(lower) => {
-                lower.is_empty()
-                    || case_insensitive_match_ranges(&cell.raw, lower)
-                        .next()
-                        .is_some()
-            }
-            None => cell.raw.contains(query),
-        };
-
-        if matches {
+        if includes(row, col) && query.matches(&cell.raw) {
             results.push(SearchResult {
                 row,
                 col,
@@ -406,31 +405,62 @@ pub fn find_in_sheet(sheet: &Sheet, query: &str, match_case: bool) -> Vec<Search
     results
 }
 
+struct SearchQuery<'a> {
+    original: &'a str,
+    lowercase: Option<String>,
+}
+
+impl<'a> SearchQuery<'a> {
+    fn new(query: &'a str, match_case: bool) -> Self {
+        Self {
+            original: query,
+            lowercase: (!match_case && !query.is_empty()).then(|| query.to_lowercase()),
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        let folded = self.lowercase.as_ref().map(|_| text.to_lowercase());
+        let matched = self.ranges(text, folded.as_deref()).next().is_some();
+        matched
+    }
+
+    fn ranges<'b>(
+        &'b self,
+        text: &'b str,
+        folded: Option<&'b str>,
+    ) -> impl Iterator<Item = (usize, usize)> + 'b {
+        let exact = self
+            .lowercase
+            .is_none()
+            .then(|| text.match_indices(self.original))
+            .into_iter()
+            .flatten()
+            .map(|(start, matched)| (start, start + matched.len()));
+        let folded =
+            self.lowercase
+                .as_deref()
+                .zip(folded)
+                .into_iter()
+                .flat_map(move |(query, folded)| {
+                    folded_case_insensitive_match_ranges(text, folded, query)
+                });
+        exact.chain(folded)
+    }
+}
+
 pub fn find_first_in_sheet(sheet: &Sheet, query: &str, match_case: bool) -> Option<SearchResult> {
     find_in_sheet(sheet, query, match_case).into_iter().next()
 }
 
 pub fn replace_in_sheet(sheet: &mut Sheet, find: &str, replace: &str, match_case: bool) -> usize {
-    let results = find_in_sheet(sheet, find, match_case);
-    let count = results.len();
-
-    for result in &results {
-        let cell = sheet
-            .cell(result.row, result.col)
-            .cloned()
-            .unwrap_or(CellValue::empty());
-        let new_raw = if match_case {
-            cell.raw.replacen(find, replace, 1)
-        } else {
-            case_insensitive_replace_n(&cell.raw, find, replace, 1)
-        };
-
-        if new_raw != cell.raw {
-            sheet.set_cell(result.row, result.col, replacement_cell(&cell, new_raw));
-        }
-    }
-
-    count
+    replace_with_limits(
+        sheet,
+        Replacement::new(find, replace, match_case, true),
+        usize::MAX,
+        usize::MAX,
+    )
+    .expect("unbounded replacement")
+    .0
 }
 
 pub fn replace_all_in_sheet(
@@ -439,9 +469,14 @@ pub fn replace_all_in_sheet(
     replace: &str,
     match_case: bool,
 ) -> usize {
-    replace_all_with_limits(sheet, find, replace, match_case, usize::MAX, usize::MAX)
-        .expect("unbounded replacement")
-        .0
+    replace_with_limits(
+        sheet,
+        Replacement::new(find, replace, match_case, false),
+        usize::MAX,
+        usize::MAX,
+    )
+    .expect("unbounded replacement")
+    .0
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -461,59 +496,99 @@ pub fn replace_all_in_sheet_bounded(
     max_cells: usize,
     max_bytes: usize,
 ) -> Result<usize, ReplaceAllLimitError> {
-    replace_all_with_limits(sheet, find, replace, match_case, max_cells, max_bytes)
-        .map(|(_, changed)| changed)
+    replace_with_limits(
+        sheet,
+        Replacement::new(find, replace, match_case, false),
+        max_cells,
+        max_bytes,
+    )
+    .map(|(_, changed)| changed)
 }
 
-fn replace_all_with_limits(
+fn replace_with_limits(
     sheet: &mut Sheet,
-    find: &str,
-    replace: &str,
-    match_case: bool,
+    replacement: Replacement<'_>,
     max_cells: usize,
-    mut remaining_bytes: usize,
+    max_bytes: usize,
 ) -> Result<(usize, usize), ReplaceAllLimitError> {
-    let query_lower = (!match_case && !find.is_empty()).then(|| find.to_lowercase());
-    let mut matched = 0;
-    let mut changes = Vec::new();
-    for ((row, col), cell) in sheet.iter_cells() {
-        let before_bytes = cell.raw.len().saturating_add(cell.display.len());
-        let output_budget = remaining_bytes.saturating_sub(before_bytes);
-        let (has_match, new_raw) = if let Some(lower) = &query_lower {
-            let text_lower = cell.raw.to_lowercase();
-            replacement_text(&cell.raw, replace, output_budget, || {
-                folded_case_insensitive_match_ranges(&cell.raw, &text_lower, lower)
-            })?
-        } else {
-            replacement_text(&cell.raw, replace, output_budget, || {
-                cell.raw
-                    .match_indices(find)
-                    .map(|(start, matched)| (start, start + matched.len()))
-            })?
-        };
-        matched += usize::from(has_match);
-        if let Some(new_raw) = new_raw {
-            let new_cell = replacement_cell(cell, new_raw);
-            if new_cell == *cell {
-                continue;
-            }
-            if changes.len() == max_cells {
-                return Err(ReplaceAllLimitError::Cells);
-            }
-            remaining_bytes = remaining_bytes
-                .checked_sub(before_bytes)
-                .and_then(|remaining| remaining.checked_sub(new_cell.raw.len()))
-                .and_then(|remaining| remaining.checked_sub(new_cell.display.len()))
-                .ok_or(ReplaceAllLimitError::Bytes)?;
-            changes.push(((row, col), new_cell));
+    let plan = replacement.plan(sheet.iter_cells(), max_cells, max_bytes)?;
+    let changed = plan.changes.len();
+    for ((row, col), new_cell) in plan.changes {
+        sheet.set_cell(row, col, new_cell);
+    }
+    Ok((plan.matched, changed))
+}
+
+pub struct Replacement<'a> {
+    query: SearchQuery<'a>,
+    replacement: &'a str,
+    occurrence_limit: usize,
+}
+
+pub struct ReplacementPlan {
+    pub matched: usize,
+    pub changes: Vec<((u32, u32), CellValue)>,
+}
+
+impl<'a> Replacement<'a> {
+    pub fn new(find: &'a str, replacement: &'a str, match_case: bool, first_only: bool) -> Self {
+        Self {
+            query: SearchQuery::new(find, match_case),
+            replacement,
+            occurrence_limit: if first_only { 1 } else { usize::MAX },
         }
     }
 
-    let changed = changes.len();
-    for ((row, col), new_cell) in changes {
-        sheet.set_cell(row, col, new_cell);
+    /// Builds a bounded plan without modifying any cells. The caller chooses which sparse
+    /// cells to consider, and can validate the result before applying the changes.
+    pub fn plan<'cell>(
+        &self,
+        cells: impl IntoIterator<Item = ((u32, u32), &'cell CellValue)>,
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> Result<ReplacementPlan, ReplaceAllLimitError> {
+        let mut matched = 0;
+        let mut changes = Vec::new();
+        let mut remaining_bytes = max_bytes;
+        for ((row, col), cell) in cells {
+            let before_bytes = cell.raw.len().saturating_add(cell.display.len());
+            let output_budget = if cell.cell_type == CellType::Number {
+                // Check numeric equality before charging for the canonical cell.
+                max_bytes
+            } else {
+                remaining_bytes.saturating_sub(before_bytes)
+            };
+            let folded = self
+                .query
+                .lowercase
+                .as_ref()
+                .map(|_| cell.raw.to_lowercase());
+            let (has_match, new_raw) =
+                replacement_text(&cell.raw, self.replacement, output_budget, || {
+                    self.query
+                        .ranges(&cell.raw, folded.as_deref())
+                        .take(self.occurrence_limit)
+                })?;
+            matched += usize::from(has_match);
+            if let Some(new_raw) = new_raw {
+                let new_cell = replacement_cell(cell, new_raw);
+                if new_cell == *cell {
+                    continue;
+                }
+                if changes.len() == max_cells {
+                    return Err(ReplaceAllLimitError::Cells);
+                }
+                remaining_bytes = remaining_bytes
+                    .checked_sub(before_bytes)
+                    .and_then(|remaining| remaining.checked_sub(new_cell.raw.len()))
+                    .and_then(|remaining| remaining.checked_sub(new_cell.display.len()))
+                    .ok_or(ReplaceAllLimitError::Bytes)?;
+                changes.push(((row, col), new_cell));
+            }
+        }
+
+        Ok(ReplacementPlan { matched, changes })
     }
-    Ok((matched, changed))
 }
 
 fn replacement_cell(cell: &CellValue, new_raw: String) -> CellValue {
@@ -579,32 +654,6 @@ fn replacement_text<I: Iterator<Item = (usize, usize)>>(
         }
     }
     Ok((matched, Some(result)))
-}
-
-fn case_insensitive_replace_n(text: &str, find: &str, replace: &str, max: usize) -> String {
-    if find.is_empty() {
-        return text.replacen(find, replace, max);
-    }
-
-    let find_lower = find.to_lowercase();
-    let mut result = String::with_capacity(text.len());
-    let mut last_end = 0;
-
-    for (start, end) in case_insensitive_match_ranges(text, &find_lower).take(max) {
-        result.push_str(&text[last_end..start]);
-        result.push_str(replace);
-        last_end = end;
-    }
-
-    result.push_str(&text[last_end..]);
-    result
-}
-
-fn case_insensitive_match_ranges<'a>(
-    text: &'a str,
-    query_lower: &'a str,
-) -> impl Iterator<Item = (usize, usize)> + 'a {
-    folded_case_insensitive_match_ranges(text, text.to_lowercase(), query_lower)
 }
 
 fn folded_case_insensitive_match_ranges<'a>(

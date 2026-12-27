@@ -4,6 +4,7 @@
 
 ### Added
 
+- Find and Replace can search visible rows, the original selection or the entire sheet. Navigate matches in either direction, replace one occurrence or preview the number of cells that would change.
 - The status bar shows how many selected rows are visible and how many the filter hides.
 - **Remove Duplicates** previews the number of matches and lets you choose comparison columns and exclude a header. **Filter Rows** shows how many data rows match.
 - **Data > Sort Range...** lets you choose the column, direction and whether the first selected row contains headers.
@@ -15,6 +16,8 @@
 
 ### Fixed
 
+- Replacements refresh the formula bar with the grid. A failed reload blocks editing and offers a retry without applying the change twice.
+- Find labels hidden matches without jumping to a different cell and discards results from previous searches and sheets.
 - Copy, Delete, Backspace, direct formatting and selection statistics skip filtered-out rows. Paste fills successive visible rows and adjusts copied formula references using their actual row numbers.
 - Cut and Sort stop before changing hidden rows. A move also stops if it would rewrite a hidden formula on another sheet.
 - An earlier Cut can no longer overwrite a newer Copy when the system clipboard is slow. After a failed Paste or Delete, pressing Escape to cancel an in-cell edit restores the correct value in the formula bar.
@@ -33,7 +36,7 @@
 - `IFNA` applies its fallback to individual `#N/A` values while preserving the other entries in a range.
 - Updated the ZIP dependency and refreshed the Rust and frontend lockfiles to address the dependency audit findings.
 - Case-insensitive Find and Replace uses the original UTF-8 character boundaries when case conversion changes a character's byte length.
-- Replace All updates every occurrence in the active sheet as one undoable edit and reports how many cells changed.
+- Replace All updates every occurrence in the chosen scope as one undoable edit and reports how many cells changed.
 - XLSX exports render solid conditional fills correctly in Microsoft Excel. The importer also reads the older 900Sheets encoding.
 - Native workbooks save chart source ranges and settings. Chart Builder regenerates the preview when opened.
 - Desktop file reads and XLSX imports enforce file and workbook limits before replacing the current workbook.

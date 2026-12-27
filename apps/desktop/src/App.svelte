@@ -3,6 +3,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window'
   import { open, save } from '@tauri-apps/plugin-dialog'
   import { onMount, tick } from 'svelte'
+  import FindReplace, { type FindMatch, type FindPreview, type ReplaceRequest } from './lib/FindReplace.svelte'
   import type {
     SheetInfo, CellData, CellRange, ClipboardData, CellFormat, CellFormatMap,
     NativeBackupEntry, NativeBackupInspection, NativeBackupWriteResult, NativeSaveResult,
@@ -107,6 +108,8 @@
     sort_data: 'Sorting cells',
     preview_duplicates: 'Checking for duplicates',
     remove_duplicates: 'Removing duplicates',
+    find_in_sheet_cmd: 'Finding cells',
+    preview_replace_in_sheet: 'Checking replacements',
     replace_in_sheet_cmd: 'Replacing values',
     create_pivot_sheet: 'Building pivot table',
     undo_workbook_transaction: 'Undoing changes',
@@ -234,12 +237,6 @@
     key: MenuKey
     label: string
     sections: MenuItem[][]
-  }
-
-  interface SearchResultData {
-    row: number
-    col: number
-    matched_text: string
   }
 
   interface ValidationErrorData {
@@ -459,7 +456,7 @@
   let findQuery: string = $state('')
   let replaceValue: string = $state('')
   let findMatchCase: boolean = $state(false)
-  let findResults: SearchResultData[] = $state([])
+  let findRange: CellRange = $state({ startRow: 0, endRow: 0, startCol: 0, endCol: 0 })
   let functionSearch: string = $state('')
   let chartTitle: string = $state('Chart')
   let chartType: string = $state('Column')
@@ -1680,11 +1677,11 @@
       return
     }
     if (fromDialog) activePanel = null
-    await refreshAfterRowChange(sheet, 'Rows sorted', `Sorted ${(r.endRow - startRow + 1).toLocaleString()} rows by ${colLabel(col)} ${ascending ? 'ascending' : 'descending'}`)
+    await refreshAfterBulkChange(sheet, 'Rows sorted', `Sorted ${(r.endRow - startRow + 1).toLocaleString()} rows by ${colLabel(col)} ${ascending ? 'ascending' : 'descending'}`)
   })
 
-  // Once rows have changed, a failed read must retry only the refresh.
-  async function refreshAfterRowChange(sheet: SheetContext, completed: string, success: string) {
+  // Once the transaction has committed, a failed read must retry only the refresh.
+  async function refreshAfterBulkChange(sheet: SheetContext, completed: string, success: string) {
     invalidateCut(sheet.stableId)
     markDirty()
     loadedSheet = null
@@ -1778,10 +1775,17 @@
   }
 
   function openPanel(panel: PanelKey) {
+    if (panel === 'find') findRange = { ...currentRange }
     lastFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : gridContainerEl
     activePanel = panel
     closePopovers()
     void tick().then(() => {
+      if (panel === 'find') {
+        const query = panelEl?.querySelector<HTMLInputElement>('input')
+        query?.focus()
+        query?.select()
+        return
+      }
       const firstControl = panelEl?.querySelector<HTMLElement>('input, select, textarea, button:not([disabled])')
       ;(firstControl ?? panelEl)?.focus()
     })
@@ -1844,7 +1848,7 @@
   }
 
   function closePanel() {
-    if (gridChangeInProgress && (activePanel === 'sortRange' || activePanel === 'duplicates' || activePanel === 'filter')) return
+    if (gridChangeInProgress && (activePanel === 'sortRange' || activePanel === 'duplicates' || activePanel === 'filter' || activePanel === 'find')) return
     closeCommentPanelForContextChange()
     activePanel = null
     void tick().then(() => (lastFocusedElement?.isConnected ? lastFocusedElement : gridContainerEl)?.focus())
@@ -1988,6 +1992,8 @@
     canUndo = false
     canRedo = false
     clipboard = null
+    findQuery = ''
+    replaceValue = ''
     hiddenRows = {}
     activeFilterLabel = ''
     namedRanges = []
@@ -2532,6 +2538,7 @@
   }
 
   function handleGridKeydown(e: KeyboardEvent) {
+    if (activePanel) return
     if (replacementInProgress || closeInProgress) {
       e.preventDefault()
       return
@@ -2545,6 +2552,16 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    // Panel key events stop at the dialog. If a control loses focus while
+    // waiting for a read, never dispatch the next keystroke to the workbook.
+    if (activePanel) {
+      if (e.key === 'Escape' || e.key === 'Tab') {
+        e.preventDefault()
+        if (e.key === 'Escape') closePanel()
+        else panelEl?.focus()
+      }
+      return
+    }
     if (gridChangeInProgress || controlsPaused) {
       if (sheetSelectionInProgress && e.key === 'Escape') renamingSheetId = null
       e.preventDefault()
@@ -3473,50 +3490,57 @@
     if (await applyTemplate(templateId)) finishFirstRun()
   }
 
-  async function runFind() {
-    if (!findQuery.trim()) {
-      findResults = []
-      return
-    }
-    try {
-      findResults = await invoke<SearchResultData[]>('find_in_sheet_cmd', {
-        sheetId: activeSheetId,
-        query: findQuery,
-        matchCase: findMatchCase,
-      })
-      setStatus(`${findResults.length} match${findResults.length === 1 ? '' : 'es'} found`)
-      if (findResults[0]) jumpToResult(findResults[0])
-    } catch (e) {
-      setError(e, 'Find failed')
-    }
+  // The dialog owns its query and results. Only the workbook can settle drafts,
+  // verify the active sheet and authorize a write against a current preview.
+  async function readForFind<T>(command: string, args: Record<string, unknown>) {
+    if (!commitActiveDrafts()) throw new Error(toolbarError || 'Finish the pending edit first.')
+    const sheet = currentSheetContext()
+    await flushPendingMutations()
+    const generation = mutationGeneration
+    const ready = () => activePanel === 'find' && !gridChangeInProgress && !sheetControlsPaused
+      && isCurrentSheet(sheet) && loadedSheet && isCurrentSheet(loadedSheet) && generation === mutationGeneration
+    if (!ready()) throw new Error('The sheet changed. Reopen Find and Replace.')
+    const value = await invoke<T>(command, {
+      sheetId: sheet.sheetId, sheetStableId: sheet.stableId, hiddenRows: hiddenRowIndexes, ...args,
+      ...(command === 'preview_replace_in_sheet' ? { metadata: nativeMetadata() } : {}),
+    })
+    if (!ready()) throw new Error('The sheet changed. Search again.')
+    return { value, generation }
   }
 
-  const runReplace = gridChange(async () => {
-    const find = findQuery
-    const replace = replaceValue
-    const matchCase = findMatchCase
-    if (!find.trim()) return
-    const sheetId = activeSheetId
-    try {
-      const count = await runWorkbookTransaction(() => invoke<number>('replace_in_sheet_cmd', {
-        sheetId,
-        find,
-        replace,
-        matchCase,
-      }))
-      if (count > 0) {
-        invalidateCut(activeSheetStableId)
-        await refreshSheetData()
-        markDirty()
+  async function applyReplacement({ generation, ...args }: ReplaceRequest): Promise<string> {
+    const sheet = currentSheetContext()
+    let message = ''
+    const apply = gridChange(async () => {
+      if (activePanel !== 'find' || sheetControlsPaused || !isCurrentSheet(sheet)
+        || !loadedSheet || !isCurrentSheet(loadedSheet) || generation !== mutationGeneration) {
+        setError('The sheet changed. Search or preview again.', 'Replace stopped')
+        return
       }
-      findResults = []
-      setStatus(`Updated ${count} cell${count === 1 ? '' : 's'} (all occurrences)`)
-    } catch (e) {
-      setError(e, 'Replace failed')
-    }
-  })
+      try {
+        const count = await runWorkbookTransaction(() => invoke<number>('replace_in_sheet_cmd', {
+          sheetId: sheet.sheetId, sheetStableId: sheet.stableId, ...args,
+        }))
+        message = args.target
+          ? (count ? `Replaced one occurrence in ${cellKey(args.target.row, args.target.col)}` : 'No change')
+          : `Updated ${count} cell${count === 1 ? '' : 's'} (all occurrences)`
+        if (!count) return setStatus(message)
+        await refreshAfterBulkChange(sheet, 'Replacement completed', message)
+        if (sheetNeedsRetry) activePanel = null
+      } catch (error) {
+        setError(error, 'Replace failed')
+      }
+    })
+    await apply()
+    if (!message) throw new Error(toolbarError || statusMessage || 'Finish the pending edit first.')
+    return message
+  }
 
-  function jumpToResult(result: SearchResultData | ValidationErrorData | { row: number; col: number }) {
+  function jumpToResult(result: { row: number; col: number }) {
+    if (hiddenRows[result.row]) {
+      setStatus(`${cellKey(result.row, result.col)} is hidden by the active filter. Use Clear Filter to reveal it.`)
+      return
+    }
     selectCell(result.row, result.col)
   }
 
@@ -3844,7 +3868,7 @@
     }
     activePanel = null
     if (count > 0) {
-      await refreshAfterRowChange(sheet, 'Duplicates removed', `Removed ${count} duplicate row${count === 1 ? '' : 's'} from ${rangeLabel(r)}`)
+      await refreshAfterBulkChange(sheet, 'Duplicates removed', `Removed ${count} duplicate row${count === 1 ? '' : 's'} from ${rangeLabel(r)}`)
     } else {
       setStatus('No duplicate rows found')
     }
@@ -5343,23 +5367,16 @@
             </div>
           </div>
         {:else if activePanel === 'find'}
-          <div class="panel-body form-grid">
-            <label>Find<input class="panel-input" bind:value={findQuery} placeholder="Text or value" /></label>
-            <label>Replace with<input class="panel-input" bind:value={replaceValue} placeholder="Replacement" /></label>
-            <label class="check-row"><input type="checkbox" bind:checked={findMatchCase} /> Match case</label>
-            <div class="panel-actions">
-              <button type="button" class="primary-btn" onclick={runFind}>Find</button>
-              <button type="button" class="secondary-btn" onclick={runReplace}>Replace All</button>
-            </div>
-            <div class="result-list">
-              {#each findResults as result}
-                <button type="button" class="result-row" onclick={() => jumpToResult(result)}>
-                  <span>{cellKey(result.row, result.col)}</span>
-                  <span>{result.matched_text}</span>
-                </button>
-              {/each}
-            </div>
-          </div>
+          {#key activeSheetStableId}
+            <FindReplace
+              bind:query={findQuery} bind:replacement={replaceValue} bind:matchCase={findMatchCase}
+              selection={findRange} {hiddenRows} filtered={hiddenRowIndexes.length > 0}
+              busy={gridChangeInProgress || sheetControlsPaused || saveInProgress}
+              search={(args) => readForFind<FindMatch[]>('find_in_sheet_cmd', args)}
+              preview={(args) => readForFind<FindPreview>('preview_replace_in_sheet', args)}
+              apply={applyReplacement} select={jumpToResult}
+            />
+          {/key}
         {:else if activePanel === 'chart'}
           <div class="panel-body form-grid">
             <label>Title<input class="panel-input" bind:value={chartTitle} /></label>

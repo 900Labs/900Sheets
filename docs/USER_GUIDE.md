@@ -211,9 +211,27 @@ Suppose B2, B3 and B4 contain 10, 200 and 30. Hide row 3 with a filter. Click B2
 - To limit a paste to specific rows, select a range that spans the hidden rows before pasting. If there are too few visible rows in that range, the entire paste stops. Starting at a single cell lets the paste continue down the sheet.
 - **Cut** and **Sort** need an unbroken range of visible rows. A move also needs a visible destination and may require clearing a filter on another sheet if a formula there would change. New conditional formatting rules and templates also need an unbroken visible range.
 
+## Find and replace
+
+Select a range first if you want to limit the search. Choose **Edit > Find and Replace...** or press **Ctrl+F** (**Command+F** on Mac). Enter the text to find. The search uses the underlying cell contents, including formula text. Turn on **Match case** to distinguish `Open` from `open`.
+
+Choose **Search in** before replacing anything.
+
+| Scope | Which cells it includes |
+| --- | --- |
+| **Visible rows** | All visible rows on the active sheet. This is the default when rows are hidden. |
+| **Selection** | Visible cells in the range you selected before opening the dialog. Navigating to a match keeps the original range. |
+| **Entire sheet** | All rows on the active sheet, including hidden ones. This is the default when all rows are visible. |
+
+Use **Find Next** or **Find Previous** to move between matching cells. In the Find field, **Enter** goes forward and **Shift+Enter** goes back. Both wrap around. For more than 50 matches, **Next page** and **Previous page** jump to the first match on another page. A result marked **Hidden** shows the cell address and leaves the grid selection where it was.
+
+- **Replace Next** changes the first occurrence in the current result and advances to the next matching cell. If you choose a hidden result under **Entire sheet**, this changes that hidden cell.
+- **Preview** shows how many cells would change and how many of those are hidden. For example, replacing `Open` with `Paid` in a cell containing `Open Open` counts as one changed cell. **Replace All** changes both occurrences to give `Paid Paid`. Changing either field, the scope or **Match case** requires a new preview.
+
+Close the dialog and choose **Undo** to reverse one replacement action, including a complete **Replace All**. If the replacement succeeds but the sheet fails to reload, choose **Retry loading sheet**. This reloads the updated cells without repeating the replacement.
+
 ## Data tools and advanced features
 
-- Find and Replace searches the active sheet and supports Unicode text in case-insensitive mode. **Replace All** changes every occurrence in matching cells as one undoable edit. The status shows how many cells changed.
 - Named ranges are saved bookmarks. Formula name evaluation is not implemented.
 - Opening Chart Builder restores a saved preview from its source range and settings. If an older workbook asks you to rebuild its preview, select the source range and choose **Create Chart**. If the preview exceeds a chart limit, choose a smaller source range or shorten its labels. Imported native Excel charts (bar, column, line, area, pie, doughnut) are preserved through XLSX round trips. Chart Builder previews stay in the native workbook workflow.
 - **Create Pivot Sheet** writes the results to a new sheet. You can undo this step. **Grand Total** uses the source values that pass the pivot filter. For example, if group A contains 10 and 20 and group B contains 30, the overall **Average** is 20.
