@@ -11,6 +11,7 @@ The v0.5.0 baseline includes:
 - Bounded cell and range navigation through **Go To**
 - [Sorting by calculated values](USER_GUIDE.md#sort-rows) with column selection, optional headers and formula checks
 - [Duplicate removal with a preview](USER_GUIDE.md#remove-duplicate-rows) and [numeric filters](USER_GUIDE.md#filter-rows) for formatted values and formula results
+- [Editing filtered selections](USER_GUIDE.md#edit-visible-rows) with visible-row totals, copying, pasting and formatting
 - Export preflight for XLSX, CSV, JSON, and PDF
 - A post-startup **Recovery and Backups** panel and configurable recovery timing
 - Private five-version native backup rotation, managed separately from crash recovery

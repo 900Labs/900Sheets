@@ -2252,9 +2252,13 @@ fn apply_cell_changes(
         .workbook
         .sheet(sheet_id as usize)
         .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
+    let hidden_rows = HiddenRows::for_sheet(pending, sheet);
     for change in changes {
         if !sheet.in_bounds(change.row, change.col) {
             return Err("Cell edit is outside workbook limits".into());
+        }
+        if hidden_rows.contains(change.row) {
+            return Err("The edit includes a hidden row. Use Clear Filter first.".into());
         }
         ensure_pending_cell_edit(pending, sheet_id, change.row, change.col)?;
     }
@@ -2301,6 +2305,41 @@ fn apply_cell_changes(
 fn write_cell_changes(sheet: &mut Sheet, changes: &[CellChange]) {
     for change in changes {
         sheet.set_cell_value(change.row, change.col, change.value.clone());
+    }
+}
+
+// Filters are stored by stable sheet ID in the metadata captured at transaction start.
+struct HiddenRows<'a>(Option<&'a serde_json::Map<String, serde_json::Value>>);
+
+impl<'a> HiddenRows<'a> {
+    fn for_sheet(pending: &'a PendingTransaction, sheet: &Sheet) -> Self {
+        let states = &pending.metadata_before["sheet_states"];
+        Self(
+            states[sheet.stable_id().to_string()]["hiddenRows"]
+                .as_object()
+                .filter(|rows| !rows.is_empty()),
+        )
+    }
+
+    fn contains(&self, row: u32) -> bool {
+        self.0.is_some_and(|rows| {
+            rows.get(&row.to_string())
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        })
+    }
+
+    fn intersects(&self, first: u32, last: u32) -> bool {
+        let Some(rows) = self.0 else { return false };
+        if ((last - first) as usize) < rows.len() {
+            return (first..=last).any(|row| self.contains(row));
+        }
+        rows.iter().any(|(key, hidden)| {
+            hidden.as_bool() == Some(true)
+                && key
+                    .parse::<u32>()
+                    .is_ok_and(|row| (first..=last).contains(&row))
+        })
     }
 }
 
@@ -2405,6 +2444,15 @@ fn move_cells_in_workbook(
     if !source_area.fits(sheet) || !destination_area.fits(sheet) {
         return Err("The complete cut move must fit inside the sheet".into());
     }
+    let hidden_rows = HiddenRows::for_sheet(pending, sheet);
+    if [source_area, destination_area]
+        .iter()
+        .any(|area| hidden_rows.intersects(area.row, area.row + (area.height - 1)))
+    {
+        return Err(
+            "Cut and Paste cannot move cells in hidden rows. Use Clear Filter first.".into(),
+        );
+    }
 
     let coordinate_limit_error =
         || format!("Cut move exceeds the safe limit of {MAX_TRANSACTION_CELLS} coordinates");
@@ -2452,6 +2500,7 @@ fn move_cells_in_workbook(
     let mut rewrites = Vec::new();
     // A formula overwritten by the move cannot contribute a reference.
     for (index, formula_sheet) in candidate.sheets().iter().enumerate() {
+        let hidden_rows = HiddenRows::for_sheet(pending, formula_sheet);
         for ((row, col), cell) in formula_sheet
             .iter_cells()
             .filter(|(_, cell)| cell.is_formula())
@@ -2471,6 +2520,12 @@ fn move_cells_in_workbook(
                 )
             })?;
             if let Some(raw) = rewritten {
+                if hidden_rows.contains(row) {
+                    return Err(format!(
+                        "Cut and Paste would change a formula in a hidden row on sheet '{}'. Use Clear Filter on that sheet first.",
+                        formula_sheet.name()
+                    ));
+                }
                 ensure_pending_cell_edit(pending, index as u32, row, col)?;
                 if index != sheet_id as usize
                     || !(source_area.contains(row, col) || destination_area.contains(row, col))
@@ -2511,12 +2566,31 @@ fn batch_set_formats(
     changes: Vec<FormatChange>,
     state: State<AppState>,
 ) -> Result<(), String> {
-    ensure_can_perform_protected_action(state.inner(), sheet_id, ProtectionAction::FormatCells)?;
-    with_pending_mutation(state.inner(), |pending| {
+    batch_set_formats_in_workbook(state.inner(), sheet_id, changes)
+}
+
+fn batch_set_formats_in_workbook(
+    state: &AppState,
+    sheet_id: u32,
+    changes: Vec<FormatChange>,
+) -> Result<(), String> {
+    ensure_can_perform_protected_action(state, sheet_id, ProtectionAction::FormatCells)?;
+    with_pending_mutation(state, |pending| {
+        let sheet = pending
+            .workbook
+            .sheet(sheet_id as usize)
+            .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
+        let hidden_rows = HiddenRows::for_sheet(pending, sheet);
+        if changes
+            .iter()
+            .any(|change| hidden_rows.contains(change.row))
+        {
+            return Err("Formatting includes a hidden row. Use Clear Filter first.".into());
+        }
         let sheet = pending
             .workbook
             .sheet_mut(sheet_id as usize)
-            .ok_or_else(|| format!("Sheet {sheet_id} not found"))?;
+            .expect("validated sheet");
         for change in changes {
             sheet.set_format(change.row, change.col, change.format);
         }
@@ -3749,6 +3823,9 @@ fn sort_data_inner(
         if range.sort_col < range.start_col || range.sort_col > range.end_col {
             return Err("Sort column is outside the selected range".to_string());
         }
+        if HiddenRows::for_sheet(pending, sheet).intersects(range.start_row, range.end_row) {
+            return Err("Sort cannot reorder hidden rows. Use Clear Filter first.".into());
+        }
         let stable_id = sheet.stable_id();
         let check_stable_keys = |graph: &DependencyGraph| {
             let keys = (range.start_row..=range.end_row)
@@ -4738,6 +4815,7 @@ mod tests {
     use super::duplicates::{preview_duplicates_inner, remove_duplicates_inner, DuplicateRange};
 
     mod duplicates;
+    mod filtered;
     mod moves;
     mod sort;
     mod workloads;

@@ -426,3 +426,45 @@ fn sort_keeps_a_relative_range_when_all_its_rows_move_together() {
     );
     assert_eq!(number(&book, 0, 1, 2), 30.0);
 }
+
+#[test]
+fn sort_rejects_hidden_rows_without_changes_and_sorts_disjoint_rows() {
+    let state = fixture(|book| {
+        let sheet = book.sheet_mut(0).unwrap();
+        sheet.set_cell_value(0, 0, "3".into());
+        sheet.set_cell_value(1, 0, "2".into());
+        sheet.set_cell_value(2, 0, "hidden".into());
+        book.add_sheet("Report").unwrap();
+    });
+    let comments = Mutex::new(SheetComments::default());
+    let before = state.workbook.lock().unwrap().clone();
+    let metadata = serde_json::json!({
+        "sheet_states": {
+            "1": { "hiddenRows": { "1": false, "2": true } },
+            "2": { "hiddenRows": { "0": true } }
+        }
+    });
+    begin_transaction(metadata.clone(), &state, &comments).unwrap();
+    let error = sort_data_inner(0, range(0, 2, 0, 0), true, &state).unwrap_err();
+    assert!(
+        error.contains("hidden") && error.contains("Clear Filter"),
+        "{error}"
+    );
+    commit_transaction(metadata.clone(), &state, &comments).unwrap();
+    assert!(workbook_deltas_between(&before, &state.workbook.lock().unwrap()).is_empty());
+    assert!(state.history.lock().unwrap().undo.is_empty());
+
+    begin_transaction(metadata.clone(), &state, &comments).unwrap();
+    assert!(sort_data_inner(0, range(0, 1, 0, 0), true, &state).unwrap());
+    commit_transaction(metadata.clone(), &state, &comments).unwrap();
+    {
+        let book = state.workbook.lock().unwrap();
+        let sheet = book.sheet(0).unwrap();
+        assert_eq!(sheet.cell_value(0, 0).as_deref(), Some("2"));
+        assert_eq!(sheet.cell_value(1, 0).as_deref(), Some("3"));
+        assert_eq!(sheet.cell_value(2, 0).as_deref(), Some("hidden"));
+    }
+    let undone = restore_history_transaction(&state, &comments, false).unwrap();
+    assert_eq!(undone.metadata, metadata);
+    assert!(workbook_deltas_between(&before, &state.workbook.lock().unwrap()).is_empty());
+}

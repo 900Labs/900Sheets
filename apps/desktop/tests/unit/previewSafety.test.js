@@ -11,6 +11,15 @@ test('removes legacy chart markup across sheets while preserving the chart guard
   assert.equal(states.third.chartPreviewExists, false)
 })
 
+test('restored filters use unique in-grid row numbers and boolean flags on every sheet', () => {
+  const states = cleanSheetStates({
+    first: { hiddenRows: { '02': 1, '2': true, '3': false, '-1': true, '1.5': true, '1000000': true } },
+    second: { hiddenRows: { '999999': 1 } },
+  })
+  assert.deepEqual(states.first.hiddenRows, { '2': true })
+  assert.deepEqual(states.second.hiddenRows, { '999999': true })
+})
+
 test('accepts supported workbook colors and rejects CSS declarations', () => {
   assert.equal(safeCellColor('#aBc123'), '#aBc123')
   assert.equal(safeCellColor('#aBc123; color: red'), null)

@@ -1180,15 +1180,19 @@ test('a save overlapping a failed paste cannot report success and paste can retr
   await cell(page, 'A1').click()
   await page.keyboard.press('Control+V')
   await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_BATCH__)).toBe('function')
+  const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
+  await expect(formula).toHaveValue('first')
   await page.keyboard.press('Control+S')
   await expect(page.locator('.save-state')).toHaveText('Saving…')
   await page.evaluate(() => (window as any).__RELEASE_BATCH__())
   await expect(page.locator('.toolbar-status')).toContainText('Failed to save workbook')
   expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.export_native_file ?? 0)).toBe(0)
   await expect(cell(page, 'B1')).toHaveText('')
+  await expect(formula).toHaveValue('')
   await page.keyboard.press('Control+V')
   await expect(page.locator('.toolbar-status')).toContainText('Pasted 2 cells')
   await expect(cell(page, 'B1')).toHaveText('second')
+  await expect(formula).toHaveValue('first')
 })
 
 test('a failed snapshot forces the next patch to reload the entire sheet', async ({ page }) => {
@@ -3052,4 +3056,435 @@ test('Remove Duplicates retries a failed refresh without removing twice', async 
   await expect(cell(page, 'A3')).toHaveText('Ben')
   const calls = await page.evaluate(() => (window as any).__DUPLICATE_CALLS__)
   expect(calls.filter((call: { command: string }) => call.command === 'remove_duplicates')).toHaveLength(1)
+})
+
+async function filterMenuCommand(page: Page, name: string) {
+  await page.locator('.menu-bar button').filter({ hasText: /^Data$/ }).click()
+  await page.getByRole('button', { name, exact: true }).click()
+}
+
+async function clearFilteredSelection(page: Page) {
+  await filterMenuCommand(page, 'Clear Filter')
+  await expect(page.locator('.toolbar-status')).toContainText('Filter cleared')
+}
+
+async function applyOpenFilter(page: Page) {
+  const box = page.getByRole('textbox', { name: 'Go to cell or range' })
+  await box.fill('A1:B4')
+  await box.press('Enter')
+  await filterMenuCommand(page, 'Filter...')
+  const dialog = page.getByRole('dialog', { name: 'Filter Rows' })
+  await dialog.getByLabel('Column').selectOption('0')
+  await dialog.getByLabel('Condition').selectOption('Equals')
+  await dialog.getByPlaceholder('Filter value').fill('Open')
+  await dialog.getByRole('button', { name: 'Apply Filter' }).click()
+  await expect(dialog).toContainText('2 of 3 data rows matched')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await expect(cell(page, 'B3')).toHaveCount(0)
+}
+
+async function openFilteredSelection(
+  page: Page,
+  extraCells: Record<string, string> = {},
+  batch: Pick<MockOptions, 'gateFirstBatch' | 'batchFailures'> = {},
+) {
+  await installTauriMock(page, {
+    incrementalBatch: true, ...batch,
+    initialCells: {
+      '0:0': 'Status', '0:1': 'Amount',
+      '1:0': 'Open', '1:1': '10',
+      '2:0': 'Paid', '2:1': '200',
+      '3:0': 'Open', '3:1': '30',
+      ...extraCells,
+    },
+  })
+  await page.goto('/')
+  await expect(cell(page, 'B3')).toHaveText('200')
+  await useClipboardReadback(page)
+  await applyOpenFilter(page)
+  await cell(page, 'B2').click()
+  await page.keyboard.press('Shift+ArrowDown')
+  await expect(page.getByRole('textbox', { name: 'Go to cell or range' })).toHaveValue('B2:B4')
+}
+
+test('Filtered selection pastes external rows into visible cells in one undo step', async ({ page }) => {
+  await openFilteredSelection(page)
+  await cell(page, 'B2').click()
+  await page.evaluate(() => navigator.clipboard.writeText('11\r\n31\r\n'))
+  await page.keyboard.press('Control+v')
+  await expect(page.locator('.toolbar-status')).toContainText('Pasted 2 cells')
+  await expect(cell(page, 'B2')).toHaveText('11')
+  await expect(cell(page, 'B4')).toHaveText('31')
+  await expect(page.getByRole('textbox', { name: 'Formula bar', exact: true })).toHaveValue('11')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells)).toBe(1)
+  await page.keyboard.press('Control+z')
+  await expect(cell(page, 'B2')).toHaveText('10')
+  await expect(cell(page, 'B4')).toHaveText('30')
+  await expect(cell(page, 'B3')).toHaveCount(0)
+  await page.keyboard.press('Control+y')
+  await expect(cell(page, 'B4')).toHaveText('31')
+  await clearFilteredSelection(page)
+  await expect(cell(page, 'B2')).toHaveText('11')
+  await expect(cell(page, 'B3')).toHaveText('200')
+})
+
+test('Filtered selection keeps a newer formula bar draft when a paste finishes', async ({ page }) => {
+  await openFilteredSelection(page, {}, { gateFirstBatch: true })
+  await page.evaluate(() => navigator.clipboard.writeText('11\n31'))
+  await page.keyboard.press('Control+v')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_BATCH__)).toBe('function')
+  const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
+  await expect(formula).toHaveValue('31')
+  await formula.fill('32')
+  await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+  await expect(page.locator('.toolbar-status')).toContainText('Pasted 2 cells')
+  await expect(formula).toHaveValue('32')
+  await formula.press('Enter')
+  await expect(cell(page, 'B4')).toHaveText('32')
+  await clearFilteredSelection(page)
+  await expect(cell(page, 'B3')).toHaveText('200')
+})
+
+test('Filtered selection rebases formulas from and to their actual visible rows', async ({ page }) => {
+  await openFilteredSelection(page, {
+    '1:2': '=B2+$B2+B$1+$B$1', '2:2': '=B3*2', '3:2': '=B4+$B4+B$1+$B$1',
+  })
+  await useClipboardReadback(page, true)
+  await cell(page, 'C2').click()
+  await page.keyboard.press('Shift+ArrowDown')
+  await page.keyboard.press('Control+c')
+  await expect(page.locator('.toolbar-status')).toContainText('Copied')
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('=B2+$B2+B$1+$B$1\r\n=B4+$B4+B$1+$B$1')
+  await cell(page, 'E6').click()
+  await page.keyboard.press('Control+v')
+  await expect(cell(page, 'E6')).toHaveText('=D6+$B6+D$1+$B$1')
+  await expect(cell(page, 'E7')).toHaveText('=D7+$B7+D$1+$B$1')
+  await cell(page, 'E6').click()
+  await page.keyboard.press('Shift+ArrowDown')
+  await page.keyboard.press('Control+c')
+  await expect(page.locator('.toolbar-status')).toContainText('Copied E6:E7')
+  await cell(page, 'D2').click()
+  await page.keyboard.press('Shift+ArrowDown')
+  await page.keyboard.press('Control+v')
+  await expect(cell(page, 'D2')).toHaveText('=C2+$B2+C$1+$B$1')
+  await expect(cell(page, 'D4')).toHaveText('=C4+$B4+C$1+$B$1')
+  await clearFilteredSelection(page)
+  await expect(cell(page, 'C3')).toHaveText('=B3*2')
+  await expect(cell(page, 'D3')).toHaveText('')
+})
+
+test('Filtered selection never pastes old system text after a denied clipboard write', async ({ page }) => {
+  await openFilteredSelection(page, { '4:2': 'original' })
+  await page.evaluate(async () => {
+    await navigator.clipboard.writeText('old text')
+    navigator.clipboard.writeText = async () => { throw new Error('Write denied') }
+  })
+  await page.keyboard.press('Control+c')
+  await expect(page.locator('.toolbar-status')).toContainText('System clipboard unavailable')
+  await cell(page, 'C5').click()
+  await page.keyboard.press('Control+v')
+  await expect(page.locator('.toolbar-status')).toContainText('Paste canceled')
+  await expect(cell(page, 'C5')).toHaveText('original')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells ?? 0)).toBe(0)
+  await page.keyboard.press('Control+v')
+  await expect(cell(page, 'C5')).toHaveText('old text')
+})
+
+test('Filtered selection refuses a paste that would spill past the last selected visible row', async ({ page }) => {
+  await openFilteredSelection(page, { '4:1': 'outside' })
+  await page.evaluate(() => navigator.clipboard.writeText('11\n31\n51'))
+  await page.keyboard.press('Control+v')
+  await expect(page.locator('.toolbar-status')).toContainText('too few visible rows')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells ?? 0)).toBe(0)
+  await expect(cell(page, 'B2')).toHaveText('10')
+  await expect(cell(page, 'B4')).toHaveText('30')
+  await expect(cell(page, 'B5')).toHaveText('outside')
+})
+
+test('Filtered selection blocks Cut and rejects a move across a hidden destination', async ({ page }) => {
+  await openFilteredSelection(page, { '4:2': 'first', '5:2': 'last' })
+  await page.keyboard.press('Control+x')
+  await expect(page.locator('.toolbar-status')).toContainText(/hidden.*Clear Filter/)
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('')
+  await cell(page, 'C5').click()
+  await page.keyboard.press('Shift+ArrowDown')
+  await page.keyboard.press('Control+x')
+  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  await cell(page, 'B2').click()
+  await page.keyboard.press('Control+v')
+  await expect(page.locator('.toolbar-status')).toContainText(/destination.*hidden/)
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toHaveLength(0)
+  await expect(cell(page, 'C5')).toHaveText('first')
+  await expect(cell(page, 'C6')).toHaveText('last')
+  await clearFilteredSelection(page)
+  await expect(cell(page, 'B3')).toHaveText('200')
+  await cell(page, 'B2').click()
+  await page.keyboard.press('Control+v')
+  await expect(cell(page, 'B2')).toHaveText('first')
+  await expect(cell(page, 'B3')).toHaveText('last')
+  await expect(cell(page, 'C5')).toHaveText('')
+})
+
+test('Filtered selection cancels an earlier Cut when the next Cut is rejected', async ({ page }) => {
+  await openFilteredSelection(page, { '4:2': 'previous' })
+  await cell(page, 'C5').click()
+  await page.keyboard.press('Control+x')
+  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  await cell(page, 'B2').click()
+  await page.keyboard.press('Shift+ArrowDown')
+  await page.keyboard.press('Control+x')
+  await expect(page.locator('.toolbar-status')).toContainText('hidden')
+  await cell(page, 'D5').click()
+  await page.keyboard.press('Control+v')
+  await expect(page.locator('.toolbar-status')).toContainText('previous Cut was canceled')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toHaveLength(0)
+  await expect(cell(page, 'C5')).toHaveText('previous')
+  await expect(cell(page, 'D5')).toHaveText('')
+})
+
+test('Filtered selection rechecks a pending Cut after its source becomes hidden', async ({ page }) => {
+  await openFilteredSelection(page)
+  await clearFilteredSelection(page)
+  await cell(page, 'B3').click()
+  await page.keyboard.press('Control+x')
+  await expect(page.locator('.toolbar-status')).toContainText('Cut ready')
+  await applyOpenFilter(page)
+  await cell(page, 'C5').click()
+  await page.keyboard.press('Control+v')
+  await expect(page.locator('.toolbar-status')).toContainText(/source.*hidden/)
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toHaveLength(0)
+  await expect(cell(page, 'C5')).toHaveText('')
+  await clearFilteredSelection(page)
+  await expect(cell(page, 'B3')).toHaveText('200')
+})
+
+test('Filtered selection with no visible cells blocks editing until the filter is cleared', async ({ page }) => {
+  await openNumericFilterFixture(page, 'A2:A2')
+  await page.getByLabel('First row is headers').uncheck()
+  await page.getByLabel('Condition').selectOption('GreaterThan')
+  await page.getByLabel('Value', { exact: true }).fill('2000')
+  await page.getByRole('button', { name: 'Apply Filter' }).click()
+  await expect(cell(page, 'A2')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Close' }).click()
+  await expect(page.locator('.selection-visibility')).toHaveText('0 visible · 1 hidden')
+  await expect(page.locator('.status-bar')).toContainText('Count 0')
+  const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
+  await expect(formula).toBeDisabled()
+  await expect(formula).toHaveValue('')
+  await page.locator('.grid-container').focus()
+  await page.keyboard.press('F2')
+  await expect(page.locator('input.cell-input')).toHaveCount(0)
+  await page.keyboard.press('Delete')
+  await useClipboardReadback(page)
+  await page.evaluate(() => navigator.clipboard.writeText('kept'))
+  await page.keyboard.press('Control+c')
+  await expect(page.locator('.toolbar-status')).toContainText('only hidden rows')
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('kept')
+  await page.keyboard.press('Control+v')
+  await expect(page.locator('.toolbar-status')).toContainText('hidden row')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells ?? 0)).toBe(0)
+  await clearFilteredSelection(page)
+  await expect(formula).toBeEnabled()
+  await expect(formula).toHaveValue('=600*2')
+})
+
+test('Filtered selection restores the active formula when reapplying a filter and switching sheets', async ({ page }) => {
+  await openNumericFilterFixture(page, 'A1:A4')
+  await page.getByLabel('First row is headers').uncheck()
+  await page.getByLabel('Condition').selectOption('GreaterThan')
+  const threshold = page.getByLabel('Value', { exact: true })
+  const apply = page.getByRole('button', { name: 'Apply Filter' })
+  const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
+  await threshold.fill('1000')
+  await apply.click()
+  await expect(formula).toHaveValue('=600*2')
+  await threshold.fill('2000')
+  await apply.click()
+  await expect(formula).toBeDisabled()
+  await expect(formula).toHaveValue('')
+  await threshold.fill('1000')
+  await apply.click()
+  await expect(formula).toBeEnabled()
+  await expect(formula).toHaveValue('=600*2')
+  await page.getByRole('button', { name: 'Close' }).click()
+  await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
+  await expect(cell(page, 'A1')).toBeVisible()
+  await cell(page, 'B6').click()
+  await page.getByRole('button', { name: 'Sheet1', exact: true }).click()
+  await expect(cell(page, 'A1')).toHaveCount(0)
+  await expect(cell(page, 'A2')).toHaveAttribute('aria-selected', 'true')
+  await expect(formula).toHaveValue('=600*2')
+})
+
+test('Filtered selection copies and summarizes only visible cells', async ({ page }) => {
+  await openFilteredSelection(page)
+  const status = page.locator('.status-bar')
+  await expect(status.locator('.selection-visibility')).toHaveText('2 visible · 1 hidden')
+  await expect(status).toContainText('Count 2')
+  await expect(status).toContainText('Sum 40')
+  await expect(status).toContainText('Avg 20')
+  await expect(status).toContainText('Min 10')
+  await expect(status).toContainText('Max 30')
+  await page.keyboard.press('Control+c')
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('10\n30')
+})
+
+for (const key of ['Delete', 'Backspace'] as const) {
+  test(`Filtered selection ${key} clears only visible cells through undo, redo and reopen`, async ({ page }) => {
+    await openFilteredSelection(page)
+    if (key === 'Backspace') {
+      // Force the sparse path above 4,096 coordinates.
+      const box = page.getByRole('textbox', { name: 'Go to cell or range' })
+      await box.fill('B2:B5000')
+      await box.press('Enter')
+    }
+    await page.evaluate(() => {
+      const state = window as any, runtime = state.__TAURI_INTERNALS__, invoke = runtime.invoke
+      state.__FILTER_WRITES__ = []
+      runtime.invoke = async (command: string, args: any) => {
+        if (command === 'batch_set_cells') state.__FILTER_WRITES__.push(args.changes)
+        return invoke(command, args)
+      }
+    })
+    await page.keyboard.press(key)
+    await expect(page.locator('.toolbar-status')).toContainText('Cleared 2 cells')
+    await expect(cell(page, 'B2')).toHaveText('')
+    await expect(cell(page, 'B4')).toHaveText('')
+    await expect(page.getByRole('textbox', { name: 'Formula bar', exact: true })).toHaveValue('')
+    expect(await page.evaluate(() => (window as any).__FILTER_WRITES__)).toEqual([[{ row: 1, col: 1, value: '' }, { row: 3, col: 1, value: '' }]])
+    await page.keyboard.press('Control+z')
+    await expect(cell(page, 'B2')).toHaveText('10')
+    await expect(cell(page, 'B4')).toHaveText('30')
+    await page.keyboard.press('Control+y')
+    await expect(cell(page, 'B2')).toHaveText('')
+    await expect(cell(page, 'B4')).toHaveText('')
+    await page.keyboard.press('Control+s')
+    await expect(page.locator('.toolbar-status')).toContainText('Saved mock-workbook.900sheets')
+    await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+    await page.getByRole('button', { name: 'New Workbook' }).click()
+    await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+    await page.getByRole('button', { name: 'Open 900Sheets Workbook...' }).click()
+    await expect(cell(page, 'B2')).toHaveText('')
+    await expect(cell(page, 'B3')).toHaveCount(0)
+    await clearFilteredSelection(page)
+    await expect(cell(page, 'B3')).toHaveText('200')
+    await expect(cell(page, 'B2')).toHaveText('')
+    await expect(cell(page, 'B4')).toHaveText('')
+  })
+}
+
+test('Filtered selection bold targets visible cells and survives undo and redo', async ({ page }) => {
+  await openFilteredSelection(page)
+  await page.evaluate(() => {
+    const state = window as any, runtime = state.__TAURI_INTERNALS__, invoke = runtime.invoke
+    state.__FILTER_FORMATS__ = []
+    runtime.invoke = async (command: string, args: any) => {
+      if (command === 'batch_set_formats') state.__FILTER_FORMATS__.push(args.changes)
+      return invoke(command, args)
+    }
+  })
+  await page.keyboard.press('Control+b')
+  await expect.poll(() => page.evaluate(() => (window as any).__FILTER_FORMATS__.length)).toBe(1)
+  const changes = await page.evaluate(() => (window as any).__FILTER_FORMATS__[0])
+  expect(changes.map((change: any) => [change.row, change.col, change.format.bold])).toEqual([[1, 1, true], [3, 1, true]])
+  await expect(cell(page, 'B2')).toHaveCSS('font-weight', '700')
+  await page.keyboard.press('Control+z')
+  await expect(cell(page, 'B2')).not.toHaveCSS('font-weight', '700')
+  await page.keyboard.press('Control+y')
+  await expect(cell(page, 'B2')).toHaveCSS('font-weight', '700')
+  await clearFilteredSelection(page)
+  await expect(cell(page, 'B3')).toHaveText('200')
+  await expect(cell(page, 'B3')).not.toHaveCSS('font-weight', '700')
+})
+
+test('Filtered selection rejects quick sort and Sort Range across hidden rows', async ({ page }) => {
+  await openFilteredSelection(page)
+  const before = await page.evaluate(() => (window as any).__COMMAND_COUNTS__.sort_data ?? 0)
+  await filterMenuCommand(page, 'Sort Ascending')
+  await expect(page.locator('.toolbar-status')).toContainText('hidden')
+  await expect(page.locator('.toolbar-status')).toContainText('Clear Filter')
+  await filterMenuCommand(page, 'Sort Range...')
+  const dialog = page.getByRole('dialog', { name: 'Sort Range' })
+  await expect(dialog.getByRole('alert')).toContainText('hidden')
+  await expect(dialog.getByRole('alert')).toContainText('Clear Filter')
+  await expect(dialog.getByRole('button', { name: 'Sort', exact: true })).toBeDisabled()
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.sort_data ?? 0)).toBe(before)
+})
+
+test('Filtered selection blocks rectangular rules and templates that would include hidden rows', async ({ page }) => {
+  await openFilteredSelection(page)
+  await page.locator('.menu-bar button').filter({ hasText: /^Format$/ }).click()
+  await page.getByRole('button', { name: 'Conditional Formatting...' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByRole('alert')).toContainText('Clear Filter')
+  await expect(dialog.getByRole('button', { name: 'Save Live Rule' })).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await cell(page, 'B2').click()
+  await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+  await page.getByRole('button', { name: 'New from Template...' }).click()
+  const schoolBudget = dialog.getByRole('button', { name: /School Budget/ })
+  await expect(schoolBudget).toBeDisabled()
+  await expect(schoolBudget).toContainText('Clear Filter')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await cell(page, 'B4').click()
+  await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+  await page.getByRole('button', { name: 'New from Template...' }).click()
+  await expect(schoolBudget).toBeEnabled()
+})
+
+for (const operation of ['Paste', 'Delete'] as const) {
+  test(`Filtered selection restores the original value after failed ${operation} and Escape`, async ({ page }) => {
+    await openFilteredSelection(page, {}, { gateFirstBatch: true, batchFailures: 1 })
+    await cell(page, 'B2').click()
+    if (operation === 'Paste') {
+      await page.evaluate(() => navigator.clipboard.writeText('11\n31'))
+      await page.keyboard.press('Control+v')
+    } else {
+      await page.keyboard.press('Delete')
+    }
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_BATCH__)).toBe('function')
+    await expect(cell(page, 'B2')).toHaveText(operation === 'Paste' ? '11' : '')
+    await page.keyboard.press('F2')
+    const editor = page.locator('input.cell-input')
+    await editor.fill('99')
+    await page.evaluate(() => (window as any).__RELEASE_BATCH__())
+    await expect(page.locator('.toolbar-status')).toContainText('injected batch failure')
+    await expect(editor).toHaveValue('99')
+    await page.keyboard.press('Escape')
+    await expect(cell(page, 'B2')).toHaveText('10')
+    await expect(page.getByRole('textbox', { name: 'Formula bar', exact: true })).toHaveValue('10')
+  })
+}
+
+test('Filtered selection keeps the latest Copy when an earlier Cut clipboard write is delayed', async ({ page }) => {
+  await openFilteredSelection(page, { '4:2': 'previous', '4:3': 'original' })
+  await page.evaluate(() => {
+    let writes = 0
+    const write = navigator.clipboard.writeText.bind(navigator.clipboard)
+    navigator.clipboard.writeText = async (value) => {
+      if (++writes === 1) {
+        await new Promise<void>((resolve) => { (window as any).__RELEASE_CLIPBOARD_WRITE__ = resolve })
+      }
+      await write(value)
+    }
+  })
+  await cell(page, 'C5').click()
+  await page.keyboard.press('Control+x')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_CLIPBOARD_WRITE__)).toBe('function')
+  await cell(page, 'B2').click()
+  await page.keyboard.press('Shift+ArrowDown')
+  await page.keyboard.press('Control+c')
+  await expect(page.locator('.toolbar-status')).toContainText('Copied B2:B4')
+  await page.evaluate(() => (window as any).__RELEASE_CLIPBOARD_WRITE__())
+  await cell(page, 'D5').click()
+  await page.keyboard.press('Control+v')
+  await expect(cell(page, 'D5')).toHaveText('10')
+  await expect(cell(page, 'D6')).toHaveText('30')
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('10\n30')
+  await expect(cell(page, 'C5')).toHaveText('previous')
+  expect(await page.evaluate(() => (window as any).__MOVE_CALLS__)).toHaveLength(0)
+  await page.evaluate(() => navigator.clipboard.writeText('external'))
+  await cell(page, 'E5').click()
+  await page.keyboard.press('Control+v')
+  await expect(cell(page, 'E5')).toHaveText('external')
 })

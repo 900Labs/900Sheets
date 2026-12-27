@@ -1,11 +1,21 @@
 /**
- * Strip legacy preview markup from all sheets before it can be saved again.
+ * Normalize saved filters and strip legacy preview markup across all sheets.
  * @param {object} states
  */
 export function cleanSheetStates(states) {
   return Object.fromEntries(Object.entries(states).map(([id, state]) => {
     if (!state || typeof state !== 'object' || Array.isArray(state)) return [id, {}]
     const { chartSvg, chartDefinition, ...rest } = state
+    // The grid, direct edits and native commands must agree on each hidden row.
+    if (rest.hiddenRows !== undefined) {
+      /** @type {Record<number, boolean>} */
+      const rows = {}
+      for (const [key, hidden] of Object.entries(rest.hiddenRows ?? {})) {
+        const row = Number(key)
+        if (hidden && Number.isInteger(row) && row >= 0 && row < 1_000_000) rows[row] = true
+      }
+      rest.hiddenRows = rows
+    }
     const definition = canonicalChartDefinition(chartDefinition)
     const hadLegacyPreview = typeof chartSvg === 'string' && chartSvg.length > 0
     return [id, {

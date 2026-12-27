@@ -98,6 +98,12 @@ The operation stops for protected sheets, selections containing filtered-out row
 
 [Filter Rows](USER_GUIDE.md#filter-rows) checks one selected column and hides nonmatching rows across the sheet. **Greater than** and **Less than** use the finite numeric result before display formatting. The threshold may include a sign, decimal point or exponent. Invalid thresholds leave the last applied filter intact. Other conditions compare displayed text. Native workbooks retain the resulting row visibility and label. Reapply after editing to refresh the results.
 
+[Filtered selections](USER_GUIDE.md#edit-visible-rows) retain their original addresses. Copy, Delete, Backspace, direct formatting and status bar statistics skip hidden rows. Copy and direct formatting still apply the 200,000-cell limit to the full selected rectangle. Filtering leaves formula ranges and whole-sheet operations such as Replace All unchanged.
+
+Paste maps successive lines to visible rows. A multirow selection containing hidden rows bounds the paste vertically. A single visible starting cell allows expansion to later visible rows. An empty set of visible destinations, insufficient rows, failed validation or a grid overflow stops the entire operation. For copies within 900Sheets, relative references use the distance between each actual source row and its destination.
+
+Cut and Sort require an uninterrupted visible range. Cut checks both rectangles at paste time and stops if any reference rewrite would affect a hidden formula, including on another sheet. Templates and new conditional formatting rules also require a visible rectangle. Existing rules keep their original ranges.
+
 ## Recovery and rotating backups
 
 Recovery snapshots use the native workbook representation and are stored in the operating system's per-user app data directory, separate from source and saved workbook files.

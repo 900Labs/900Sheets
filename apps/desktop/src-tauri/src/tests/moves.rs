@@ -258,3 +258,77 @@ fn move_coordinate_limit_counts_the_union_and_additional_rewritten_formulas() {
         Some(format!("=A{height}"))
     );
 }
+
+#[test]
+fn move_rejects_hidden_source_destination_and_formula_rewrites_atomically() {
+    let state = fixture(|book| {
+        book.rename_sheet(0, "Data").unwrap();
+        let data = book.sheet_mut(0).unwrap();
+        data.set_cell_value(0, 0, "7".into());
+        data.set_cell_value(2, 0, "old destination".into());
+        data.set_cell_value(4, 0, "=A1".into());
+        let report = book.add_sheet("Report").unwrap();
+        book.sheet_mut(report)
+            .unwrap()
+            .set_cell_value(4, 0, "=Data!A1".into());
+    });
+    let comments = Mutex::new(SheetComments::default());
+    let before = state.workbook.lock().unwrap().clone();
+    let cells = [source(0, 0, "7"), source(1, 0, "")];
+
+    for (sheet_id, hidden_row) in [("1", "1"), ("1", "3"), ("1", "4"), ("2", "4")] {
+        let metadata = serde_json::json!({
+            "sheet_states": { (sheet_id): { "hiddenRows": { (hidden_row): true } } }
+        });
+        begin_transaction(metadata.clone(), &state, &comments).unwrap();
+        let error = move_cells_in_workbook(&state, 0, "1", &cells, 2, 0).unwrap_err();
+        assert!(
+            error.contains("hidden") && error.contains("Clear Filter"),
+            "{error}"
+        );
+        if sheet_id == "2" {
+            assert!(error.contains("Report"), "{error}");
+        }
+        // Even a commit after the rejection must leave workbook and history untouched.
+        commit_transaction(metadata, &state, &comments).unwrap();
+        assert!(workbook_deltas_between(&before, &state.workbook.lock().unwrap()).is_empty());
+        assert!(state.history.lock().unwrap().undo.is_empty());
+    }
+}
+
+#[test]
+fn move_of_visible_cells_leaves_unrelated_hidden_formulas_and_filters_intact() {
+    let state = fixture(|book| {
+        book.rename_sheet(0, "Data").unwrap();
+        book.sheet_mut(0).unwrap().set_cell_value(0, 0, "7".into());
+        let report = book.add_sheet("Report").unwrap();
+        let report = book.sheet_mut(report).unwrap();
+        report.set_cell_value(1, 0, "=Data!A1".into());
+        report.set_cell_value(2, 0, "=1+2".into());
+    });
+    let comments = Mutex::new(SheetComments::default());
+    let metadata = serde_json::json!({
+        "sheet_states": {
+            "1": { "hiddenRows": { "1": true, "2": false } },
+            "2": { "hiddenRows": { "0": true, "2": true } }
+        }
+    });
+    let before = state.workbook.lock().unwrap().clone();
+    begin_transaction(metadata.clone(), &state, &comments).unwrap();
+    move_cells_in_workbook(&state, 0, "1", &[source(0, 0, "7")], 2, 0).unwrap();
+    commit_transaction(metadata.clone(), &state, &comments).unwrap();
+    {
+        let book = state.workbook.lock().unwrap();
+        assert_eq!(book.sheet(0).unwrap().cell(0, 0), None);
+        assert_eq!(
+            book.sheet(0).unwrap().cell_value(2, 0).as_deref(),
+            Some("7")
+        );
+        let report = book.sheet(1).unwrap();
+        assert_eq!(report.cell_value(1, 0).as_deref(), Some("=Data!A3"));
+        assert_eq!(report.cell_value(2, 0).as_deref(), Some("=1+2"));
+    }
+    let undone = restore_history_transaction(&state, &comments, false).unwrap();
+    assert_eq!(undone.metadata, metadata);
+    assert!(workbook_deltas_between(&before, &state.workbook.lock().unwrap()).is_empty());
+}
