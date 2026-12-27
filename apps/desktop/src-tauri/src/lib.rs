@@ -1,5 +1,6 @@
 mod duplicates;
 mod export_preflight;
+mod find_replace;
 mod import_file;
 
 use export_preflight::{preflight_workbook, ExportKind, ExportPreflight};
@@ -8,7 +9,7 @@ use sheets_advanced::{
     SheetProtection,
 };
 use sheets_chart::{ChartConfig, ChartObject, ChartResult};
-use sheets_core::data_tools::{SortKey, SortRange};
+use sheets_core::data_tools::{ReplacementPlan, SortKey, SortRange};
 use sheets_core::format::CellFormat;
 use sheets_core::number_format::NumberFormat;
 use sheets_core::workbook::Workbook;
@@ -50,8 +51,30 @@ struct CellDelta {
     after: Option<CellValue>,
 }
 
-#[derive(Clone)]
+#[derive(serde::Serialize)]
+struct CellHistoryValue<'a> {
+    sheet: u64,
+    row: u32,
+    col: u32,
+    before: Option<&'a CellValue>,
+    after: Option<&'a CellValue>,
+}
+
+impl CellDelta {
+    fn history_value(&self) -> CellHistoryValue<'_> {
+        CellHistoryValue {
+            sheet: self.sheet_stable_id,
+            row: self.row,
+            col: self.col,
+            before: self.before.as_ref(),
+            after: self.after.as_ref(),
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
 struct FormatDelta {
+    #[serde(rename = "sheet")]
     sheet_stable_id: u64,
     row: u32,
     col: u32,
@@ -1492,6 +1515,15 @@ fn commit_transaction(
     state: &AppState,
     comments: &Mutex<SheetComments>,
 ) -> Result<TransactionStatus, String> {
+    commit_transaction_with_budget(metadata, state, comments, MAX_TRANSACTION_BYTES)
+}
+
+fn commit_transaction_with_budget(
+    metadata: serde_json::Value,
+    state: &AppState,
+    comments: &Mutex<SheetComments>,
+    max_bytes: usize,
+) -> Result<TransactionStatus, String> {
     let mut history = state.history.lock().map_err(|error| error.to_string())?;
     let Some(pending) = history.pending.as_mut() else {
         return Err("No workbook transaction is active".into());
@@ -1545,10 +1577,7 @@ fn commit_transaction(
     if transaction_coordinate_count(&transaction) > MAX_TRANSACTION_CELLS {
         return Err("Operation exceeds the bounded undo coordinate budget".into());
     }
-    transaction.serialized_bytes = transaction_serialized_size(&transaction)?;
-    if transaction.serialized_bytes > MAX_TRANSACTION_BYTES {
-        return Err("Operation exceeds the bounded undo history budget".into());
-    }
+    transaction.serialized_bytes = transaction_serialized_size(&transaction, max_bytes)?;
 
     let pending = history
         .pending
@@ -1745,62 +1774,135 @@ fn sheet_history_value(sheet: &Sheet) -> serde_json::Value {
     })
 }
 
-fn transaction_serialized_size(transaction: &WorkbookTransaction) -> Result<usize, String> {
+#[derive(serde::Serialize)]
+struct HistoryRecord<'a, Operations> {
+    operations: Operations,
+    metadata_before: &'a serde_json::Value,
+    metadata_after: &'a serde_json::Value,
+    backend_state_before: &'a serde_json::Value,
+    backend_state_after: &'a serde_json::Value,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum HistoryOperation<'a> {
+    Cells {
+        values: HistoryCells<'a>,
+    },
+    Formats {
+        values: &'a [FormatDelta],
+    },
+    AddedSheet {
+        index: usize,
+        sheet: serde_json::Value,
+    },
+    DeletedSheet {
+        index: usize,
+        sheet: serde_json::Value,
+    },
+    RenamedSheet {
+        #[serde(rename = "sheet")]
+        sheet_stable_id: u64,
+        before: &'a str,
+        after: &'a str,
+    },
+}
+
+enum HistoryCells<'a> {
+    Deltas(&'a [CellDelta]),
+    Replacement(&'a Sheet, &'a ReplacementPlan),
+}
+
+impl serde::Serialize for HistoryCells<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Deltas(values) => {
+                serializer.collect_seq(values.iter().map(CellDelta::history_value))
+            }
+            Self::Replacement(sheet, plan) => {
+                serializer.collect_seq(plan.changes.iter().map(|((row, col), cell)| {
+                    CellHistoryValue {
+                        sheet: sheet.stable_id(),
+                        row: *row,
+                        col: *col,
+                        before: sheet.cell(*row, *col),
+                        after: (!cell.is_empty()).then_some(cell),
+                    }
+                }))
+            }
+        }
+    }
+}
+
+fn history_size(value: &impl serde::Serialize, max_bytes: usize) -> Result<usize, String> {
+    struct ByteBudget(usize);
+
+    impl std::io::Write for ByteBudget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut budget = ByteBudget(max_bytes);
+    serde_json::to_writer(&mut budget, value).map_err(|error| {
+        if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+            "Operation exceeds the bounded undo history budget".to_owned()
+        } else {
+            error.to_string()
+        }
+    })?;
+    Ok(max_bytes - budget.0)
+}
+
+fn transaction_serialized_size(
+    transaction: &WorkbookTransaction,
+    max_bytes: usize,
+) -> Result<usize, String> {
     let operations: Vec<_> = transaction
         .operations
         .iter()
         .map(|operation| match operation {
-            WorkbookDelta::Cells(values) => serde_json::json!({
-                "kind": "cells",
-                "values": values.iter().map(|value| serde_json::json!({
-                    "sheet": value.sheet_stable_id,
-                    "row": value.row,
-                    "col": value.col,
-                    "before": value.before,
-                    "after": value.after,
-                })).collect::<Vec<_>>()
-            }),
-            WorkbookDelta::Formats(values) => serde_json::json!({
-                "kind": "formats",
-                "values": values.iter().map(|value| serde_json::json!({
-                    "sheet": value.sheet_stable_id,
-                    "row": value.row,
-                    "col": value.col,
-                    "before": value.before,
-                    "after": value.after,
-                })).collect::<Vec<_>>()
-            }),
-            WorkbookDelta::AddedSheet { index, sheet } => serde_json::json!({
-                "kind": "added_sheet",
-                "index": index,
-                "sheet": sheet_history_value(sheet),
-            }),
-            WorkbookDelta::DeletedSheet { index, sheet } => serde_json::json!({
-                "kind": "deleted_sheet",
-                "index": index,
-                "sheet": sheet_history_value(sheet),
-            }),
+            WorkbookDelta::Cells(values) => HistoryOperation::Cells {
+                values: HistoryCells::Deltas(values),
+            },
+            WorkbookDelta::Formats(values) => HistoryOperation::Formats { values },
+            WorkbookDelta::AddedSheet { index, sheet } => HistoryOperation::AddedSheet {
+                index: *index,
+                sheet: sheet_history_value(sheet),
+            },
+            WorkbookDelta::DeletedSheet { index, sheet } => HistoryOperation::DeletedSheet {
+                index: *index,
+                sheet: sheet_history_value(sheet),
+            },
             WorkbookDelta::RenamedSheet {
                 sheet_stable_id,
                 before,
                 after,
-            } => serde_json::json!({
-                "kind": "renamed_sheet",
-                "sheet": sheet_stable_id,
-                "before": before,
-                "after": after,
-            }),
+            } => HistoryOperation::RenamedSheet {
+                sheet_stable_id: *sheet_stable_id,
+                before,
+                after,
+            },
         })
         .collect();
-    serde_json::to_vec(&serde_json::json!({
-        "operations": operations,
-        "metadata_before": transaction.metadata_before,
-        "metadata_after": transaction.metadata_after,
-        "backend_state_before": transaction.backend_state_before,
-        "backend_state_after": transaction.backend_state_after,
-    }))
-    .map(|bytes| bytes.len())
-    .map_err(|error| error.to_string())
+    history_size(
+        &HistoryRecord {
+            operations,
+            metadata_before: &transaction.metadata_before,
+            metadata_after: &transaction.metadata_after,
+            backend_state_before: &transaction.backend_state_before,
+            backend_state_after: &transaction.backend_state_after,
+        },
+        max_bytes,
+    )
 }
 
 fn evict_history_to_budget(history: &mut Vec<WorkbookTransaction>) {
@@ -2698,13 +2800,6 @@ fn edit_sheet_structure_inner(
     })
 }
 
-#[derive(serde::Serialize)]
-struct SearchResultData {
-    row: u32,
-    col: u32,
-    matched_text: String,
-}
-
 #[tauri::command]
 fn new_workbook(
     state: State<AppState>,
@@ -3377,8 +3472,9 @@ fn metadata_with_backend_sheet_states(
         let saved_comments: Vec<_> = comments
             .comments
             .iter()
-            .filter(|((sheet_id, _, _), _)| *sheet_id == index as u32)
-            .map(|(_, comment)| comment.clone())
+            .filter_map(|((sheet_id, _, _), comment)| {
+                (*sheet_id == index as u32).then_some(comment)
+            })
             .collect();
         state.insert(
             "comments".into(),
@@ -3876,95 +3972,6 @@ fn sort_data_inner(
         pending.dep_graph = graph;
         pending.workbook = candidate;
         Ok(true)
-    })
-}
-
-#[tauri::command]
-fn find_in_sheet_cmd(
-    sheet_id: u32,
-    query: String,
-    match_case: bool,
-    state: State<AppState>,
-) -> Result<Vec<SearchResultData>, String> {
-    let wb = state.workbook.lock().map_err(|e| e.to_string())?;
-    let sheet = wb
-        .sheet(sheet_id as usize)
-        .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
-    let results = sheets_core::data_tools::find_in_sheet(sheet, &query, match_case);
-    Ok(results
-        .into_iter()
-        .map(|r| SearchResultData {
-            row: r.row,
-            col: r.col,
-            matched_text: r.matched_text,
-        })
-        .collect())
-}
-
-#[tauri::command(async)]
-fn replace_in_sheet_cmd(
-    sheet_id: u32,
-    find: String,
-    replace: String,
-    match_case: bool,
-    state: State<AppState>,
-) -> Result<usize, String> {
-    replace_all_in_transaction(state.inner(), sheet_id, &find, &replace, match_case)
-}
-
-fn replace_all_in_transaction(
-    state: &AppState,
-    sheet_id: u32,
-    find: &str,
-    replace: &str,
-    match_case: bool,
-) -> Result<usize, String> {
-    replace_all_in_transaction_with_limits(
-        state,
-        sheet_id,
-        find,
-        replace,
-        match_case,
-        MAX_TRANSACTION_CELLS,
-        MAX_TRANSACTION_BYTES,
-    )
-}
-
-fn replace_all_in_transaction_with_limits(
-    state: &AppState,
-    sheet_id: u32,
-    find: &str,
-    replace: &str,
-    match_case: bool,
-    max_cells: usize,
-    max_bytes: usize,
-) -> Result<usize, String> {
-    use sheets_core::data_tools::{replace_all_in_sheet_bounded, ReplaceAllLimitError};
-
-    ensure_sheet_not_protected(state, sheet_id)?;
-    with_pending_mutation(state, |pending| {
-        if find.is_empty() {
-            return Ok(0);
-        }
-        let mut candidate = pending.workbook.clone();
-        let sheet = candidate
-            .sheet_mut(sheet_id as usize)
-            .ok_or_else(|| format!("Sheet {} not found", sheet_id))?;
-        let replaced =
-            replace_all_in_sheet_bounded(sheet, find, replace, match_case, max_cells, max_bytes)
-                .map_err(|error| match error {
-                    ReplaceAllLimitError::Cells => {
-                        "Operation exceeds the bounded undo coordinate budget"
-                    }
-                    ReplaceAllLimitError::Bytes => {
-                        "Operation exceeds the bounded undo history budget"
-                    }
-                })?;
-        if replaced != 0 {
-            pending.dep_graph = dependency_graphs_for_workbook(&candidate)?;
-            pending.workbook = candidate;
-        }
-        Ok(replaced)
     })
 }
 
@@ -4764,8 +4771,9 @@ pub fn run() {
             sort_data,
             duplicates::preview_duplicates,
             duplicates::remove_duplicates,
-            find_in_sheet_cmd,
-            replace_in_sheet_cmd,
+            find_replace::find_in_sheet_cmd,
+            find_replace::preview_replace_in_sheet,
+            find_replace::replace_in_sheet_cmd,
             create_pivot,
             create_pivot_sheet,
             get_pivot_columns,
@@ -4820,7 +4828,7 @@ mod tests {
     mod sort;
     mod workloads;
 
-    fn test_state() -> AppState {
+    pub(super) fn test_state() -> AppState {
         AppState {
             workbook: Mutex::new(Workbook::new()),
             dep_graphs: Mutex::new(DependencyGraph::new()),
@@ -4841,135 +4849,6 @@ mod tests {
             serde_json::json!({"sheet_states": {}}),
         )
         .unwrap()
-    }
-
-    #[test]
-    fn replace_all_is_unicode_safe_and_one_undoable_transaction() {
-        let state = test_state();
-        let comments = Mutex::new(SheetComments::default());
-        {
-            let mut workbook = state.workbook.lock().unwrap();
-            let sheet = workbook.sheet_mut(0).unwrap();
-            sheet.set_cell_value(0, 0, "foo FOO foo".into());
-            sheet.set_cell_value(1, 0, "İ i İ".into());
-        }
-        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        assert_eq!(
-            replace_all_in_transaction(&state, 0, "foo", "bar", false).unwrap(),
-            1
-        );
-        assert_eq!(
-            replace_all_in_transaction(&state, 0, "i", "X", false).unwrap(),
-            1
-        );
-        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        {
-            let workbook = state.workbook.lock().unwrap();
-            assert_eq!(
-                workbook.sheet(0).unwrap().cell(0, 0).unwrap().raw,
-                "bar bar bar"
-            );
-            assert_eq!(workbook.sheet(0).unwrap().cell(1, 0).unwrap().raw, "İ X İ");
-        }
-        assert_eq!(state.history.lock().unwrap().undo.len(), 1);
-        restore_history_transaction(&state, &comments, false).unwrap();
-        let workbook = state.workbook.lock().unwrap();
-        assert_eq!(
-            workbook.sheet(0).unwrap().cell(0, 0).unwrap().raw,
-            "foo FOO foo"
-        );
-        assert_eq!(workbook.sheet(0).unwrap().cell(1, 0).unwrap().raw, "İ i İ");
-    }
-
-    #[test]
-    fn replace_all_noop_and_protection_leave_no_history() {
-        let state = test_state();
-        let comments = Mutex::new(SheetComments::default());
-        state
-            .workbook
-            .lock()
-            .unwrap()
-            .sheet_mut(0)
-            .unwrap()
-            .set_cell_value(0, 0, "foo foo".into());
-        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        assert_eq!(
-            replace_all_in_transaction(&state, 0, "foo", "foo", true).unwrap(),
-            0
-        );
-        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        assert!(state.history.lock().unwrap().undo.is_empty());
-        let mut protection = SheetProtection::default();
-        protection.protect("secret");
-        state.protections.lock().unwrap().push(protection);
-        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        assert!(replace_all_in_transaction(&state, 0, "foo", "bar", true).is_err());
-        abort_transaction(&state).unwrap();
-        assert_eq!(
-            state
-                .workbook
-                .lock()
-                .unwrap()
-                .sheet(0)
-                .unwrap()
-                .cell(0, 0)
-                .unwrap()
-                .raw,
-            "foo foo"
-        );
-        assert!(state.history.lock().unwrap().undo.is_empty());
-    }
-
-    #[test]
-    fn replace_all_budget_errors_preserve_pending_and_live_cells() {
-        let state = test_state();
-        let comments = Mutex::new(SheetComments::default());
-        {
-            let mut workbook = state.workbook.lock().unwrap();
-            let sheet = workbook.sheet_mut(0).unwrap();
-            sheet.set_cell_value(0, 0, "x".into());
-            sheet.set_cell_value(1, 0, "xxx".into());
-        }
-        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        for (cells, bytes, expected) in [(2, 20, "history"), (1, 128, "coordinate")] {
-            let error =
-                replace_all_in_transaction_with_limits(&state, 0, "x", "éé", true, cells, bytes)
-                    .unwrap_err();
-            assert!(error.contains(expected), "{error}");
-        }
-        assert_eq!(
-            replace_all_in_transaction_with_limits(&state, 0, "", "éé", true, 0, 0).unwrap(),
-            0
-        );
-        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        assert!(state.history.lock().unwrap().undo.is_empty());
-        let workbook = state.workbook.lock().unwrap();
-        let sheet = workbook.sheet(0).unwrap();
-        assert_eq!(sheet.cell(0, 0).unwrap().raw, "x");
-        assert_eq!(sheet.cell(1, 0).unwrap().raw, "xxx");
-    }
-
-    #[test]
-    fn replace_all_validates_formulas_before_staging_typed_changes() {
-        let state = test_state();
-        let comments = Mutex::new(SheetComments::default());
-        {
-            let mut workbook = state.workbook.lock().unwrap();
-            let sheet = workbook.sheet_mut(0).unwrap();
-            sheet.set_cell(0, 0, CellValue::number(11.0));
-            sheet.set_cell(1, 0, CellValue::formula("=1+1"));
-        }
-        begin_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        assert!(replace_all_in_transaction(&state, 0, "1", "(", true).is_err());
-        assert_eq!(
-            replace_all_in_transaction(&state, 0, "1", "2", true).unwrap(),
-            2
-        );
-        commit_transaction(serde_json::json!({}), &state, &comments).unwrap();
-        let workbook = state.workbook.lock().unwrap();
-        let sheet = workbook.sheet(0).unwrap();
-        assert_eq!(sheet.cell(0, 0), Some(&CellValue::number(22.0)));
-        assert_eq!(sheet.cell(1, 0), Some(&CellValue::formula("=2+2")));
     }
 
     #[test]
@@ -7307,6 +7186,20 @@ mod tests {
     }
 
     #[test]
+    fn streaming_history_preserves_the_original_sheet_rename_cost() {
+        let operation = HistoryOperation::RenamedSheet {
+            sheet_stable_id: 7,
+            before: "Jan",
+            after: "Feb",
+        };
+        let original = br#"{"kind":"renamed_sheet","sheet":7,"before":"Jan","after":"Feb"}"#;
+        assert_eq!(
+            history_size(&operation, original.len()).unwrap(),
+            original.len()
+        );
+    }
+
+    #[test]
     fn serialized_history_size_counts_large_cell_format_name_and_sheet_payloads() {
         let mut sheet = Sheet::with_stable_id(99, format!("Sheet-{}", "n".repeat(128 * 1024)));
         sheet.set_cell_value(0, 0, "v".repeat(512 * 1024));
@@ -7327,7 +7220,8 @@ mod tests {
             backend_state_after: serde_json::json!({}),
             serialized_bytes: 0,
         };
-        transaction.serialized_bytes = transaction_serialized_size(&transaction).unwrap();
+        transaction.serialized_bytes =
+            transaction_serialized_size(&transaction, MAX_TRANSACTION_BYTES).unwrap();
         assert!(transaction.serialized_bytes > 1_200_000);
     }
 

@@ -2469,26 +2469,7 @@ test('formatting an empty cell remains visible in controls before entering data'
 
 test('Replace All sends Unicode options, reports changed cells, and undoes as one action', async ({ page }) => {
   await openWorkbook(page)
-  // Simulate only case-sensitive replacement at the Tauri boundary; Rust owns matching semantics.
-  await page.evaluate(() => {
-    const runtime = (window as any).__TAURI_INTERNALS__
-    const original = runtime.invoke
-    ;(window as any).__REPLACE_CALLS__ = []
-    runtime.invoke = async (command: string, args: Record<string, any>) => {
-      if (command !== 'replace_in_sheet_cmd') return original(command, args)
-      ;(window as any).__REPLACE_CALLS__.push(args)
-      const rows = await original('get_sheet_data', { sheetId: args.sheetId })
-      let count = 0
-      for (const row of rows) {
-        const parts = row.value.split(args.find)
-        if (parts.length > 1) {
-          count++
-          await original('set_cell', { sheetId: args.sheetId, row: row.row, col: row.col, value: parts.join(args.replace) })
-        }
-      }
-      return count
-    }
-  })
+  await installFindReplaceMock(page)
   const formula = page.getByRole('textbox', { name: 'Formula bar', exact: true })
   await formula.fill('猫 猫 dog')
   await formula.press('Enter')
@@ -2498,12 +2479,15 @@ test('Replace All sends Unicode options, reports changed cells, and undoes as on
   await page.getByLabel('Find', { exact: true }).fill('猫')
   await page.getByLabel('Replace with').fill('🐈')
   await page.getByLabel('Match case').check()
+  await page.getByRole('button', { name: 'Preview', exact: true }).click()
   await page.getByRole('button', { name: 'Replace All' }).click()
   await expect(page.locator('.toolbar-status')).toContainText('Updated 1 cell (all occurrences)')
   await expect(cell(page, 'A1')).toHaveText('🐈 🐈 dog')
-  expect(await page.evaluate(() => (window as any).__REPLACE_CALLS__)).toEqual([
-    { sheetId: 0, find: '猫', replace: '🐈', matchCase: true },
-  ])
+  const calls = await page.evaluate(() => (window as any).__FIND_REPLACE_CALLS__)
+  expect(calls.find((call: any) => call.command === 'replace_in_sheet_cmd').args).toMatchObject({
+    sheetId: 0, sheetStableId: '1', find: '猫', replace: '🐈', matchCase: true,
+    expected: { count: 1, hidden_count: 0 }, target: null,
+  })
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await page.getByTitle('Undo (Ctrl+Z)', { exact: true }).click()
   await expect(cell(page, 'A1')).toHaveText('猫 猫 dog')
@@ -3487,4 +3471,393 @@ test('Filtered selection keeps the latest Copy when an earlier Cut clipboard wri
   await cell(page, 'E5').click()
   await page.keyboard.press('Control+v')
   await expect(cell(page, 'E5')).toHaveText('external')
+})
+
+// Rust owns search semantics. The mock covers the commands used by the dialog.
+async function installFindReplaceMock(page: Page, failRefresh = false) {
+  await page.evaluate((failRefresh) => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    let failNextRead = false
+    let hiddenRows: number[] = []
+    ;(window as any).__FIND_REPLACE_CALLS__ = []
+    runtime.invoke = async (command: string, args: Record<string, any> = {}) => {
+      if (command === 'get_sheet_data' && failNextRead) {
+        failNextRead = false
+        throw new Error('injected replacement refresh failure')
+      }
+      if (!['find_in_sheet_cmd', 'preview_replace_in_sheet', 'replace_in_sheet_cmd'].includes(command)) return invoke(command, args)
+      ;(window as any).__FIND_REPLACE_CALLS__.push({ command, args: JSON.parse(JSON.stringify(args)) })
+      if (args.hiddenRows) hiddenRows = args.hiddenRows
+      const rows = await invoke('get_sheet_data', { sheetId: args.sheetId })
+      const scope = args.scope
+      const scoped = rows.filter((row: any) => {
+        const range = scope?.range
+        return (!range || (row.row >= range[0] && row.col >= range[1] && row.row <= range[2] && row.col <= range[3]))
+          && (!scope?.visible_only || !hiddenRows.includes(row.row))
+      })
+      const contains = (value: string, query: string) => args.matchCase
+        ? value.includes(query) : value.toLowerCase().includes(query.toLowerCase())
+      if (command === 'find_in_sheet_cmd') {
+        const matches = scoped.filter((row: any) => contains(row.value, args.query))
+          .map((row: any) => ({ row: row.row, col: row.col, matched_text: row.value }))
+        if ((window as any).__HOLD_FIND__) {
+          await new Promise<void>((resolve) => { (window as any).__RELEASE_FIND__ = resolve })
+        }
+        return matches
+      }
+      const changed = scoped.filter((row: any) => contains(row.value, args.find) && args.find !== args.replace)
+      if (command === 'preview_replace_in_sheet') {
+        if ((window as any).__HOLD_PREVIEW__) {
+          await new Promise<void>((resolve) => { (window as any).__RELEASE_PREVIEW__ = resolve })
+        }
+        return { count: changed.length, hidden_count: changed.filter((row: any) => hiddenRows.includes(row.row)).length }
+      }
+      const targets = args.target ? changed.filter((row: any) => row.row === args.target.row && row.col === args.target.col && row.value === args.target.expected_text) : changed
+      for (const row of targets) {
+        const index = args.matchCase ? row.value.indexOf(args.find) : row.value.toLowerCase().indexOf(args.find.toLowerCase())
+        const value = args.target
+          ? row.value.slice(0, index) + args.replace + row.value.slice(index + args.find.length)
+          : row.value.split(args.find).join(args.replace)
+        await invoke('set_cell', { sheetId: args.sheetId, row: row.row, col: row.col, value })
+      }
+      failNextRead = failRefresh
+      return targets.length
+    }
+  }, failRefresh)
+}
+
+async function openFindReplace(page: Page, query: string) {
+  await page.locator('.menu-bar button').filter({ hasText: /^Edit$/ }).click()
+  await page.getByRole('button', { name: 'Find and Replace...' }).click()
+  await page.getByLabel('Find', { exact: true }).fill(query)
+  await page.getByLabel('Match case').check()
+}
+
+test('Find and Replace keeps the active formula bar synchronized after Replace All', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'Open' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await cell(page, 'A1').click()
+  await installFindReplaceMock(page)
+  await openFindReplace(page, 'Open')
+  await page.getByLabel('Replace with').fill('Paid')
+  await page.getByRole('button', { name: 'Preview', exact: true }).click()
+  await page.getByRole('button', { name: 'Replace All' }).click()
+  await expect(cell(page, 'A1')).toHaveText('Paid')
+  await expect(page.getByRole('textbox', { name: 'Formula bar', exact: true })).toHaveValue('Paid')
+})
+
+test('Find and Replace sends saved validation rules and recovers after a rejected edit', async ({ page }) => {
+  await installTauriMock(page, {
+    initialCells: { '0:0': 'Open', '1:0': 'Open' },
+    initialNativeMetadata: { sheet_states: { '1': { validationRules: [{
+      id: 'status', label: 'Status',
+      range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+      validation: { validation_type: 'List', operator: 'Between', formula1: null, formula2: null,
+        source: 'Open,Paid', allow_blank: true, show_dropdown: true, error_style: 'Stop',
+        error_title: null, error_message: null, prompt_title: null, prompt_message: null },
+    }] } } },
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open', exact: true }).click()
+  await expect(page.locator('.toolbar-status')).toContainText('Opened')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await installFindReplaceMock(page)
+  // The native tests check rule evaluation. Here we verify metadata delivery,
+  // rollback and user feedback on both the preview and transaction paths.
+  await page.evaluate(() => {
+    const runtime = (window as any).__TAURI_INTERNALS__
+    const invoke = runtime.invoke
+    let before: any
+    runtime.invoke = async (command: string, args: Record<string, any> = {}) => {
+      if (command === 'begin_workbook_transaction') before = args.metadata
+      if (args.replace === 'Blocked') {
+        const metadata = command === 'preview_replace_in_sheet' ? args.metadata : before
+        const rule = metadata?.sheet_states[args.sheetStableId]?.validationRules[0]
+        if (rule?.validation.source === 'Open,Paid') throw 'A1 violates a data validation rule'
+      }
+      return invoke(command, args)
+    }
+  })
+  await openFindReplace(page, 'Open')
+  const replacement = page.getByLabel('Replace with')
+  const preview = page.getByRole('button', { name: 'Preview', exact: true })
+  const all = page.getByRole('button', { name: 'Replace All' })
+  const alert = page.getByRole('dialog').getByRole('alert')
+  await replacement.fill('Blocked')
+  await preview.click()
+  await expect(alert).toContainText('A1 violates')
+  await expect(all).toBeDisabled()
+  await page.getByRole('button', { name: 'Find', exact: true }).click()
+  await page.getByRole('button', { name: 'Replace Next' }).click()
+  await expect(alert).toContainText('A1 violates')
+  expect(await page.evaluate(() => (window as any).__COMMAND_COUNTS__.abort_workbook_transaction)).toBe(1)
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await expect(cell(page, 'A2')).toHaveText('Open')
+  await replacement.fill('Paid')
+  await preview.click()
+  await expect(alert).toHaveCount(0)
+  await all.click()
+  await expect(cell(page, 'A1')).toHaveText('Paid')
+  await expect(cell(page, 'A2')).toHaveText('Paid')
+})
+
+test('Find and Replace blocks editing after a committed replacement fails to refresh and retries without another mutation', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'Open' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await cell(page, 'A1').click()
+  await installFindReplaceMock(page, true)
+  await openFindReplace(page, 'Open')
+  await page.getByLabel('Replace with').fill('Paid')
+  await page.getByRole('button', { name: 'Preview', exact: true }).click()
+  await page.getByRole('button', { name: 'Replace All' }).click()
+  await expect(page.getByRole('alert')).toContainText('injected replacement refresh failure')
+  await page.locator('.grid-container').focus()
+  await page.keyboard.press('F2')
+  await expect(page.locator('input.cell-input')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Retry loading sheet' })).toBeVisible()
+  await page.getByRole('button', { name: 'Retry loading sheet' }).click()
+  await expect(cell(page, 'A1')).toHaveText('Paid')
+  await expect(page.getByRole('textbox', { name: 'Formula bar', exact: true })).toHaveValue('Paid')
+  expect(await page.evaluate(() => (window as any).__FIND_REPLACE_CALLS__.filter((call: any) => call.command === 'replace_in_sheet_cmd'))).toHaveLength(1)
+  await page.getByTitle('Undo (Ctrl+Z)', { exact: true }).click()
+  await expect(cell(page, 'A1')).toHaveText('Open')
+})
+
+test('Find and Replace labels a hidden match and does not redirect selection or clear the filter', async ({ page }) => {
+  await openFilteredSelection(page)
+  await cell(page, 'B2').click()
+  await installFindReplaceMock(page)
+  await openFindReplace(page, 'Paid')
+  await expect(page.getByLabel('Search in')).toHaveValue('visible')
+  await page.getByLabel('Search in').selectOption('sheet')
+  await page.getByRole('button', { name: 'Find', exact: true }).click()
+  const hit = page.locator('.result-row').filter({ hasText: 'Paid' })
+  await expect(hit).toHaveCount(1)
+  await expect(hit).toContainText('A3')
+  await expect(hit).toContainText(/hidden/i)
+  await hit.click()
+  await expect(page.locator('.cell[aria-selected="true"]')).toHaveAttribute('aria-label', /B2/)
+  await expect(cell(page, 'A3')).toHaveCount(0)
+  await expect(cell(page, 'A4')).toHaveText('Open')
+})
+
+test('Find and Replace does not reuse results from a different sheet', async ({ page }) => {
+  await installTauriMock(page, { sheetDataById: { '0': { '0:0': 'First', '2:0': 'Paid' }, '1': { '0:0': 'Other', '2:0': 'Unrelated' } } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('First')
+  await installFindReplaceMock(page)
+  await openFindReplace(page, 'Paid')
+  await page.getByRole('button', { name: 'Find', exact: true }).click()
+  await expect(page.locator('.result-row')).toContainText('Paid')
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await page.getByRole('button', { name: 'Sheet2', exact: true }).click()
+  await expect(cell(page, 'A1')).toHaveText('Other')
+  await page.locator('.menu-bar button').filter({ hasText: /^Edit$/ }).click()
+  await page.getByRole('button', { name: 'Find and Replace...' }).click()
+  await expect(page.locator('.result-row')).toHaveCount(0)
+})
+
+test('Find and Replace navigates and wraps matches and replaces one occurrence at a time', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'Open Open', '1:0': 'Open' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Open Open')
+  await installFindReplaceMock(page)
+  await openFindReplace(page, 'Open')
+  await expect(page.getByLabel('Search in')).toHaveValue('sheet')
+  await page.getByLabel('Replace with').fill('Paid')
+  await page.getByRole('button', { name: 'Find', exact: true }).click()
+  await expect(page.locator('.cell[aria-selected="true"]')).toHaveAttribute('aria-label', /^A1,/)
+  await page.getByRole('button', { name: 'Find Next', exact: true }).click()
+  await expect(page.locator('.cell[aria-selected="true"]')).toHaveAttribute('aria-label', /^A2,/)
+  await page.getByRole('button', { name: 'Find Next', exact: true }).click()
+  await expect(page.locator('.cell[aria-selected="true"]')).toHaveAttribute('aria-label', /^A1,/)
+  await page.getByRole('button', { name: 'Find Previous', exact: true }).click()
+  await expect(page.locator('.cell[aria-selected="true"]')).toHaveAttribute('aria-label', /^A2,/)
+  await page.getByRole('button', { name: 'Find Next', exact: true }).click()
+  await page.getByRole('button', { name: 'Replace Next', exact: true }).click()
+  await expect(cell(page, 'A1')).toHaveText('Paid Open')
+  await expect(cell(page, 'A2')).toHaveText('Open')
+  await expect(page.locator('.cell[aria-selected="true"]')).toHaveAttribute('aria-label', /^A2,/)
+  const calls = await page.evaluate(() => (window as any).__FIND_REPLACE_CALLS__)
+  expect(calls.find((call: any) => call.command === 'replace_in_sheet_cmd').args).toMatchObject({
+    expected: null, target: { row: 0, col: 0, expected_text: 'Open Open' },
+  })
+})
+
+test('Find and Replace previews sheet, visible and captured selection scopes and undoes one replacement', async ({ page }) => {
+  await openFilteredSelection(page, { '4:0': 'Open' })
+  await cell(page, 'A2').click()
+  await page.keyboard.press('Shift+ArrowDown')
+  await installFindReplaceMock(page)
+  await openFindReplace(page, 'Open')
+  const scope = page.getByLabel('Search in')
+  const preview = page.getByRole('button', { name: 'Preview', exact: true })
+  const replace = page.getByRole('button', { name: 'Replace All', exact: true })
+  await page.getByLabel('Replace with').fill('Paid')
+  await expect(scope).toHaveValue('visible')
+  await expect(replace).toBeDisabled()
+  const query = page.getByLabel('Find', { exact: true })
+  await query.press('Shift+Enter')
+  await expect(page.locator('.result-row[aria-current="true"]')).toContainText('A5')
+  await query.press('Enter')
+  await expect(page.locator('.result-row[aria-current="true"]')).toContainText('A2')
+  await preview.click()
+  await expect(page.getByRole('dialog')).toContainText('3 cells will change')
+  await expect(replace).toBeEnabled()
+  await scope.selectOption('selection')
+  await expect(replace).toBeDisabled()
+  await preview.click()
+  await expect(page.getByRole('dialog')).toContainText('2 cells will change')
+  await scope.selectOption('sheet')
+  await expect(replace).toBeDisabled()
+  await page.getByLabel('Find', { exact: true }).fill('Paid')
+  await page.getByLabel('Replace with').fill('Done')
+  await preview.click()
+  await expect(page.getByRole('dialog')).toContainText('1 hidden')
+  await replace.click()
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(cell(page, 'A3')).toHaveCount(0)
+  await expect.poll(() => page.evaluate(async () => (await (window as any).__TAURI_INTERNALS__.invoke('get_sheet_data', { sheetId: 0 })).find((row: any) => row.row === 2 && row.col === 0)?.value)).toBe('Done')
+  await page.getByTitle('Undo (Ctrl+Z)', { exact: true }).click()
+  await expect.poll(() => page.evaluate(async () => (await (window as any).__TAURI_INTERNALS__.invoke('get_sheet_data', { sheetId: 0 })).find((row: any) => row.row === 2 && row.col === 0)?.value)).toBe('Paid')
+  const calls = await page.evaluate(() => (window as any).__FIND_REPLACE_CALLS__)
+  const previews = calls.filter((call: any) => call.command === 'preview_replace_in_sheet')
+  expect(previews[0].args.metadata.sheet_states[previews[0].args.sheetStableId].hiddenRows).toEqual({ '2': true })
+  expect(previews.map((call: any) => call.args.scope)).toEqual([
+    { range: null, visible_only: true },
+    { range: [1, 0, 3, 0], visible_only: true },
+    { range: null, visible_only: false },
+  ])
+  expect(previews.map((call: any) => call.args.hiddenRows)).toEqual([[2], [2], [2]])
+})
+
+test('Find and Replace invalidates preview when inputs change and rejects zero-change previews', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'Open', '1:0': 'Open' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await installFindReplaceMock(page)
+  await openFindReplace(page, 'Open')
+  const query = page.getByLabel('Find', { exact: true })
+  const replacement = page.getByLabel('Replace with')
+  const preview = page.getByRole('button', { name: 'Preview', exact: true })
+  const replace = page.getByRole('button', { name: 'Replace All', exact: true })
+  await replacement.fill('Paid')
+  for (const change of [
+    () => query.fill('Other'),
+    () => replacement.fill('Done'),
+    () => page.getByLabel('Match case').uncheck(),
+    () => page.getByLabel('Search in').selectOption('visible'),
+  ]) {
+    await query.fill('Open')
+    await replacement.fill('Paid')
+    await preview.click()
+    await expect(replace).toBeEnabled()
+    await change()
+    await expect(replace).toBeDisabled()
+  }
+  await query.fill('Missing')
+  await preview.click()
+  await expect(replace).toBeDisabled()
+  await query.fill('Open')
+  await replacement.fill('Open')
+  await preview.click()
+  await expect(replace).toBeDisabled()
+})
+
+test('Find and Replace ignores a delayed search after the query changes and the dialog closes', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'Open', '1:0': 'Paid' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await installFindReplaceMock(page)
+  await openFindReplace(page, 'Open')
+  await page.evaluate(() => { (window as any).__HOLD_FIND__ = true })
+  await page.getByRole('button', { name: 'Find', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_FIND__)).toBe('function')
+  await page.getByLabel('Find', { exact: true }).fill('Paid')
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await page.evaluate(() => { (window as any).__HOLD_FIND__ = false; (window as any).__RELEASE_FIND__() })
+  await page.locator('.menu-bar button').filter({ hasText: /^Edit$/ }).click()
+  await page.getByRole('button', { name: 'Find and Replace...' }).click()
+  await expect(page.locator('.result-row')).toHaveCount(0)
+})
+
+test('Find and Replace keeps keyboard shortcuts inside the dialog during a slow search', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'Open', '1:0': 'Paid' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await cell(page, 'A1').click()
+  await installFindReplaceMock(page)
+  await page.keyboard.press('Control+f')
+  const query = page.getByLabel('Find', { exact: true })
+  await expect(query).toBeFocused()
+  await query.fill('Paid')
+  await page.evaluate(() => { (window as any).__HOLD_FIND__ = true })
+  const find = page.getByRole('button', { name: 'Find', exact: true })
+  await find.focus()
+  await page.keyboard.press('Enter')
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_FIND__)).toBe('function')
+  await expect(find).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Find Previous' })).toBeFocused()
+  // Simulate a webview dropping focus to the body while a control is busy.
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur())
+  await page.keyboard.press('Delete')
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.evaluate(() => (window as any).__RELEASE_FIND__())
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await expect(page.locator('.cell[aria-selected="true"]')).toHaveAttribute('aria-label', /^A1,/)
+  await expect(page.getByTitle('Undo (Ctrl+Z)', { exact: true })).toBeDisabled()
+})
+
+test('Find and Replace discards a late preview when the replacement text changes', async ({ page }) => {
+  await installTauriMock(page, { initialCells: { '0:0': 'Open' } })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await installFindReplaceMock(page)
+  await openFindReplace(page, 'Open')
+  await page.getByLabel('Replace with').fill('Paid')
+  await page.evaluate(() => { (window as any).__HOLD_PREVIEW__ = true })
+  const preview = page.getByRole('button', { name: 'Preview', exact: true })
+  await preview.click()
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__RELEASE_PREVIEW__)).toBe('function')
+  await expect(preview).toBeFocused()
+  await page.getByLabel('Replace with').fill('Open')
+  await page.evaluate(() => { (window as any).__HOLD_PREVIEW__ = false; (window as any).__RELEASE_PREVIEW__() })
+  await expect(page.getByRole('button', { name: 'Replace All' })).toBeDisabled()
+  await expect(page.getByRole('dialog')).not.toContainText('will change')
+  await preview.click()
+  await expect(page.getByRole('dialog')).toContainText('0 cells will change')
+})
+
+test('Find and Replace pages long result lists and wraps across page boundaries', async ({ page }) => {
+  const initialCells = Object.fromEntries(Array.from({ length: 51 }, (_, row) => [row + ':0', 'Open']))
+  await installTauriMock(page, { initialCells })
+  await page.setViewportSize({ width: 800, height: 500 })
+  await page.goto('/')
+  await expect(cell(page, 'A1')).toHaveText('Open')
+  await installFindReplaceMock(page)
+  await openFindReplace(page, 'Open')
+  const query = page.getByLabel('Find', { exact: true })
+  const current = page.locator('.result-row[aria-current="true"]')
+  await query.press('Enter')
+  await expect(page.locator('.result-row')).toHaveCount(50)
+  await page.getByRole('button', { name: 'Next page' }).click()
+  await expect(current).toContainText('A51')
+  await expect(current).toBeInViewport()
+  await expect(page.locator('.result-row')).toHaveCount(1)
+  await query.press('Enter')
+  await expect(current).toContainText('A1')
+  await query.press('Shift+Enter')
+  await expect(current).toContainText('A51')
+  await query.press('Shift+Enter')
+  await expect(current).toContainText('A50')
+  await expect(current).toBeInViewport()
+  await query.press('Enter')
+  await expect(current).toContainText('A51')
+  await page.getByRole('button', { name: 'Previous page' }).click()
+  await expect(current).toContainText('A1')
 })

@@ -91,6 +91,16 @@ The clipboard records the system write result. Paste waits for it and rechecks t
 
 The [native commands](../apps/desktop/src-tauri/src/lib.rs) read `sheet_states` from the transaction's starting metadata using stable sheet IDs. Cell and format batches check all target rows before writing. Sort and moves check the full affected row spans. Moves also check each surviving formula that needs a rewrite on any sheet. Hidden formula results can still recalculate when their inputs change.
 
+## Find and replace
+
+[FindReplace.svelte](../apps/desktop/src/lib/FindReplace.svelte) holds results for one open dialog and stable sheet. The editor captures the original selection before navigation. A request counter discards late reads when the inputs change or the dialog closes. The editor also checks the sheet identity and mutation generation before writing.
+
+The [search engine](../crates/sheets-core/src/data_tools.rs) matches raw cell content and builds a bounded list of typed changes without modifying the sheet. Find and replacement share Unicode matching. The [desktop preview](../apps/desktop/src-tauri/src/find_replace.rs) checks protection, candidate formulas and the serialized undo cost, including both copies of workbook metadata. It returns counts of changed cells and hidden changes.
+
+The planner checks each changed literal against the saved rules for the stable sheet ID. It uses the complete replacement text before numeric conversion, so leading zeros count in list and text-length checks. A typed no-op requires no edit. An empty result removes the cell value and leaves its format intact.
+
+Apply uses visibility and validation rules from the transaction's starting metadata. Replace All rechecks both counts. Replace Next checks the address and original text of one match. Each action commits once. If reading the new grid fails, the editor blocks editing and retries the read independently of the write.
+
 ## Candidate transactions
 
 Every user mutation begins a workbook transaction. The backend clones the current workbook, dependency graph, protection state, cell locks, and comments into a pending candidate. Mutating commands operate only on that candidate.
