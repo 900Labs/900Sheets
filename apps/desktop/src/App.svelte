@@ -717,6 +717,7 @@
   const COL_WIDTH = 80
   const ROW_HEADER_WIDTH = COL_WIDTH * 0.6
   const ROW_HEIGHT = 24
+  // Keep the browser scroll range below layout limits at maximum zoom.
   const SCROLL_ROW_PITCH = 8
   const HEADER_HEIGHT = 28
   const ROW_OVERSCAN = 5
@@ -774,11 +775,21 @@
   let scaledRowHeight: number = $derived(ROW_HEIGHT * zoomPercent / 100)
   let scaledScrollRowPitch: number = $derived(SCROLL_ROW_PITCH * zoomPercent / 100)
   let scaledColWidth: number = $derived(COL_WIDTH * zoomPercent / 100)
-  let visibleRowStart: number = $derived(Math.max(0, Math.floor(scrollTop / scaledScrollRowPitch) - ROW_OVERSCAN))
-  let visibleRowCapacity: number = $derived(
-    Math.ceil(gridViewportHeight / scaledRowHeight) + ROW_OVERSCAN * 2
-  )
-  let visibleRowEnd: number = $derived(Math.min(visibleRowStart + visibleRowCapacity, scrollableDisplayRowCount))
+  let scrollableViewportHeight = $derived(Math.max(
+    ROW_HEIGHT, gridViewportHeight / (zoomPercent / 100) - HEADER_HEIGHT - frozenDisplayRows.length * ROW_HEIGHT,
+  ))
+  let viewportRowCount = $derived(Math.floor(scrollableViewportHeight / ROW_HEIGHT))
+  let lastViewportStart = $derived(Math.max(0, scrollableDisplayRowCount - viewportRowCount))
+  let viewportStart = $derived(viewportStartAt(scrollTop))
+  let viewportStartOffset = $derived(viewportStart * SCROLL_ROW_PITCH)
+  // Fit full-height overscan rows into the space on either side of the viewport.
+  let visibleRowStart = $derived(viewportStart - Math.min(ROW_OVERSCAN, Math.floor(viewportStartOffset / ROW_HEIGHT)))
+  let remainingScrollHeight = $derived(scrollableViewportHeight + (lastViewportStart - viewportStart) * SCROLL_ROW_PITCH)
+  let visibleRowEnd = $derived(Math.min(
+    scrollableDisplayRowCount, viewportStart + Math.min(viewportRowCount + ROW_OVERSCAN, Math.floor(remainingScrollHeight / ROW_HEIGHT)),
+  ))
+  let topRowSpacer = $derived(viewportStartOffset - (viewportStart - visibleRowStart) * ROW_HEIGHT)
+  let bottomRowSpacer = $derived(remainingScrollHeight - (visibleRowEnd - viewportStart) * ROW_HEIGHT)
   let visibleRows: number[] = $derived(buildVisibleRows())
   let renderedFrozenCols: number[] = $derived(
     Array.from({ length: Math.min(frozenColCount, MAX_FROZEN_COLUMNS) }, (_, col) => col)
@@ -961,8 +972,12 @@
     return rows
   }
 
+  function viewportStartAt(top: number): number {
+    return Math.max(0, Math.min(lastViewportStart, Math.round(top / scaledScrollRowPitch)))
+  }
+
   function buildVisibleRows(): number[] {
-    const rows: number[] = [...frozenDisplayRows]
+    const rows: number[] = []
     for (let offset = visibleRowStart; offset < visibleRowEnd; offset++) {
       const row = visibleRowAt(firstScrollableVisibleIndex + offset, hiddenRowIndexes, ROWS)
       if (row !== null && row >= frozenRowCount) rows.push(row)
@@ -1991,7 +2006,7 @@
     return rangeContains(currentRange, row, col)
   }
 
-  function selectCell(row: number, col: number, extend: boolean = false): boolean {
+  function selectCell(row: number, col: number, extend = false, source: 'navigation' | 'pointer' = 'navigation'): boolean {
     if (!commitActiveDrafts()) return false
     if (hiddenRows[row]) {
       const direction = row >= selectedRow ? 1 : -1
@@ -2021,7 +2036,8 @@
       endCol: col,
     })) : cellKey(row, col)
     editingCell = null
-    revealCell(row, col)
+    // Keep partially visible cells under the pointer until the second click.
+    if (source === 'navigation') revealCell(row, col)
     return true
   }
 
@@ -2032,14 +2048,11 @@
     if (row >= frozenRowCount && !hiddenRows[row]) {
       const globalVisibleIndex = row - countIndexesBefore(hiddenRowIndexes, row)
       const scrollableIndex = Math.max(0, globalVisibleIndex - firstScrollableVisibleIndex)
-      const windowStart = Math.max(0, Math.floor(gridContainerEl.scrollTop / (SCROLL_ROW_PITCH * scale)) - ROW_OVERSCAN)
-      const windowEnd = Math.min(scrollableDisplayRowCount, windowStart + visibleRowCapacity)
-      if (scrollableIndex < windowStart || scrollableIndex >= windowEnd) {
-        const desiredStart = Math.max(
-          0,
-          Math.min(scrollableDisplayRowCount - visibleRowCapacity, scrollableIndex - Math.floor(visibleRowCapacity / 2)),
-        )
-        gridContainerEl.scrollTop = Math.max(0, (desiredStart + ROW_OVERSCAN) * SCROLL_ROW_PITCH * scale)
+      const currentStart = viewportStartAt(gridContainerEl.scrollTop)
+      if (scrollableIndex < currentStart || scrollableIndex >= currentStart + viewportRowCount) {
+        const desiredStart = Math.max(0, Math.min(lastViewportStart, scrollableIndex - Math.floor(viewportRowCount / 2)))
+        gridContainerEl.scrollTop = desiredStart * scaledScrollRowPitch
+        scrollTop = gridContainerEl.scrollTop
       }
     }
     if (col >= frozenColCount) {
@@ -2756,7 +2769,7 @@
       formulaBarValue = getCellValue(row, col)
       formulaBarDraftDirty = false
     } else {
-      if (!selectCell(row, col)) return
+      if (!selectCell(row, col, false, 'pointer')) return
       isSelecting = true
     }
     focusGrid()
@@ -4733,6 +4746,18 @@
   {/if}
 {/snippet}
 
+{#snippet gridRow(r: number)}
+  <div class="row-header" class:header-selected={r >= currentRange.startRow && r <= currentRange.endRow} role="rowheader" aria-rowindex={r + 1} style={getRowHeaderStyle(r)}>{r + 1}</div>
+  {#each renderedFrozenCols as c}
+    {@render gridCell(r, c)}
+  {/each}
+  <div class="col-window-spacer" style="width: {leftColSpacerWidth}px; height: {ROW_HEIGHT}px;" aria-hidden="true"></div>
+  {#each visibleCols as c}
+    {@render gridCell(r, c)}
+  {/each}
+  <div class="col-window-spacer" style="width: {rightColSpacerWidth}px; height: {ROW_HEIGHT}px;" aria-hidden="true"></div>
+{/snippet}
+
 <svelte:window onkeydown={handleKeydown} onmouseup={handleMouseUp} onclick={closePopovers} />
 
 {#if progressLabel}
@@ -5021,21 +5046,14 @@
       {/each}
       <div class="col-window-spacer header-spacer" style="width: {rightColSpacerWidth}px;" aria-hidden="true"></div>
 
-      <div class="grid-spacer" style="height: {visibleRowStart * SCROLL_ROW_PITCH}px;"></div>
-
-      {#each visibleRows as r}
-        <div class="row-header" class:header-selected={r >= currentRange.startRow && r <= currentRange.endRow} role="rowheader" aria-rowindex={r + 1} style={getRowHeaderStyle(r)}>{r + 1}</div>
-        {#each renderedFrozenCols as c}
-          {@render gridCell(r, c)}
-        {/each}
-        <div class="col-window-spacer" style="width: {leftColSpacerWidth}px; height: {ROW_HEIGHT}px;" aria-hidden="true"></div>
-        {#each visibleCols as c}
-          {@render gridCell(r, c)}
-        {/each}
-        <div class="col-window-spacer" style="width: {rightColSpacerWidth}px; height: {ROW_HEIGHT}px;" aria-hidden="true"></div>
+      {#each frozenDisplayRows as r (r)}
+        {@render gridRow(r)}
       {/each}
-
-      <div class="grid-spacer" style="height: {Math.max(0, (scrollableDisplayRowCount - visibleRowEnd) * SCROLL_ROW_PITCH)}px;"></div>
+      <div class="grid-spacer" style="height: {topRowSpacer}px;"></div>
+      {#each visibleRows as r (r)}
+        {@render gridRow(r)}
+      {/each}
+      <div class="grid-spacer" style="height: {bottomRowSpacer}px;"></div>
     </div>
     {#if isMultiSelection}
       <div class="selection-label">{selectionLabel}</div>
@@ -5534,6 +5552,9 @@
                 </button>
               {/each}
             </div>
+            {#each FIRST_RUN_STEPS as step}
+              <div class="panel-note"><strong>{step.title}</strong><br />{step.detail}</div>
+            {/each}
           </div>
         {:else if activePanel === 'conditional'}
           <div class="panel-body form-grid">

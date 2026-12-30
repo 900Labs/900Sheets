@@ -172,7 +172,7 @@ export const FIRST_RUN_STEPS = freezeCatalog([
   {
     id: 'choose-template',
     title: 'Start with a useful table',
-    detail: 'Choose a starter template or open a blank workbook.',
+    detail: 'Choose a template with sample data or start with a blank workbook.',
   },
   {
     id: 'edit-cells',
@@ -182,7 +182,12 @@ export const FIRST_RUN_STEPS = freezeCatalog([
   {
     id: 'save-locally',
     title: 'Save on your computer',
-    detail: '900Sheets works locally. Save a native workbook to keep supported features.',
+    detail: 'Use Save for a .900sheets workbook. Export a separate XLSX copy to share with Excel users.',
+  },
+  {
+    id: 'recover-work',
+    title: 'Find earlier work',
+    detail: 'Tools > Recovery and Backups lists unsaved work and earlier saves on this computer.',
   },
 ])
 

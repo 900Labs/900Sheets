@@ -512,10 +512,17 @@ test('first run offers local templates and records completion without an account
   await page.goto('/')
 
   await expect(page.getByRole('heading', { name: 'Make a useful workbook' })).toBeVisible()
+  await expect(page.getByRole('dialog')).toContainText('XLSX')
+  await expect(page.getByRole('dialog')).toContainText('Recovery and Backups')
   await page.getByRole('button', { name: /Household Planning/ }).click()
   await expect(page.getByRole('heading', { name: 'Make a useful workbook' })).toHaveCount(0)
   await expect(cell(page, 'A1')).toHaveText('Household Plan')
   await expect.poll(() => page.evaluate(() => localStorage.getItem('900sheets.first-run.v1'))).toBe('complete')
+  await page.locator('.menu-bar button').filter({ hasText: /^File$/ }).click()
+  await page.getByRole('button', { name: 'New from Template...' }).click()
+  await expect(page.getByRole('dialog')).toContainText('Recovery and Backups')
+  await page.getByRole('dialog').getByRole('button', { name: 'Close' }).click()
+  await expect(cell(page, 'A1')).toHaveText('Household Plan')
 })
 
 test('an edit committed during a slow save remains dirty and recoverable', async ({ page }) => {
@@ -785,36 +792,73 @@ test('close barrier blocks late edits while the final recovery snapshot is writt
   )).toBe(1)
 })
 
-test('Go To reaches the maximum grid address with a bounded DOM', async ({ page }) => {
+test('double-click edits the partially visible bottom row without moving the target', async ({ page }) => {
   await openWorkbook(page)
-
   const grid = page.getByRole('grid', { name: 'Spreadsheet grid' })
-  await expect(grid).toHaveAttribute('aria-rowcount', '1000000')
-  await expect(grid).toHaveAttribute('aria-colcount', '16384')
-
-  for (let step = 0; step < 5; step++) {
-    await page.locator('.menu-bar button').filter({ hasText: /^View$/ }).click()
-    await page.locator('.app-menu').getByRole('button', { name: 'Zoom In', exact: true }).click()
-  }
-  await expect(page.locator('.status-bar')).toContainText('150%')
-
-  await page.keyboard.press('Control+G')
-  const goTo = page.getByRole('textbox', { name: 'Go to cell or range' })
-  await expect(goTo).toBeFocused()
-  await goTo.fill('XFD1000000')
-  await goTo.press('Enter')
-
-  await expect(grid).toHaveAttribute('aria-activedescendant', 'grid-cell-999999-16383')
-  await expect(grid).toBeFocused()
-  const lastCell = page.locator('#grid-cell-999999-16383')
-  await expect(lastCell).toBeVisible()
-  await expect(lastCell).toHaveAttribute('aria-rowindex', '1000000')
-  await expect(lastCell).toHaveAttribute('aria-colindex', '16384')
-  expect(await page.locator('button.cell').count()).toBeLessThan(2500)
-  await page.keyboard.press('F2')
-  await expect(page.locator('input.cell-input')).toHaveAttribute('aria-label', 'Cell XFD1000000')
-  await page.keyboard.press('Escape')
+  const target = cell(page, 'A11')
+  const { x, y } = await target.evaluate((button) => {
+    const viewport = button.closest<HTMLElement>('[role="grid"]')!
+    const rect = button.getBoundingClientRect()
+    const scrollbar = viewport.offsetHeight - viewport.clientHeight
+    // Clip the cell in half. Locator clicks would auto-scroll the target into view.
+    viewport.style.maxHeight = `${rect.top - viewport.getBoundingClientRect().top + rect.height / 2 + scrollbar}px`
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 4 }
+  })
+  await expect(target).toBeInViewport()
+  await expect(target).not.toBeInViewport({ ratio: 0.9 })
+  await page.mouse.dblclick(x, y, { delay: 60 })
+  const editor = page.getByRole('textbox', { name: 'Cell A11', exact: true })
+  await expect(editor).toBeFocused()
+  await expect(grid).toHaveAttribute('aria-activedescendant', 'grid-cell-10-0')
+  await editor.fill('bottom edge')
+  await editor.press('Enter')
+  await expect(target).toHaveText('bottom edge')
 })
+
+for (const zoom of [100, 150]) {
+  test(`Go To edits and revisits the maximum grid address at ${zoom}% zoom`, async ({ page }) => {
+    await openWorkbook(page)
+    const grid = page.getByRole('grid', { name: 'Spreadsheet grid' })
+    const addressInput = page.getByRole('textbox', { name: 'Go to cell or range' })
+    const lastCell = cell(page, 'XFD1000000')
+    async function goTo(address: string) {
+      await page.keyboard.press('Control+G')
+      await expect(addressInput).toBeFocused()
+      await addressInput.fill(address)
+      await addressInput.press('Enter')
+      await expect(grid).toBeFocused()
+      await expect(cell(page, address)).toBeInViewport({ ratio: 0.99 })
+    }
+
+    await expect(grid).toHaveAttribute('aria-rowcount', '1000000')
+    await expect(grid).toHaveAttribute('aria-colcount', '16384')
+    for (let percent = 100; percent < zoom; percent += 10) {
+      await page.getByRole('button', { name: 'Zoom in', exact: true }).click()
+    }
+    await expect(page.locator('.status-bar')).toContainText(`${zoom}%`)
+    await grid.focus()
+
+    await goTo('XFD1000000')
+    await expect(grid).toHaveAttribute('aria-activedescendant', 'grid-cell-999999-16383')
+    await expect(lastCell).toHaveAttribute('aria-rowindex', '1000000')
+    await expect(lastCell).toHaveAttribute('aria-colindex', '16384')
+    expect(await page.locator('button.cell').count()).toBeLessThan(2500)
+
+    await page.keyboard.press('F2')
+    const editor = page.getByRole('textbox', { name: 'Cell XFD1000000' })
+    await expect(editor).toBeFocused()
+    await page.keyboard.type('edge value')
+    await expect(editor).toHaveValue('edge value')
+    await page.keyboard.press('Enter')
+    await expect(lastCell).toHaveText('edge value')
+    await expect.poll(() => page.evaluate(() => (window as any).__COMMAND_COUNTS__.batch_set_cells)).toBe(1)
+
+    await goTo('A1')
+    await expect(lastCell).toHaveCount(0)
+    await goTo('XFD1000000')
+    await expect(lastCell).toHaveText('edge value')
+  })
+}
 
 test('Go To accepts ranges and rejects addresses outside the workbook bounds', async ({ page }) => {
   await openWorkbook(page)

@@ -26,6 +26,7 @@ required_patterns=(
   'notarization=not-notarized'
   'npm run tauri:build --prefix apps/desktop -- --bundles nsis'
   'Smoke install and uninstall package'
+  'Split-Path \$path -Leaf\)`n" .*windows\.sha256" -NoNewline'
   'Get-AuthenticodeSignature'
   'signing=unsigned'
   'Verify release asset checksums and provenance'

@@ -6,23 +6,44 @@ Run the complete gate before merging to `main`:
 ./scripts/verify-local.sh
 ```
 
-It runs:
+The script runs the following checks in order.
 
 1. `cargo fmt --all -- --check`
-2. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-3. `cargo test --workspace`
-4. `npm ci --prefix apps/desktop`
-5. `npm run check --prefix apps/desktop`
-6. `npm run build --prefix apps/desktop`
-   - `node scripts/check-resource-budgets.mjs` verifies asset budgets and offline WebView2 installer configuration.
-7. `npm run test:unit --prefix apps/desktop`
-8. `npm run test:e2e --prefix apps/desktop`
+2. `npm ci --prefix apps/desktop --silent`
+3. `npm run check --prefix apps/desktop`
+4. `npm run build --prefix apps/desktop`
+5. `node scripts/check-resource-budgets.mjs` verifies asset budgets and offline WebView2 installer configuration.
+6. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+7. `cargo test --workspace`
+8. `npm run test:unit --prefix apps/desktop`
+9. `npm run test:e2e --prefix apps/desktop`
 
-The current verification record is in the [product audit](audits/2026-09-07-product-readiness.md). Test counts change as regressions are added. The gate must remain free of Rust compiler/clippy warnings and Svelte or TypeScript diagnostics. Dependency advisory warnings are tracked separately from compiler warnings; the audit records any inherited advisory debt.
+See [Sprint 30](sprints/sprint-30.md) for v0.5.0 candidate results and the [September audit](audits/2026-09-07-product-readiness.md) for the earlier baseline. The gate must remain free of Rust compiler and Clippy warnings and Svelte or TypeScript diagnostics. Check dependency advisories separately.
 
 The XLSX compatibility test opens and re-saves a generated workbook with LibreOffice. CI installs LibreOffice and fails if `soffice` is unavailable. Local runs report a skip when LibreOffice is not installed.
 
 The `recovery-platform-checks` CI matrix runs all desktop library tests on Ubuntu and Windows. This keeps the Unix and Windows recovery implementations compiled and executes the cleanup-retirement regression on both platforms.
+
+## Starter workbook persistence
+
+Run this release check from the repository root with Node.js available.
+
+```bash
+cargo test --locked -p sheets-desktop --test starter_workbooks -- --ignored
+```
+
+The [test](../apps/desktop/src-tauri/tests/starter_workbooks.rs) loads the actual desktop catalog with Node.js. For each of the four templates it inserts the cells into a new workbook, changes a numeric input, serializes the native document, reads it back and compares every cell and its formula type. It exercises the native file format in memory. The packaged app and system file dialogs need their own checks.
+
+## Keyboard and screen reader check
+
+Record the commit, package, OS, webview, screen reader and version, language and zoom. Use invented data in a new workbook. For each step record the expected and spoken result, the location of keyboard focus and any action that required a pointer. Mark steps you did not run as **Not checked**.
+
+1. Start the packaged app with the screen reader running. Use Tab, Shift+Tab and Enter to start a blank workbook. Confirm visible focus and that the grid announces A1, its value and selection.
+2. Type `12`, press Enter, return to A1 and press F2. Check that editing is announced. Change the value, undo and verify that the reader reports `12` again.
+3. Use [Go To](USER_GUIDE.md) to reach `XFD1000000`, then navigate back with the arrow keys. Check the row and column announcements after scrolling. Enter an out-of-range address and verify that the error is announced and focus stays usable.
+4. Save, create a new workbook and reopen the saved file using the [keyboard shortcuts](USER_GUIDE.md#start-a-workbook). Verify A1. Cancel a second file selection and check that focus returns to the app.
+5. Edit a disposable workbook and close it without saving. Relaunch and defer the recovery. Use **Tools > Recovery and Backups** to inspect and restore that snapshot. Check that the restored workbook is unsaved and the original file is unchanged.
+6. In **Tools > Locale Settings**, select Swedish or Spanish. Restart and check the grid labels. Repeat with zoom increased, high contrast and reduced motion enabled. Record any clipping, focus loss or unexpected fallback to English in the [translated controls](USER_GUIDE.md#language-and-accessibility).
 
 ## Desktop performance checks
 

@@ -1,6 +1,6 @@
 # Release process
 
-This checklist is for project maintainers. The current release line is v0.5.0.
+This checklist is for project maintainers. The current release line is v0.5.0. See the [candidate notes](RELEASE_NOTES.md) for the user-facing changes and [Sprint 30](sprints/sprint-30.md) for verification evidence.
 
 ## Prepare
 
@@ -16,6 +16,7 @@ Run the shared checks on a supported development host:
 
 ```bash
 ./scripts/verify-local.sh
+cargo test --locked -p sheets-desktop --test starter_workbooks -- --ignored
 ./scripts/verify-public-release.sh
 npm audit --prefix apps/desktop --audit-level=high
 cargo audit
@@ -119,6 +120,28 @@ An annotated version tag starts `.github/workflows/release.yml`. The tag must ex
 11. The publication job starts only after the source gate and both platform jobs succeed. It downloads exactly six files, verifies both checksums and the provenance, requires Developer ID signing and notarization, and creates the GitHub Release from the matching existing tag.
 
 Publication is immutable. If a release already exists for the tag, the job fails instead of replacing its assets. A manual workflow run builds artifacts without publishing by default. Selecting `publish_release` requires the selected commit to be the annotated tag's reviewed merge commit on `main`. Signing credentials are exposed only to the narrow mode-selection, import, signing, or notarization steps that need them. Dependency installation, application builds, and repository scripts do not receive signing secrets.
+
+## Verify a candidate without publishing
+
+Check the commit on `main` and run the **Release** workflow on that branch with **Publish** unchecked. The equivalent CLI command is `gh workflow run release.yml --ref main -f publish_release=false`. Record the run URL and confirm its head SHA matches the reviewed commit. Verify the source, macOS and Windows jobs all succeeded and publication was skipped.
+
+Download both artifacts from that run to a fresh directory. On macOS, check the package bytes against their accompanying SHA-256 files.
+
+```bash
+run_id=REPLACE_WITH_RUN_ID
+dest="$(mktemp -d)"
+gh run download "$run_id" --dir "$dest"
+for platform in macos windows; do
+  (
+    cd "$dest/900Sheets-v0.5.0-$platform" || exit 1
+    # Older Windows manifests use CRLF. Normalize only the manifest line endings.
+    sed $'s/\r$//' "900Sheets-v0.5.0-$platform.sha256" | shasum -a 256 --check - || exit 1
+    cat "900Sheets-v0.5.0-$platform.provenance.txt"
+  ) || exit 1
+done
+```
+
+Record the version, exact filenames, byte counts, checksums and signing status with the commit. Repeat after any source change. Keep the [keyboard and screen reader check](QUALITY_GATE.md#keyboard-and-screen-reader-check) and disconnected Windows installation results separate from hosted smoke tests.
 
 ## Review
 
