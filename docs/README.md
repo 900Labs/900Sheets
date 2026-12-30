@@ -2,6 +2,7 @@
 
 ## For users
 
+- [v0.5.0 candidate notes](RELEASE_NOTES.md)
 - [User guide](USER_GUIDE.md)
 - [Compatibility and known limitations](COMPATIBILITY.md)
 - [v0.5.0 compatibility matrix](COMPATIBILITY_MATRIX.md)

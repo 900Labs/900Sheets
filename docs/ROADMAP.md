@@ -2,9 +2,9 @@
 
 The roadmap is ordered by user risk and community value. It does not assign dates or promise delivery.
 
-## v0.5.0 baseline
+## Upcoming v0.5.0
 
-The v0.5.0 baseline includes:
+The latest public release is v0.4.0. Version 0.5.0 has not been published. The candidate on main includes the following changes.
 
 - The v0.4.0 workbook-safety foundation: cross-sheet formulas, stable sheet identities, bounded atomic undo and redo, and serialized crash recovery
 - A virtualized editor covering the engine bounds of 1,000,000 rows and 16,384 columns
@@ -27,13 +27,9 @@ The exact release boundary is documented in [COMPATIBILITY.md](COMPATIBILITY.md)
 
 ## v0.5.0 release readiness
 
-Live status checked 2026-09-07: PR #8 merged on 2026-07-25. PRs #9 through #11 subsequently added Excel table/chart preservation and fixes. CI for main commit `91fee5d` passed. Historical release-prep counts are not current acceptance evidence. The [product audit](audits/2026-09-07-product-readiness.md) records subsequent fixes and verification. Publication remains gated on the items below.
+See [Sprint 30](sprints/sprint-30.md) for the candidate build and outstanding checks. The [release guide](RELEASING.md) requires a reviewed merge commit, a matching annotated tag, verified packages and a Developer ID signed, notarized and stapled macOS app before publication.
 
-- **Apple signing and notarization.** The macOS publish gate requires a Developer ID signed, notarized, and stapled artifact. This needs an Apple Developer account and six repository secrets: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID`. Credential availability was not reverified in this audit. Without them the build falls back to ad hoc signing and the public-release verification step blocks by design.
-- **Microsoft Excel open/edit/save/reopen manual check.** Passed for the synthetic fixture in Excel for Mac 16.115 on macOS 27.2. [Sprint 18 records the observed results](sprints/sprint-18.md#excel-for-mac-round-trip).
-- **README release artifacts.** Capture an invented-data application screenshot, add it to the README with a task example, and rerun the privacy scan.
-- **Hosted CI.** Require green CI and independent review on the current change. Validate the Windows installer through the release workflow separately; main CI does not prove a packaged offline installation.
-- **Ship.** Use a reviewed merge commit, create the annotated version-matched tag, verify notarization/Windows provenance/hashes/artifacts, and publish only after every release gate passes. Reconcile milestone issues against delivered behavior. Repository operations use the `900Labs` GitHub identity.
+The synthetic XLSX open, edit, save and reopen check passed in Excel for Mac 16.115 on macOS 27.2. The [Sprint 18 record](sprints/sprint-18.md#excel-for-mac-round-trip) describes the observed results. Later Data Validation cases have not been manually verified in Excel. The [compatibility matrix](COMPATIBILITY_MATRIX.md) identifies automated coverage.
 
 ## Product readiness priorities
 

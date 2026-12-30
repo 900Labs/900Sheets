@@ -338,7 +338,8 @@ jobs:
         run: |
           $path = "target/release/bundle/nsis/900Sheets-$env:RELEASE_TAG-windows-x64-setup.exe"
           $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $(Split-Path $path -Leaf)" | Set-Content "target/release/bundle/nsis/900Sheets-$env:RELEASE_TAG-windows.sha256"
+          # macOS shasum treats a trailing carriage return as part of the filename.
+          "$hash  $(Split-Path $path -Leaf)`n" | Set-Content "target/release/bundle/nsis/900Sheets-$env:RELEASE_TAG-windows.sha256" -NoNewline
       - name: Upload verified Windows installer
         uses: actions/upload-artifact@v4
         with:

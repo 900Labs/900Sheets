@@ -6,9 +6,9 @@
 
 900 Labs builds open-source tools for people and communities priced out of modern software. Spreadsheets are basic working infrastructure for schools, small businesses, researchers, public services, and community organizations. 900Sheets is designed to remain useful on an ordinary computer and when an internet connection is unavailable.
 
-## Current release
+## Current release and upcoming version
 
-Version 0.5.0 focuses on practical community use and safer distribution:
+The latest public release is [v0.4.0](https://github.com/900Labs/900Sheets/releases/tag/v0.4.0). The [v0.5.0 candidate notes](docs/RELEASE_NOTES.md) describe what is changing and which packages have been tested.
 
 - A virtualized grid covering all 1,000,000 rows and 16,384 columns supported by the workbook engine
 - **Go To** navigation for a cell or range from `A1` through `XFD1000000`
@@ -18,13 +18,15 @@ Version 0.5.0 focuses on practical community use and safer distribution:
 - Four starter templates with invented data, plus a local first-run guide
 - Persisted English, Swedish, and Spanish grid-navigation labels, clearer keyboard focus, and screen-reader grid semantics
 - XLSX import and export for the supported validation and conditional-formatting subset
+- Data validation with editable rules, required values, list dropdowns and issue navigation
+- Find and Replace scopes and previews, visible-row editing, sorting and duplicate removal
 - A release workflow capable of producing macOS and Windows artifacts, with platform signing when maintainers provide release credentials
 
 The v0.4.0 workbook-safety work remains in place: cross-sheet formulas, workbook-wide cycle checks, bounded atomic undo and redo, stable sheet identities, native recovery, and LibreOffice-backed XLSX checks. The editor also includes a formula library, formatting, find and replace, filters, pivots, chart previews, validation, conditional formatting, named ranges, frozen panes, comments, protection, print settings, and PDF output.
 
 Read [Compatibility and known limitations](docs/COMPATIBILITY.md) before using 900Sheets for important work. Release provenance files state whether a macOS artifact was Developer ID signed and notarized or ad hoc signed, and whether a Windows installer was Authenticode signed or unsigned. Do not infer signing from the filename alone.
 
-The ongoing product-readiness work is tracked in the [audit and validation record](docs/audits/2026-09-07-product-readiness.md), [acceptance criteria](docs/PRODUCT_CRITERIA.md), and [commercial/open-source comparison](docs/COMPETITOR_RESEARCH.md). Older-computer usability is an explicit test target; it is not yet a verified hardware-support claim.
+The [Sprint 30 verification record](docs/sprints/sprint-30.md) tracks checks against the [acceptance criteria](docs/PRODUCT_CRITERIA.md). Performance on physical older computers remains unverified.
 
 ![900Sheets workbook controls and grid at 1024 by 768](docs/images/editor-1024.png)
 
@@ -142,7 +144,7 @@ Run the complete local gate before opening a pull request:
 
 The gate includes Rust formatting, Clippy, workspace tests, frontend checks and builds, unit and browser tests, and frontend asset budgets. Browser tests exercise the UI through mocked Tauri commands, and Rust tests cover backend behavior. CI requires LibreOffice for the external round trip. A local run without `soffice` skips that check. Hosted platform, native app, and packaging checks have separate results. See the [sprint records](docs/sprints) for recent test results and the [September 2026 product-readiness audit](docs/audits/2026-09-07-product-readiness.md) for the baseline.
 
-See the [versioned compatibility matrix](docs/COMPATIBILITY_MATRIX.md) for exact fixture and regression IDs.
+See the [versioned compatibility matrix](docs/COMPATIBILITY_MATRIX.md) for exact fixture and regression IDs. Data Validation preserves custom formulas and range-backed lists but does not evaluate them locally. Formula cells skip literal validation. See [Compatibility](docs/COMPATIBILITY.md#data-validation) for details.
 
 ## Contributing and support
 

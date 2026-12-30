@@ -79,7 +79,9 @@ The first-run guide offers a blank workbook or one of four starter templates:
 - Community Project
 - Household Planning
 
-Every sample uses invented data. A template is inserted at the selected cell, and its relative formulas are rebased to the insertion point. Replace the sample values before relying on its totals. The first-run completion preference stays on the local computer and does not create an account or send data elsewhere. You can open the template chooser again after completing the guide.
+Every sample uses invented data. A template starts at the selected cell and adjusts its relative formulas to that location. Replace the sample values before relying on its totals.
+
+The app remembers on this computer that you finished the guide. It does not create an account or send data elsewhere. To read the guidance again, choose **File > New from Template** and scroll below the four templates. Selecting a template inserts it in the current sheet, so choose an empty range first.
 
 ## Formatting and sheets
 

@@ -1,6 +1,6 @@
 # v0.5.0 compatibility matrix
 
-This matrix ties public compatibility claims to deterministic tests. Existing v0.4.0 rows retain their release evidence. The original rows marked **Pass locally** were observed on 2026-07-11. The [2026-09-07 audit](audits/2026-09-07-product-readiness.md) records current integration results; the new regression IDs are listed below. Hosted workflow results remain release-time evidence and must be recorded for the tag before publication. Test IDs are Rust test names, Node test titles, or Playwright titles and can be selected directly with the commands shown.
+This matrix ties public compatibility claims to deterministic tests. Existing v0.4.0 rows retain their release evidence. The original rows marked **Pass locally** were observed on 2026-07-11. The [2026-09-07 audit](audits/2026-09-07-product-readiness.md) records the historical baseline. See [Sprint 30](sprints/sprint-30.md) for the candidate checks. Hosted workflow results remain release-time evidence and must be recorded for the tag before publication. Test IDs are Rust test names, Node test titles, or Playwright titles and can be selected directly with the commands shown.
 
 ## Product-readiness regression coverage
 
@@ -74,6 +74,7 @@ This matrix ties public compatibility claims to deterministic tests. Existing v0
 | Complex structural reference persistence | Pass locally | `export::tests::structural_edits_preserve_complex_formula_rewrites_through_xlsx` | Supported rewritten absolute, mixed, quoted cross-sheet, and string-literal formula forms survive XLSX export and import. |
 | Desktop XLSX feature identity | Pass locally | `tests::xlsx_features_follow_imported_sheet_stable_ids` | Imported worksheet features remain attached to the relationship-selected sheet's stable identity through desktop metadata mapping. |
 | LibreOffice external round trip | Pass locally; required in CI | `libreoffice_can_open_and_resave_exported_workbook` | A generated workbook with data, formulas, formatting, validation, conditional formatting, and an identifiable Calc text-escape overlap is re-saved by LibreOffice and imported again. CI fails if LibreOffice is unavailable. |
+| Excel-saved budget | Pass locally | `excel_saved_budget_preserves_rules_and_formulas_after_an_edit`, `shared_budget_fixture_omits_personal_properties_and_external_links` | [Excel for Mac 16.118.1 saved the invented budget](XLSX_COMPATIBILITY_CHECK.md#excel-saved-regression-fixture). The automated checks inspect the sanitized file and verify cells, formulas, validation and conditional formatting after an edit and a second export. |
 | Microsoft Excel desktop round trip | Pass on Mac | [Sprint 18 round-trip results](sprints/sprint-18.md#excel-for-mac-round-trip) | The synthetic fixture passed in Excel 16.115 on macOS 27.2 with the Sprint 18 debug build. Excel is not run in CI. |
 | Native v0.3 compatibility | Pass | `native::tests::native_import_remaps_legacy_zero_ids_without_colliding_with_explicit_ids` | Legacy native sheets without current stable IDs receive safe, noncolliding identities. |
 | Native cross-sheet persistence | Pass | `native::tests::native_roundtrip_preserves_cross_sheet_formula_text_and_stable_ids` | Cross-sheet formula text and stable sheet identity survive native save and reopen. |
@@ -150,7 +151,8 @@ npm run test:e2e --prefix apps/desktop
 
 | Area | Result | Test ID | What it proves |
 | --- | --- | --- | --- |
-| Full-bound Go To | Pass locally | `Go To reaches the maximum grid address with a bounded DOM`, `Go To accepts ranges and rejects addresses outside the workbook bounds` | Navigation reaches `XFD1000000`, accepts bounded ranges, rejects invalid addresses, and keeps the rendered DOM bounded. |
+| Full-bound Go To | Pass locally | `Go To edits and revisits the maximum grid address at 100% zoom`, `Go To edits and revisits the maximum grid address at 150% zoom`, `Go To accepts ranges and rejects addresses outside the workbook bounds` | At both zoom levels the last cell stays in view, accepts an edit and shows it again after navigation. The grid keeps fewer than 2,500 cells mounted. The range check rejects invalid addresses. |
+| Partly visible row | Pass locally | `double-click edits the partially visible bottom row without moving the target` | The editor opens on the clicked cell and commits the typed value in Chromium and WebKit. |
 | Virtualized keyboard focus | Pass locally | `grid uses one keyboard focus target across virtualized navigation and zoom` | Keyboard navigation and zoom retain one grid focus target across window changes. |
 | Localized grid labels | Pass locally | `locale setting persists verified grid accessibility labels` | English, Swedish, and Spanish settings persist and update the verified grid labels. |
 | Dense operation budget | Pass locally | `dense operations fail quickly for selections above the shared safety budget` | Dense frontend operations reject a full-grid selection before enumerating its coordinates. |
@@ -159,6 +161,7 @@ npm run test:e2e --prefix apps/desktop
 | Pivot validation and output bounds | Pass locally | `pivot_validation_rejects_invalid_selections_before_processing`, `pivot_output_limit_rejects_large_distinct_groups`, `pivot_output_validation_rejects_large_or_out_of_bounds_sheet_writes`, `pivot_sheet_rejects_output_above_limit_without_creating_a_partial_sheet`, `pivot_sheet_rejects_invalid_selection_without_creating_a_partial_sheet`, `pivot_sheet_creation_still_commits_expected_result` | Pivot requests validate range, header, and fields before scanning; output is bounded before allocation or sheet writes; rejected pivots leave no partial sheet. |
 | Export preflight | Pass locally | `export_preflight::tests::sparse_high_coordinate_csv_is_blocked_before_materialization`, `export_preflight::tests::xlsx_reports_sparse_extent_without_applying_a_dense_limit`, `export_preflight::tests::json_compares_each_sheet_to_its_per_sheet_backend_limit`, `export_preflight::tests::explicit_pdf_print_area_ignores_unrelated_far_cell` | Dense exporters apply the correct bounds before materialization, while XLSX reports sparse coordinates and PDF respects an explicit print area. |
 | Starter-template catalog | Pass locally | `catalog includes the four community starter templates`, `catalog uses only invented, publishable examples`, `template cells are rebased when inserted away from A1` | The four public templates contain invented data and formulas rebase at the insertion point. |
+| Starter workbook persistence | Pass locally | [`every_starter_preserves_edits_and_formulas_on_native_reopen`](QUALITY_GATE.md#starter-workbook-persistence) | All four edited templates preserve their contents and formula types through the native codec. |
 | Local first-run state | Pass locally | `first-run completion is local, explicit, and repeatable`, `first-run helpers stay usable when storage is unavailable`, `first run offers local templates and records completion without an account` | First-run completion stays local, the guide remains usable when preference storage is unavailable, and the UI inserts a template without an account. |
 
 ## Distribution workflow
@@ -166,11 +169,13 @@ npm run test:e2e --prefix apps/desktop
 | Area | Result | Test or workflow ID | What it proves |
 | --- | --- | --- | --- |
 | Release workflow structure | Static validation passed | `scripts/verify-release-workflow.sh`, `.github/workflows/release.yml` | The configured jobs enforce version-matched annotated tags, source gates, artifact checksums, provenance, and publication prerequisites. |
-| macOS signing and notarization | Hosted release gate pending | `macos-app`, `publish-release` | Publication is configured to require Developer ID signing, accepted notarization, stapling, and verification. The source tree alone does not prove those hosted steps ran. |
-| Windows package smoke | Hosted release gate pending | `windows-installer`, step `Smoke install and uninstall package` | The hosted job is configured to install the NSIS package silently, check its version, and uninstall it before upload. The source tree alone does not prove the hosted run succeeded. |
+| macOS archive | Baseline passed, signing pending | [Hosted build](https://github.com/900Labs/900Sheets/actions/runs/52793593562/attempts/2), `macos-app` | The extracted app from `3b55d238` passed strict verification with an ad hoc signature. Publication still requires Developer ID signing, notarization and stapling. |
+| Windows package smoke | Baseline passed | [Hosted build](https://github.com/900Labs/900Sheets/actions/runs/52793593562/attempts/1), `windows-installer` | The unsigned installer from `3b55d238` installed silently, reported the expected version and uninstalled. Clean offline installation remains unverified. |
 | Microsoft Excel desktop | Pass on Mac | [XLSX compatibility check](XLSX_COMPATIBILITY_CHECK.md) | Manual observations use an invented fixture and remain scoped to the recorded Excel version and platform. |
 
 ## Historical release-prep totals
+
+For the latest verification, see [Sprint 30](sprints/sprint-30.md).
 
 | Suite | Result |
 | --- | --- |

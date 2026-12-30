@@ -1,22 +1,47 @@
 # Changelog
 
-## Unreleased
+## v0.5.0
+
+In preparation. See the [candidate notes](docs/RELEASE_NOTES.md) for highlights, upgrade guidance and platform checks.
 
 ### Added
 
+- Added row and column virtualization across the full engine bounds of 1,000,000 rows and 16,384 columns.
+- Added bounded **Go To** navigation for a cell or range from `A1` through `XFD1000000`.
+- Added export preflight for XLSX, CSV, JSON, and PDF, including scale information, large dense-export warnings, and existing safety-limit enforcement.
+- Added a **Recovery and Backups** panel that can list, inspect, restore, and delete retained autosave snapshots after startup.
+- Added configurable recovery timing while preserving serialized flush and write ordering.
+- Added private rotating native backups. After a successful `.900sheets` save, the app attempts to keep up to five backups for that document and reports maintenance failures separately. Inspection, restore, and deletion controls remain separate from recovery.
+- Added school budget, small-business accounts, community project, and household planning starter templates using invented data.
+- Added a local first-run guide and persisted English, Swedish, and Spanish labels for grid navigation and core accessibility text.
+- Added XLSX import and export for the supported validation and conditional-formatting subset, including differential formatting.
+- Added sparse and dense workbook benchmark generation and contributor-sized community planning.
+- Added a Windows NSIS artifact job and credential-gated signing paths for macOS Developer ID and Windows Authenticode.
+- Added workflow checks that verify artifact hashes and signing provenance, refuse to publish an ad hoc macOS build, and require accepted notarization plus stapling before GitHub Release publication.
 - **Data > Data Validation...** lets you edit saved rules, require values, choose entries from a dropdown in the selected cell and jump from a validation issue to its cell.
 - Find and Replace can search visible rows, the original selection or the entire sheet. Navigate matches in either direction, replace one occurrence or preview the number of cells that would change.
 - The status bar shows how many selected rows are visible and how many the filter hides.
 - **Remove Duplicates** previews the number of matches and lets you choose comparison columns and exclude a header. **Filter Rows** shows how many data rows match.
 - **Data > Sort Range...** lets you choose the column, direction and whether the first selected row contains headers.
 - A progress indicator names slower operations such as opening a workbook, updating cells and exporting a file. A failed sheet load offers a retry button.
-- Clear workbook identity, save state and primary Open/Save controls; selection-aware formatting, direct font size, accessible alignment controls, sheet-tab scrolling and compact-screen zoom controls.
+- The workbook header shows the file name, save state and Open and Save buttons. Formatting follows the selection. Font size, alignment, sheet-tab scrolling and zoom controls are easier to reach on small screens.
 - Product acceptance criteria, a primary-source comparison of six spreadsheet alternatives, and a dated audit/verification record.
-- Enforced frontend payload budgets in the local quality gate and CI; explicit Windows offline WebView2 installer configuration.
+- The local quality gate and CI enforce frontend size limits. The Windows installer includes the WebView2 runtime installer.
 - Verified the synthetic XLSX round trip in Excel for Mac 16.115 on macOS 27.2. [Sprint 18 records the observed results](docs/sprints/sprint-18.md#excel-for-mac-round-trip).
+- Added an [Excel-saved budget](docs/XLSX_COMPATIBILITY_CHECK.md#excel-saved-regression-fixture) to check formulas and rules after an edit and a second XLSX export.
+
+### Changed
+
+- Native saves use atomic replacement and report backup-maintenance warnings separately from primary save success.
+- The desktop grid uses one keyboard focus target with screen-reader row, column, selection, and active-cell semantics.
+- Structural reference rewriting covers the supported complex A1 forms exercised by the XLSX regression suite.
+- Compatibility documentation separates workflow capability from verified facts about any particular tagged artifact.
+- Package, workspace, desktop bundle, and documentation versions are aligned at 0.5.0.
 
 ### Fixed
 
+- Editing the last cell keeps the editor visible at normal and increased zoom. Double-clicking a partly visible cell keeps the target under the pointer.
+- Windows checksum files use a single line feed so macOS can verify the installer by name.
 - Cut and Paste checks saved rules against the stored cell type. Moving text such as `=1+2` into a list that excludes it now leaves both cells unchanged.
 - Selecting a saved rule keeps keyboard focus inside Data Validation. Blank cell tooltips use the selected language in both ordinary and frozen panes.
 - Delete and Backspace stop before clearing any cells if a saved rule requires a value. Validating a saved rule uses that rule's range and settings.
@@ -54,52 +79,24 @@
 - Cut and Paste now works within a sheet in formula workbooks. Direct references and complete ranges follow moved cells, including references from other sheets. Undo restores the entire move in one step.
 - Cut keeps source values until Paste succeeds and detects changes to the source. Copied formulas still adjust supported relative references.
 - Active entry drafts commit before structural edits and sheet deletion.
-- Dependency cycle traversal and desktop formula evaluation avoid repeated exponential work; parser and calculation budgets bound unsafe inputs.
-- Text allocation, concatenation, numeric loops and integer arithmetic have explicit resource/overflow checks; `PERMUTATIONA` and its legacy `PERMUTA` alias now calculate permutations with repetition correctly.
-- Percentage formulas use spreadsheet postfix semantics; malformed CSV quotes are rejected and parsed rows stream into the isolated import candidate.
-- Formatted blanks remain visible after refresh; number-format displays refresh immediately; numeric formula results drive selection statistics and conditional formatting.
+- Dependency cycle traversal and desktop formula evaluation avoid repeated exponential work. Parser and calculation budgets bound unsafe inputs.
+- Text allocation, concatenation, numeric loops and integer arithmetic have explicit resource/overflow checks. `PERMUTATIONA` and its legacy `PERMUTA` alias now calculate permutations with repetition correctly.
+- Percentage formulas use spreadsheet postfix semantics. Malformed CSV quotes are rejected and parsed rows stream into the isolated import candidate.
+- Formatted blanks remain visible after refresh. Number formats refresh immediately. Numeric formula results drive selection statistics and conditional formatting.
 - Updated the locked transitive development dependency `nanoid` within its existing compatible range to resolve the reported advisory.
-
-### Known remaining gates
-
-- Physical older-computer performance, clean offline Windows installation, Linux distribution packaging, and native screen-reader verification remain unverified. See [product criteria](docs/PRODUCT_CRITERIA.md).
-- Cut remains limited to one sheet. Partial ranges, dynamic references and unsupported formula syntax can prevent a move. Position-based features stay in place. See the [clipboard limits](docs/COMPATIBILITY.md).
-- Upstream Tauri Linux dependency maintenance advisories are tracked in the audit; no unsupported major dependency override is applied.
-
-## v0.5.0
-
-### Added
-
-- Added row and column virtualization across the full engine bounds of 1,000,000 rows and 16,384 columns.
-- Added bounded **Go To** navigation for a cell or range from `A1` through `XFD1000000`.
-- Added export preflight for XLSX, CSV, JSON, and PDF, including scale information, large dense-export warnings, and existing safety-limit enforcement.
-- Added a **Recovery and Backups** panel that can list, inspect, restore, and delete retained autosave snapshots after startup.
-- Added configurable recovery timing while preserving serialized flush and write ordering.
-- Added private rotating native backups. After a successful `.900sheets` save, the app attempts to keep up to five backups for that document and reports maintenance failures separately. Inspection, restore, and deletion controls remain separate from recovery.
-- Added school budget, small-business accounts, community project, and household planning starter templates using invented data.
-- Added a local first-run guide and persisted English, Swedish, and Spanish labels for grid navigation and core accessibility text.
-- Added XLSX import and export for the supported validation and conditional-formatting subset, including differential formatting.
-- Added sparse and dense workbook benchmark generation and contributor-sized community planning.
-- Added a Windows NSIS artifact job and credential-gated signing paths for macOS Developer ID and Windows Authenticode.
-- Added workflow checks that verify artifact hashes and signing provenance, refuse to publish an ad hoc macOS build, and require accepted notarization plus stapling before GitHub Release publication.
-
-### Changed
-
-- Native saves use atomic replacement and report backup-maintenance warnings separately from primary save success.
-- The desktop grid uses one keyboard focus target with screen-reader row, column, selection, and active-cell semantics.
-- Structural reference rewriting covers the supported complex A1 forms exercised by the XLSX regression suite.
-- Compatibility documentation separates workflow capability from verified facts about any particular tagged artifact.
-- Package, workspace, desktop bundle, and documentation versions are aligned at 0.5.0.
 
 ### Known limitations
 
 - Developer ID signing, notarization, Authenticode signing, hosted artifact publication, and clean-machine installation are release-time results, not properties guaranteed by the source tree.
 - Microsoft Excel desktop is not an automated test dependency. Deterministic OOXML tests and the LibreOffice round trip cover the documented XLSX subset.
-- Slicers, pivot caches, macros, external links, images, shapes, and embedded objects remain unsupported. Subsequent changes preserve the documented Excel table and chart subset through XLSX round trips; local table authoring and full chart fidelity remain outside that subset.
+- Slicers, pivot caches, macros, external links, images, shapes, and embedded objects remain unsupported. The documented Excel table and chart subset is preserved through XLSX round trips. Local table authoring and full chart fidelity remain outside that subset.
 - The interface translations cover grid navigation and core accessibility labels, not the complete application.
 - Frozen panes are limited to the first 20 rows and first 20 columns even though the virtualized grid reaches row 1,000,000 and column `XFD`.
 - Recovery and rotating native backups are local safeguards, not cloud sync or a complete external backup strategy.
-- Linux packaging is not configured for v0.5.0.
+- Physical older-computer performance, clean offline Windows installation, Linux distribution packaging, and native screen-reader verification remain unverified. See [product criteria](docs/PRODUCT_CRITERIA.md).
+- Custom validation formulas and range-backed lists are preserved but not evaluated locally. Formula cells skip literal validation.
+- Cut remains limited to one sheet. Partial ranges, dynamic references and unsupported formula syntax can prevent a move. Position-based features stay in place. See the [clipboard limits](docs/COMPATIBILITY.md).
+- The [September audit](docs/audits/2026-09-07-product-readiness.md) records upstream Tauri maintenance advisories for Linux.
 
 ## v0.4.0
 
